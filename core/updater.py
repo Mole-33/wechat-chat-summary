@@ -5,17 +5,50 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
+import socket
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Dict
+from typing import Callable, Dict, Optional
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from config import APP_VERSION, DATA_DIR, GITHUB_REPOSITORY
 
+try:
+    from core.ai_client import _build_proxy_url
+except ImportError:  # pragma: no cover - fallback if ai_client is older
+    def _build_proxy_url(proxy_url: str, username: str = "", password: str = "") -> str:
+        raw = str(proxy_url or "").strip()
+        if not raw:
+            return ""
+        if "://" not in raw:
+            raw = f"http://{raw}"
+        if not username:
+            return raw
+        parsed = urllib.parse.urlsplit(raw)
+        host = parsed.hostname or ""
+        if not host:
+            return raw
+        host_part = f"[{host}]" if ":" in host else host
+        if parsed.port:
+            host_part = f"{host_part}:{parsed.port}"
+        netloc = f"{urllib.parse.quote(username, safe='')}:{urllib.parse.quote(password or '', safe='')}@{host_part}"
+        return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+
 
 PUBLIC_KEY_B64 = "Osp4vuMtMiVsTxR4LSK2iM3j2b6xpB+rlP1yIEVHb10="
 RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPOSITORY}/releases/latest"
+ALLOWED_UPDATE_HOSTS = (
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "codeload.github.com",
+)
+MAX_UPDATE_BYTES = 500 * 1024 * 1024
 
 
 def _canonical(payload: Dict) -> bytes:
@@ -24,17 +57,93 @@ def _canonical(payload: Dict) -> bytes:
 
 def _version_tuple(value: str):
     parts = []
-    for item in value.lstrip("v").split("."):
+    for item in str(value or "0").lstrip("vV").split("."):
         digits = "".join(ch for ch in item if ch.isdigit())
         parts.append(int(digits or 0))
     return tuple(parts)
 
 
+def _is_allowed_update_url(url: str) -> bool:
+    parsed = urllib.parse.urlsplit(str(url or "").strip())
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    return host in ALLOWED_UPDATE_HOSTS or host.endswith(".githubusercontent.com")
+
+
+def _is_valid_sha256(value: str) -> bool:
+    raw = str(value or "").strip()
+    if len(raw) != 64:
+        return False
+    try:
+        int(raw, 16)
+        return True
+    except ValueError:
+        return False
+
+
 class UpdateManager:
+    def __init__(
+        self,
+        proxy_url: str = "",
+        proxy_username: str = "",
+        proxy_password: str = "",
+        proxy_provider: Optional[Callable[[], Dict[str, str]]] = None,
+    ):
+        self._proxy_url = str(proxy_url or "").strip()
+        self._proxy_username = str(proxy_username or "").strip()
+        self._proxy_password = str(proxy_password or "")
+        self._proxy_provider = proxy_provider
+
+    def _build_opener(self) -> urllib.request.OpenerDirector:
+        proxy_url = self._proxy_url
+        proxy_username = self._proxy_username
+        proxy_password = self._proxy_password
+        if self._proxy_provider is not None:
+            try:
+                cfg = self._proxy_provider() or {}
+                proxy_url = str(cfg.get("proxy_url") or proxy_url).strip()
+                proxy_username = str(cfg.get("proxy_username") or proxy_username).strip()
+                proxy_password = str(cfg.get("proxy_password") or proxy_password)
+            except Exception:
+                pass
+        handlers = []
+        if proxy_url:
+            authed = _build_proxy_url(proxy_url, proxy_username, proxy_password)
+            handlers.append(urllib.request.ProxyHandler({"http": authed, "https": authed}))
+        return urllib.request.build_opener(*handlers)
+
+    def _open_url(self, request: urllib.request.Request, *, timeout: int):
+        opener = self._build_opener()
+        try:
+            return opener.open(request, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 403:
+                raise RuntimeError("GitHub API 请求频率受限（HTTP 403），请稍后再试或配置代理") from None
+            if exc.code == 404:
+                raise RuntimeError("未找到可用的更新发布信息（HTTP 404）") from None
+            raise RuntimeError(f"更新服务器返回 HTTP {exc.code}") from None
+        except (urllib.error.URLError, socket.timeout, TimeoutError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise RuntimeError(f"无法连接 GitHub 更新服务器：{reason}；如网络受限请先在设置中配置代理") from None
+
     def _get_json(self, url: str) -> Dict:
-        request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "WeChat-AI-Summary"})
-        with urllib.request.urlopen(request, timeout=20) as response:
-            return json.loads(response.read().decode("utf-8"))
+        if not _is_allowed_update_url(url):
+            raise ValueError("更新地址不在受信任的 GitHub 域名白名单内")
+        request = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": f"WeChat-AI-Summary/{APP_VERSION}",
+            },
+        )
+        with self._open_url(request, timeout=20) as response:
+            try:
+                return json.loads(response.read().decode("utf-8"))
+            except json.JSONDecodeError:
+                raise RuntimeError("更新服务器返回了无法解析的 JSON 数据") from None
 
     def verify_manifest(self, manifest: Dict) -> Dict:
         signature = manifest.get("signature", "")
@@ -45,6 +154,9 @@ class UpdateManager:
             key.verify(base64.b64decode(signature), _canonical(unsigned))
         except Exception:
             raise RuntimeError("更新清单数字签名无效，已拒绝下载") from None
+        manifest_repo = str(unsigned.get("repository") or "").strip()
+        if manifest_repo and manifest_repo.lower() != str(GITHUB_REPOSITORY).lower():
+            raise RuntimeError("更新清单所属仓库不匹配，已拒绝下载")
         return unsigned
 
     def check(self) -> Dict:
@@ -52,35 +164,51 @@ class UpdateManager:
         manifest_asset = next((a for a in release.get("assets", []) if a.get("name") == "update-manifest.json"), None)
         if not manifest_asset:
             return {"available": False, "message": "最新 Release 未提供签名更新清单"}
-        manifest = self.verify_manifest(self._get_json(manifest_asset["browser_download_url"]))
+        manifest_url = str(manifest_asset.get("browser_download_url") or "")
+        manifest = self.verify_manifest(self._get_json(manifest_url))
+        latest_version = str(manifest.get("version") or "")
+        available = _version_tuple(latest_version) > _version_tuple(APP_VERSION)
         return {
-            "available": _version_tuple(manifest.get("version", "0")) > _version_tuple(APP_VERSION),
+            "available": available,
             "current_version": APP_VERSION,
-            "latest_version": manifest.get("version", ""),
+            "latest_version": latest_version,
             "adapter_version": manifest.get("adapter_version", ""),
             "asset": manifest.get("asset", {}),
-            "message": "发现新版本" if _version_tuple(manifest.get("version", "0")) > _version_tuple(APP_VERSION) else "当前已是最新版本",
+            "message": "发现新版本" if available else "当前已是最新版本",
         }
 
     def stage(self, asset: Dict) -> Path:
-        url, expected = asset.get("url", ""), asset.get("sha256", "")
-        name = Path(asset.get("name") or "update.zip").name
-        if not url.startswith("https://") or len(expected) != 64:
-            raise ValueError("更新资源信息无效")
+        url = str(asset.get("url") or "").strip()
+        expected = str(asset.get("sha256") or "").strip()
+        name = Path(str(asset.get("name") or "update.zip")).name
+        if not _is_allowed_update_url(url) or not _is_valid_sha256(expected):
+            raise ValueError("更新资源信息无效或不在受信任域名内")
+        if not name.lower().endswith(".zip"):
+            raise ValueError("更新包必须是 .zip 压缩文件")
+
         target_dir = DATA_DIR / "updates"
         target_dir.mkdir(parents=True, exist_ok=True)
         target = target_dir / name
-        request = urllib.request.Request(url, headers={"User-Agent": "WeChat-AI-Summary"})
-        digest = hashlib.sha256()
-        with urllib.request.urlopen(request, timeout=120) as response, open(target, "wb") as output:
-            while True:
-                chunk = response.read(1024 * 1024)
-                if not chunk:
-                    break
-                digest.update(chunk)
-                output.write(chunk)
-        if digest.hexdigest().lower() != expected.lower():
-            target.unlink(missing_ok=True)
-            raise RuntimeError("更新包哈希校验失败，文件已删除")
-        return target
+        part_path = target.with_suffix(target.suffix + ".part")
 
+        request = urllib.request.Request(url, headers={"User-Agent": f"WeChat-AI-Summary/{APP_VERSION}"})
+        digest = hashlib.sha256()
+        downloaded = 0
+        try:
+            with self._open_url(request, timeout=120) as response, open(part_path, "wb") as output:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    downloaded += len(chunk)
+                    if downloaded > MAX_UPDATE_BYTES:
+                        raise RuntimeError("更新包体积超出安全上限，已中止下载")
+                    digest.update(chunk)
+                    output.write(chunk)
+            if digest.hexdigest().lower() != expected.lower():
+                raise RuntimeError("更新包哈希校验失败，文件已删除")
+            os.replace(part_path, target)
+            return target
+        except Exception:
+            part_path.unlink(missing_ok=True)
+            raise

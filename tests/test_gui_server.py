@@ -219,6 +219,77 @@ class TestGUIServer(unittest.TestCase):
             ["新消息群", "旧消息群"],
         )
 
+    def test_monitor_uses_one_batch_read_for_multiple_groups(self):
+        manager = GUIStateManager.__new__(GUIStateManager)
+        selected = [
+            {"id": "a@chatroom", "name": "A 群"},
+            {"id": "b@chatroom", "name": "B 群"},
+        ]
+        manager.settings = SimpleNamespace(get=lambda _key, default=None: selected)
+        manager._lock = threading.RLock()
+        manager._db_lock = threading.RLock()
+        manager.monitor_watermarks = {item["id"]: 10 for item in selected}
+        manager.monitor_failures = {}
+        manager.monitor_retry_after = {}
+        manager.monitor_error = ""
+        manager.live_messages = []
+        manager.account_info = {}
+        manager.is_monitoring = True
+
+        class Reader:
+            def __init__(self):
+                self.calls = []
+            def read_new_many(self, groups, watermarks):
+                self.calls.append((groups, watermarks))
+                return {
+                    item["id"]: {
+                        "messages": [SimpleNamespace(
+                            timestamp=datetime(2026, 9, 21, 12, index),
+                            sender_nickname="群昵称", content=item["id"],
+                            sender_id="wxid_sender",
+                        )],
+                        "latest_seq": 11 + index,
+                    }
+                    for index, item in enumerate(groups)
+                }
+            def read_new(self, *_args):
+                raise AssertionError("支持批量读取时不应逐群查询")
+
+        manager.reader = Reader()
+
+        class OneCycleEvent:
+            def __init__(self):
+                self.waits = 0
+            def wait(self, _timeout):
+                self.waits += 1
+                return self.waits > 1
+            def is_set(self):
+                return False
+
+        manager._monitor_thread = threading.current_thread()
+        with patch.dict("gui.server.DEFAULT_CONFIG", {"poll_interval_seconds": 0}):
+            manager._monitor_loop(OneCycleEvent())
+
+        self.assertEqual(len(manager.reader.calls), 1)
+        self.assertEqual(manager.monitor_watermarks, {
+            "a@chatroom": 11, "b@chatroom": 12,
+        })
+        self.assertEqual(len(manager.live_messages), 2)
+
+    def test_monitor_failures_use_bounded_retry_backoff(self):
+        manager = GUIStateManager.__new__(GUIStateManager)
+        manager._lock = threading.RLock()
+        manager.monitor_failures = {}
+        manager.monitor_retry_after = {}
+        manager.monitor_error = ""
+        with patch("gui.server.time.monotonic", return_value=100.0):
+            manager._monitor_failed("room@chatroom", "测试群", RuntimeError("忙"))
+            self.assertEqual(manager.monitor_retry_after["room@chatroom"], 101.0)
+            manager._monitor_failed("room@chatroom", "测试群", RuntimeError("忙"))
+            self.assertEqual(manager.monitor_retry_after["room@chatroom"], 102.0)
+            manager._monitor_failed("room@chatroom", "测试群", RuntimeError("忙"))
+        self.assertIn("连续读取失败", manager.monitor_error)
+
     def test_static_dashboard(self):
         html = urllib.request.urlopen(f"{self.base_url}/").read().decode("utf-8")
         self.assertIn("微信群聊 AI 总结助手", html)

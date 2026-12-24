@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import base64
+import http.client
+import ipaddress
 import json
 import socket
 import time
@@ -19,6 +20,9 @@ class APIClientError(RuntimeError):
 
 
 TRANSIENT_HTTP_CODES = {429, 502, 503, 504}
+REDIRECT_HTTP_CODES = {301, 302, 303, 307, 308}
+MAX_RETRY_AFTER_SECONDS = 30.0
+_REASONING_MODEL_PREFIXES = ("o1", "o3", "o4-mini", "deepseek-reasoner")
 
 
 def _error_message(payload) -> str:
@@ -54,34 +58,110 @@ def _endpoint(base_url: str, suffix: str) -> str:
     return f"{base}/{suffix}"
 
 
+def _is_local_host(url: str, *, allow_private_lan: bool = False) -> bool:
+    """Return True if the target URL points to loopback (or optionally private LAN)."""
+    hostname = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    if not hostname:
+        return False
+    if hostname in {"localhost", "localhost.localdomain", "0.0.0.0"} or hostname.endswith(".local"):
+        return True
+    try:
+        addr = ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    return allow_private_lan and (addr.is_private or addr.is_link_local)
+
+
+def _allows_empty_api_key(profile: Dict, url: str) -> bool:
+    """Allow keyless access for explicit opt-in, loopback endpoints, or custom LAN servers."""
+    if profile.get("allow_empty_api_key"):
+        return True
+    kind = str(profile.get("kind") or "").strip().lower()
+    return _is_local_host(url, allow_private_lan=(kind == "custom"))
+
+
+def _build_proxy_url(proxy_url: str, username: str = "", password: str = "") -> str:
+    """Embed percent-encoded proxy credentials into the proxy URL for HTTP and HTTPS CONNECT."""
+    raw = str(proxy_url or "").strip()
+    if not raw:
+        return ""
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    parsed = urllib.parse.urlsplit(raw)
+    if not username:
+        return raw
+    hostname = parsed.hostname or ""
+    if not hostname:
+        return raw
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
+    if parsed.port:
+        host_part = f"{host_part}:{parsed.port}"
+    user_enc = urllib.parse.quote(str(username), safe="")
+    pass_enc = urllib.parse.quote(str(password or ""), safe="")
+    netloc = f"{user_enc}:{pass_enc}@{host_part}"
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+def _format_proxy_target(proxy_url: str) -> str:
+    """Format proxy host:port for error messages without leaking credentials."""
+    raw = proxy_url if "://" in proxy_url else f"http://{proxy_url}"
+    parsed = urllib.parse.urlparse(raw)
+    target = parsed.hostname or "本地代理"
+    if parsed.port:
+        target += f":{parsed.port}"
+    return target
+
+
+def _is_reasoning_model(model: str) -> bool:
+    lowered = model.strip().lower()
+    return any(
+        lowered == prefix or lowered.startswith(f"{prefix}-") or lowered.startswith(f"{prefix}:")
+        for prefix in _REASONING_MODEL_PREFIXES
+    )
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Stop urllib from silently following API redirects to HTML login pages."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
 class CompatibleAIClient:
     def __init__(self, profile: Dict, proxy_url: str = "", proxy_username: str = "", proxy_password: str = ""):
         self.profile = dict(profile)
-        self.api_key = str(profile.get("api_key") or "")
+        self.api_key = str(profile.get("api_key") or "").strip()
         self.timeout = int(profile.get("timeout_seconds") or 180)
         self.proxy_url = str(proxy_url or "").strip()
-        handlers = []
-        if self.proxy_url:
-            handlers.append(urllib.request.ProxyHandler({"http": self.proxy_url, "https": self.proxy_url}))
+        self._proxy_auth_url = _build_proxy_url(self.proxy_url, proxy_username, proxy_password)
+        handlers: List[urllib.request.BaseHandler] = [_NoRedirectHandler()]
+        if self._proxy_auth_url:
+            handlers.append(
+                urllib.request.ProxyHandler({
+                    "http": self._proxy_auth_url,
+                    "https": self._proxy_auth_url,
+                })
+            )
+        elif self.profile.get("bypass_system_proxy"):
+            handlers.append(urllib.request.ProxyHandler({}))
         self.opener = urllib.request.build_opener(*handlers)
-        self.proxy_auth = ""
-        if proxy_username:
-            token = f"{proxy_username}:{proxy_password}".encode("utf-8")
-            self.proxy_auth = "Basic " + base64.b64encode(token).decode("ascii")
 
     def _request(self, method: str, url: str, payload=None, timeout: int | None = None, max_attempts: int = 1):
-        if not self.api_key:
+        if not self.api_key and not _allows_empty_api_key(self.profile, url):
             raise APIClientError("该平台尚未保存 API Key")
         body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {
             "Accept": "application/json",
-            "Authorization": f"Bearer {self.api_key}",
             "User-Agent": f"WeChat-AI-Summary/{APP_VERSION}",
         }
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         if body is not None:
             headers["Content-Type"] = "application/json"
-        if self.proxy_auth:
-            headers["Proxy-Authorization"] = self.proxy_auth
         request_timeout = max(5, int(timeout or self.timeout))
         attempts = max(1, int(max_attempts))
         for attempt in range(attempts):
@@ -97,17 +177,26 @@ class CompatibleAIClient:
                         delay = float(retry_after)
                     except ValueError:
                         delay = 0.75 * (2 ** attempt)
-                    time.sleep(max(0.1, min(delay, 5.0)))
+                    time.sleep(max(0.1, min(delay, MAX_RETRY_AFTER_SECONDS)))
                     continue
                 self._raise_http_error(exc)
+            except (http.client.RemoteDisconnected, ConnectionResetError) as exc:
+                if attempt + 1 < attempts:
+                    time.sleep(0.75 * (2 ** attempt))
+                    continue
+                self._raise_network_error(exc, request_timeout)
             except (urllib.error.URLError, socket.timeout, TimeoutError) as exc:
+                reason = getattr(exc, "reason", None)
+                if isinstance(reason, (http.client.RemoteDisconnected, ConnectionResetError)) and attempt + 1 < attempts:
+                    time.sleep(0.75 * (2 ** attempt))
+                    continue
                 self._raise_network_error(exc, request_timeout)
             except json.JSONDecodeError:
                 raise APIClientError("平台返回了无法解析的响应") from None
         raise APIClientError("AI 平台请求失败")
 
     def _raise_http_error(self, exc: urllib.error.HTTPError) -> None:
-        if exc.code in {301, 302, 303, 307, 308}:
+        if exc.code in REDIRECT_HTTP_CODES:
             location = str((exc.headers or {}).get("Location") or "")
             host = urllib.parse.urlparse(location).hostname or "未知地址"
             if host.endswith("siliconflow.cn"):
@@ -122,7 +211,9 @@ class CompatibleAIClient:
             detail = _error_message(parsed) or detail
         except Exception:
             pass
-        if exc.code == 429:
+        if exc.code == 407:
+            detail = detail or "代理身份验证失败，请检查代理用户名和密码"
+        elif exc.code == 429:
             detail = detail or "请求过于频繁，请稍后重试"
         raise APIClientError(f"平台返回 HTTP {exc.code}：{detail}") from None
 
@@ -139,10 +230,7 @@ class CompatibleAIClient:
         winerror = getattr(reason, "winerror", None)
         if winerror == 10061 or isinstance(reason, ConnectionRefusedError):
             if self.proxy_url:
-                parsed_proxy = urllib.parse.urlparse(self.proxy_url)
-                proxy_target = parsed_proxy.hostname or "本地代理"
-                if parsed_proxy.port:
-                    proxy_target += f":{parsed_proxy.port}"
+                proxy_target = _format_proxy_target(self.proxy_url)
                 raise APIClientError(
                     f"无法连接代理 {proxy_target}；请启动代理软件，或在“AI 与代理设置”中清空代理地址"
                 ) from None
@@ -174,20 +262,31 @@ class CompatibleAIClient:
             raise APIClientError("平台连接成功，但没有返回可用模型；可检查 API Key 权限或手动填写模型名称")
         return models
 
-    def chat(self, system_prompt: str, user_prompt: str) -> Dict:
+    def chat(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        temperature: float | None = None,
+        json_mode: bool = False,
+    ) -> Dict:
         model = str(self.profile.get("model") or "").strip()
         if not model:
             raise APIClientError("请先选择或填写模型名称")
         url = _endpoint(str(self.profile.get("base_url") or ""), "chat/completions")
-        body = {
+        body: Dict = {
             "model": model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            "temperature": 0.2,
             "stream": False,
         }
+        resolved_temp = self._resolve_temperature(model, temperature)
+        if resolved_temp is not None:
+            body["temperature"] = resolved_temp
+        if json_mode or self.profile.get("json_mode"):
+            body["response_format"] = {"type": "json_object"}
         if self.profile.get("kind") == "openai":
             body["store"] = False
         if self.profile.get("kind") == "minimax" and model.lower().startswith("minimax-m3"):
@@ -203,3 +302,15 @@ class CompatibleAIClient:
         except (KeyError, IndexError, TypeError):
             raise APIClientError("平台响应中缺少模型输出文本") from None
         return {"content": content or "", "usage": payload.get("usage", {})}
+
+    def _resolve_temperature(self, model: str, override: float | None) -> float | None:
+        if override is not None:
+            return float(override)
+        if "temperature" in self.profile:
+            raw = self.profile.get("temperature")
+            if raw is None or raw == "":
+                return None
+            return float(raw)
+        if _is_reasoning_model(model):
+            return None
+        return 0.2

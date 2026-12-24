@@ -48,6 +48,15 @@ class RangeQueryTests(unittest.TestCase):
         )
         self.assertEqual(_chatroom_display_name_index(b"\x0a\xff"), {})
 
+    def test_nested_chatroom_member_wrapper_is_decoded(self):
+        blob = _bytes_field(
+            5, _chatroom_member_record("wxid_nested", "嵌套群昵称")
+        )
+        self.assertEqual(
+            _chatroom_display_name_index(blob),
+            {"wxid_nested": "嵌套群昵称"},
+        )
+
     def test_group_members_include_group_specific_display_name(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "contact.db")
@@ -107,8 +116,74 @@ class RangeQueryTests(unittest.TestCase):
         self.assertEqual(len(groups), 1)
         self.assertEqual(groups[0]["name"], "兼容群聊")
         self.assertEqual(groups[0]["owner"], "")
+        self.assertEqual(groups[0]["member_count"], 1)
         self.assertEqual(members[0]["username"], "wxid_alice")
         self.assertEqual(members[0]["display_name"], "群内 Alice")
+
+    def test_ext_buffer_member_without_group_name_uses_wechat_nickname(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "contact.db")
+            conn = sqlite3.connect(path)
+            conn.executescript(
+                "CREATE TABLE chat_room(id INTEGER, username TEXT, ext_buffer BLOB);"
+                "CREATE TABLE contact(id INTEGER, username TEXT, nick_name TEXT, remark TEXT);"
+            )
+            conn.execute(
+                "INSERT INTO chat_room VALUES(1, 'room@chatroom', ?)",
+                (_chatroom_member_record("wxid_bob"),),
+            )
+            conn.execute(
+                "INSERT INTO contact VALUES(7, 'wxid_bob', '微信 Bob', '本机备注 Bob')"
+            )
+            conn.commit()
+            conn.close()
+
+            db = WeChatDB.__new__(WeChatDB)
+            def contact_conn():
+                current = sqlite3.connect(path)
+                current.row_factory = sqlite3.Row
+                return current
+            db._contact_conn = contact_conn
+            members = db.get_group_members("room@chatroom")
+
+        self.assertEqual(len(members), 1)
+        self.assertEqual(members[0]["username"], "wxid_bob")
+        self.assertEqual(members[0]["display_name"], "")
+        self.assertEqual(members[0]["nick_name"], "微信 Bob")
+
+    def test_group_member_schema_accepts_camel_case_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "contact.db")
+            conn = sqlite3.connect(path)
+            conn.executescript(
+                "CREATE TABLE ChatRoom(id INTEGER, userName TEXT, extBuffer BLOB);"
+                "CREATE TABLE ChatRoomMember(roomId INTEGER, memberId INTEGER);"
+                "CREATE TABLE Contact(id INTEGER, userName TEXT, nickName TEXT, remark TEXT);"
+            )
+            conn.execute(
+                "INSERT INTO ChatRoom VALUES(1, 'room@chatroom', ?)",
+                (_chatroom_member_record("wxid_alice", "群昵称"),),
+            )
+            conn.execute("INSERT INTO ChatRoomMember VALUES(1, 9)")
+            conn.execute(
+                "INSERT INTO Contact VALUES(9, 'wxid_alice', '微信昵称', '备注名')"
+            )
+            conn.commit()
+            conn.close()
+
+            db = WeChatDB.__new__(WeChatDB)
+            db._db_files = []
+            def contact_conn():
+                current = sqlite3.connect(path)
+                current.row_factory = sqlite3.Row
+                return current
+            db._contact_conn = contact_conn
+            members = db.get_group_members("room@chatroom")
+            groups = db.get_groups()
+
+        self.assertEqual(members[0]["display_name"], "群昵称")
+        self.assertEqual(members[0]["nick_name"], "微信昵称")
+        self.assertEqual(groups[0]["username"], "room@chatroom")
 
     def test_group_listing_falls_back_to_contact_rows_without_chat_room(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -292,9 +367,15 @@ class RangeQueryTests(unittest.TestCase):
     def test_connected_account_header_does_not_use_contact_remark(self):
         class FakeDB:
             wxid = "wxid_self"
-            _keys = {"contact.db": b"key"}
+            _keys = {"message/message_0.db": b"key"}
             master_key = b"master"
             unkeyed = []
+
+            def _message_dbs(self):
+                return ["message/message_0.db"]
+
+            def _key_works(self, _rel):
+                return True
 
             def get_self_info(self):
                 return {
@@ -401,6 +482,26 @@ class RangeQueryTests(unittest.TestCase):
                 conn.close()
         self.assertEqual([row["content"] for row in rows], ["earlier", "later"])
 
+    def test_message_query_tolerates_missing_optional_columns(self):
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "CREATE TABLE Msg_test(local_id INT, local_type INT, real_sender_id INT, "
+            "create_time INT, message_content TEXT, sort_seq INT)"
+        )
+        conn.execute("CREATE INDEX Msg_test_SORTSEQ ON Msg_test(sort_seq)")
+        conn.execute(
+            "INSERT INTO Msg_test VALUES(1, 1, 3, 150, '兼容文本', 150000)"
+        )
+        db = WeChatDB.__new__(WeChatDB)
+        db._run_msg_query = lambda _user, build: build([(conn, "Msg_test")])
+        try:
+            rows = db.get_messages_in_range("room@chatroom", 100, 200, text_only=True)
+        finally:
+            conn.close()
+        self.assertEqual(rows[0]["content"], "兼容文本")
+        self.assertEqual(rows[0]["server_id"], 0)
+
     def test_new_message_pagination_does_not_drop_cross_shard_rows(self):
         conns = []
         for shard_index in range(2):
@@ -463,6 +564,117 @@ class RangeQueryTests(unittest.TestCase):
         self.assertEqual(len(result["messages"]), 601)
         self.assertEqual(result["latest_seq"], 601)
         self.assertEqual(reader.db.calls, [(0, 500, 0), (0, 500, 500)])
+
+    def test_same_sequence_late_message_is_not_lost_or_duplicated(self):
+        existing = {
+            "local_id": 1, "server_id": 1001, "sort_seq": 100,
+            "type": "文本", "sender_id": "wxid_sender",
+            "sender_username": "wxid_sender", "create_time": 100,
+            "content": "已存在",
+        }
+        late = dict(existing, local_id=2, server_id=1002, content="稍后写入")
+
+        class FakeDB:
+            wxid = "self"
+            def __init__(self):
+                self.calls = []
+            def get_messages(self, _group_id, limit):
+                self.assert_limit = limit
+                return [existing]
+            def get_new_messages(self, _group_id, since_seq, limit, offset):
+                self.calls.append((since_seq, limit, offset))
+                return [existing, late] if offset == 0 else []
+            def get_group_members(self, _group_id):
+                return [{
+                    "username": "wxid_sender", "display_name": "群昵称",
+                    "nick_name": "微信昵称", "remark": "备注名",
+                }]
+
+        reader = WeChat4Reader()
+        reader.db = FakeDB()
+        watermark = reader.latest_sequence("room@chatroom")
+        result = reader.read_new("room@chatroom", "群", watermark)
+        self.assertEqual([item.content for item in result["messages"]], ["稍后写入"])
+        self.assertEqual(result["latest_seq"], 100)
+        self.assertEqual(reader.db.calls, [(99, 500, 0)])
+
+    def test_live_cursor_does_not_advance_when_name_resolution_fails(self):
+        class FakeDB:
+            wxid = "self"
+            def get_group_members(self, _group_id):
+                raise RuntimeError("contact database busy")
+
+        reader = WeChat4Reader()
+        reader.db = FakeDB()
+        original = (10, {("server", "old")})
+        reader._live_seen["room@chatroom"] = original
+        with self.assertRaisesRegex(RuntimeError, "contact database busy"):
+            reader._convert_live_rows("room@chatroom", "群", 10, [{
+                "local_id": 2, "server_id": "new", "sort_seq": 11,
+                "type": "文本", "sender_id": "wxid_new",
+                "sender_username": "wxid_new", "create_time": 11,
+                "content": "新消息",
+            }])
+        self.assertEqual(reader._live_seen["room@chatroom"], original)
+
+    def test_unknown_live_sender_forces_group_name_refresh(self):
+        class FakeDB:
+            wxid = "self"
+            def __init__(self):
+                self.member_reads = 0
+            def get_group_members(self, _group_id):
+                self.member_reads += 1
+                if self.member_reads == 1:
+                    return []
+                return [{
+                    "username": "wxid_new", "display_name": "新成员群昵称",
+                    "nick_name": "微信昵称", "remark": "本机备注",
+                }]
+
+        reader = WeChat4Reader()
+        reader.db = FakeDB()
+        members = reader._members_for_rows("room@chatroom", [{
+            "sender_username": "wxid_new",
+        }])
+        self.assertEqual(members["wxid_new"], "新成员群昵称")
+        self.assertEqual(reader.db.member_reads, 2)
+
+    def test_reader_batch_queries_all_groups_once(self):
+        class FakeDB:
+            wxid = "self"
+            def __init__(self):
+                self.cursors = None
+            def get_new_messages_batch(self, cursors):
+                self.cursors = cursors
+                return {
+                    group_id: [{
+                        "local_id": index, "server_id": index,
+                        "sort_seq": 20 + index, "type": "文本",
+                        "sender_id": "wxid_sender",
+                        "sender_username": "wxid_sender",
+                        "create_time": 1789689600 + index,
+                        "content": group_id,
+                    }]
+                    for index, group_id in enumerate(cursors, 1)
+                }
+            def get_group_members(self, _group_id):
+                return [{
+                    "username": "wxid_sender", "display_name": "群昵称",
+                    "nick_name": "微信昵称", "remark": "",
+                }]
+
+        reader = WeChat4Reader()
+        reader.db = FakeDB()
+        groups = [
+            {"id": "a@chatroom", "name": "A"},
+            {"id": "b@chatroom", "name": "B"},
+        ]
+        result = reader.read_new_many(
+            groups, {"a@chatroom": 10, "b@chatroom": 20},
+        )
+        self.assertEqual(reader.db.cursors, {"a@chatroom": 9, "b@chatroom": 19})
+        self.assertEqual(set(result), {"a@chatroom", "b@chatroom"})
+        self.assertEqual(result["a@chatroom"]["messages"][0].sender_nickname, "群昵称")
 
     def test_group_message_prefix_overrides_wrong_numeric_sender_mapping(self):
         conn = sqlite3.connect(":memory:")

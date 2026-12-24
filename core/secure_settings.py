@@ -4,15 +4,30 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
 import os
+import shutil
 import threading
-import uuid
 import urllib.parse
+import uuid
 from ctypes import wintypes
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from config import DEFAULT_CONFIG, PROVIDER_DEFAULTS, SECRETS_PATH, SETTINGS_PATH
+
+
+LOGGER = logging.getLogger("wechat_ai_summary")
+_CRYPTPROTECT_UI_FORBIDDEN = 0x1
+_OPTIONAL_PROVIDER_KEYS = (
+    "chunk_token_limit",
+    "merge_token_limit",
+    "max_concurrency",
+    "temperature",
+    "json_mode",
+    "allow_empty_api_key",
+    "bypass_system_proxy",
+)
 
 
 def _looks_like_api_key(value: str) -> bool:
@@ -39,21 +54,36 @@ def _normalize_provider_base_url(kind: str, value: str) -> str:
     return value
 
 
-def _normalize_proxy_url(value: str) -> str:
-    value = str(value or "").strip()
-    if not value:
-        return ""
-    if "://" not in value:
-        value = "http://" + value
+def _extract_proxy_parts(value: str) -> Tuple[str, str, str]:
+    """Normalize proxy URL and strip any embedded username:password so secrets never hit settings.json."""
+    raw = str(value or "").strip()
+    if not raw:
+        return "", "", ""
+    if "://" not in raw:
+        raw = "http://" + raw
     try:
-        parsed = urllib.parse.urlsplit(value)
+        parsed = urllib.parse.urlsplit(raw)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise ValueError
-        if parsed.port is not None and not 1 <= parsed.port <= 65535:
+        port = parsed.port
+        if port is not None and not 1 <= port <= 65535:
             raise ValueError
     except (ValueError, TypeError):
         raise ValueError("代理地址格式不正确，请填写例如 http://127.0.0.1:7890") from None
-    return value.rstrip("/")
+
+    hostname = parsed.hostname
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
+    if port is not None:
+        host_part = f"{host_part}:{port}"
+    clean_url = urllib.parse.urlunsplit((parsed.scheme, host_part, parsed.path, "", "")).rstrip("/")
+    embedded_user = urllib.parse.unquote(parsed.username) if parsed.username else ""
+    embedded_pass = urllib.parse.unquote(parsed.password) if parsed.password else ""
+    return clean_url, embedded_user, embedded_pass
+
+
+def _normalize_proxy_url(value: str) -> str:
+    clean_url, _, _ = _extract_proxy_parts(value)
+    return clean_url
 
 
 class _DataBlob(ctypes.Structure):
@@ -65,41 +95,83 @@ def _blob(data: bytes):
     return _DataBlob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_byte))), buffer
 
 
+def _win32_dpapi_funcs():
+    """Return crypt32/kernel32 functions with explicit 64-bit-safe argtypes and restype."""
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+
+    crypt32.CryptProtectData.argtypes = [
+        ctypes.POINTER(_DataBlob),
+        wintypes.LPCWSTR,
+        ctypes.POINTER(_DataBlob),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(_DataBlob),
+    ]
+    crypt32.CryptProtectData.restype = wintypes.BOOL
+
+    crypt32.CryptUnprotectData.argtypes = [
+        ctypes.POINTER(_DataBlob),
+        ctypes.POINTER(wintypes.LPWSTR),
+        ctypes.POINTER(_DataBlob),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(_DataBlob),
+    ]
+    crypt32.CryptUnprotectData.restype = wintypes.BOOL
+
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    return crypt32, kernel32
+
+
 def protect_bytes(data: bytes) -> bytes:
     """Encrypt bytes for the current Windows user with DPAPI."""
     if os.name != "nt":
         raise RuntimeError("敏感配置加密仅支持 Windows")
-    in_blob, keepalive = _blob(data)
+    in_blob, _keepalive = _blob(data)
     out_blob = _DataBlob()
-    crypt32 = ctypes.windll.crypt32
-    kernel32 = ctypes.windll.kernel32
+    crypt32, kernel32 = _win32_dpapi_funcs()
     if not crypt32.CryptProtectData(
-        ctypes.byref(in_blob), "WeChatAISummary", None, None, None, 0,
+        ctypes.byref(in_blob),
+        "WeChatAISummary",
+        None,
+        None,
+        None,
+        _CRYPTPROTECT_UI_FORBIDDEN,
         ctypes.byref(out_blob),
     ):
         raise ctypes.WinError()
     try:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
-        kernel32.LocalFree(out_blob.pbData)
+        if out_blob.pbData:
+            kernel32.LocalFree(ctypes.cast(out_blob.pbData, ctypes.c_void_p))
 
 
 def unprotect_bytes(data: bytes) -> bytes:
     if os.name != "nt":
         raise RuntimeError("敏感配置解密仅支持 Windows")
-    in_blob, keepalive = _blob(data)
+    in_blob, _keepalive = _blob(data)
     out_blob = _DataBlob()
-    crypt32 = ctypes.windll.crypt32
-    kernel32 = ctypes.windll.kernel32
+    crypt32, kernel32 = _win32_dpapi_funcs()
     if not crypt32.CryptUnprotectData(
-        ctypes.byref(in_blob), None, None, None, None, 0,
+        ctypes.byref(in_blob),
+        None,
+        None,
+        None,
+        None,
+        _CRYPTPROTECT_UI_FORBIDDEN,
         ctypes.byref(out_blob),
     ):
         raise ctypes.WinError()
     try:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
-        kernel32.LocalFree(out_blob.pbData)
+        if out_blob.pbData:
+            kernel32.LocalFree(ctypes.cast(out_blob.pbData, ctypes.c_void_p))
 
 
 class SettingsStore:
@@ -111,6 +183,8 @@ class SettingsStore:
         self._lock = threading.RLock()
         self._settings: Dict[str, Any] = {}
         self._secrets: Dict[str, Any] = {}
+        self._secrets_load_failed = False
+        self.secrets_warning = ""
         self.reload()
 
     def reload(self) -> None:
@@ -121,24 +195,47 @@ class SettingsStore:
                     saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
                     if isinstance(saved, dict):
                         self._settings.update(saved)
-                except (OSError, json.JSONDecodeError):
-                    pass
+                except (OSError, json.JSONDecodeError) as exc:
+                    LOGGER.warning("读取设置文件失败，将使用默认配置：%s", exc)
             self._settings.setdefault("providers", [])
+
             self._secrets = {}
+            self._secrets_load_failed = False
+            self.secrets_warning = ""
             if self.secrets_path.exists():
                 try:
                     raw = unprotect_bytes(self.secrets_path.read_bytes())
                     parsed = json.loads(raw.decode("utf-8"))
                     if isinstance(parsed, dict):
                         self._secrets = parsed
-                except Exception:
+                except Exception as exc:
                     self._secrets = {}
-            if self._repair_provider_settings():
-                self.save()
+                    self._secrets_load_failed = True
+                    self.secrets_warning = (
+                        "敏感凭据文件解密失败，已保留原文件备份且不会自动覆盖；"
+                        "如更换了 Windows 用户或重装系统，请重新填写 API Key。"
+                    )
+                    LOGGER.warning("解密敏感配置失败：%s", exc)
+                    self._backup_corrupted_secrets()
 
-    def _repair_provider_settings(self) -> bool:
-        """Remove accidentally plaintext API keys from URL fields and restore provider defaults."""
-        changed = False
+            settings_changed, secrets_changed = self._repair_provider_settings()
+            if settings_changed:
+                self._save_settings()
+            if secrets_changed:
+                self._save_secrets(force=True)
+
+    def _backup_corrupted_secrets(self) -> None:
+        backup = self.secrets_path.with_suffix(self.secrets_path.suffix + ".bak")
+        try:
+            if self.secrets_path.exists() and not backup.exists():
+                shutil.copy2(self.secrets_path, backup)
+        except OSError as exc:
+            LOGGER.debug("备份敏感配置文件失败：%s", exc)
+
+    def _repair_provider_settings(self) -> Tuple[bool, bool]:
+        """Migrate accidentally plaintext API keys / proxy credentials out of settings.json."""
+        settings_changed = False
+        secrets_changed = False
         providers = list(self._settings.get("providers", []))
         api_keys = self._secrets.setdefault("api_keys", {})
         for profile in providers:
@@ -148,22 +245,38 @@ class SettingsStore:
                 profile_id = str(profile.get("id") or "")
                 if profile_id and not api_keys.get(profile_id):
                     api_keys[profile_id] = base_url
+                    secrets_changed = True
                 profile["base_url"] = PROVIDER_DEFAULTS.get(kind, {}).get("base_url", "")
-                changed = True
+                settings_changed = True
             elif kind in PROVIDER_DEFAULTS and kind != "custom":
-                # Built-in providers always use the bundled official API base.
                 repaired = PROVIDER_DEFAULTS[kind]["base_url"]
                 if repaired != base_url.rstrip("/"):
                     profile["base_url"] = repaired
-                    changed = True
+                    settings_changed = True
             else:
                 normalized = base_url.rstrip("/")
                 if normalized != base_url:
                     profile["base_url"] = normalized
-                    changed = True
-        if changed:
+                    settings_changed = True
+        if settings_changed:
             self._settings["providers"] = providers
-        return changed
+
+        raw_proxy = str(self._settings.get("proxy_url") or "").strip()
+        if raw_proxy:
+            try:
+                clean_proxy, embedded_user, embedded_pass = _extract_proxy_parts(raw_proxy)
+                if clean_proxy != raw_proxy:
+                    self._settings["proxy_url"] = clean_proxy
+                    settings_changed = True
+                if embedded_user and not self._settings.get("proxy_username"):
+                    self._settings["proxy_username"] = embedded_user
+                    settings_changed = True
+                if embedded_pass and not self._secrets.get("proxy_password"):
+                    self._secrets["proxy_password"] = embedded_pass
+                    secrets_changed = True
+            except ValueError:
+                pass
+        return settings_changed, secrets_changed
 
     def _write_json_atomic(self, path: Path, payload: Any) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -171,14 +284,27 @@ class SettingsStore:
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, path)
 
-    def save(self) -> None:
+    def _save_settings(self) -> None:
         with self._lock:
             self._write_json_atomic(self.settings_path, self._settings)
+
+    def _save_secrets(self, *, force: bool = False) -> None:
+        with self._lock:
+            if self._secrets_load_failed and not force:
+                LOGGER.warning("跳过覆盖无法解密的 secrets.bin，等待用户显式更新凭据")
+                return
             self.secrets_path.parent.mkdir(parents=True, exist_ok=True)
             encrypted = protect_bytes(json.dumps(self._secrets, ensure_ascii=False).encode("utf-8"))
             tmp = self.secrets_path.with_suffix(".tmp")
             tmp.write_bytes(encrypted)
             os.replace(tmp, self.secrets_path)
+            self._secrets_load_failed = False
+            self.secrets_warning = ""
+
+    def save(self) -> None:
+        with self._lock:
+            self._save_settings()
+            self._save_secrets(force=False)
 
     def get(self, key: str, default: Any = None) -> Any:
         with self._lock:
@@ -187,7 +313,7 @@ class SettingsStore:
     def set(self, key: str, value: Any) -> None:
         with self._lock:
             self._settings[key] = value
-            self.save()
+            self._save_settings()
 
     def public_settings(self) -> Dict[str, Any]:
         with self._lock:
@@ -195,6 +321,7 @@ class SettingsStore:
                 **{k: v for k, v in self._settings.items() if k != "providers"},
                 "providers": self.list_providers(),
                 "proxy_password_saved": bool(self._secrets.get("proxy_password")),
+                "secrets_warning": self.secrets_warning,
             }
 
     def list_providers(self) -> List[Dict[str, Any]]:
@@ -227,8 +354,6 @@ class SettingsStore:
             raw_submitted_base_url = str(payload.get("base_url") or "").strip()
             submitted_api_key = payload.get("api_key")
             if _looks_like_api_key(raw_submitted_base_url) and not submitted_api_key:
-                # Migrate values saved by older versions where the key could be
-                # pasted into the address field, even though built-ins now hide it.
                 submitted_api_key = raw_submitted_base_url
             submitted_base_url = (
                 raw_submitted_base_url
@@ -242,15 +367,24 @@ class SettingsStore:
             if submitted_base_url and not _valid_api_url(submitted_base_url):
                 raise ValueError("API 地址必须以 http:// 或 https:// 开头，不能填写 API Key")
             submitted_base_url = _normalize_provider_base_url(kind, submitted_base_url)
-            profile = {
+
+            providers = list(self._settings.get("providers", []))
+            existing_profile = next((item for item in providers if item.get("id") == profile_id), {})
+            profile: Dict[str, Any] = {
                 "id": profile_id,
                 "kind": kind,
                 "name": str(payload.get("name") or default["name"]).strip(),
                 "base_url": str(submitted_base_url or default["base_url"]).strip().rstrip("/"),
                 "model": str(payload.get("model") or "").strip(),
-                "timeout_seconds": max(10, min(int(payload.get("timeout_seconds", 180)), 600)),
+                "timeout_seconds": max(10, min(int(payload.get("timeout_seconds", existing_profile.get("timeout_seconds", 180))), 600)),
             }
-            providers = list(self._settings.get("providers", []))
+            for opt_key in _OPTIONAL_PROVIDER_KEYS:
+                if opt_key in payload:
+                    if payload[opt_key] is not None:
+                        profile[opt_key] = payload[opt_key]
+                elif opt_key in existing_profile:
+                    profile[opt_key] = existing_profile[opt_key]
+
             for index, existing in enumerate(providers):
                 if existing.get("id") == profile_id:
                     providers[index] = profile
@@ -258,10 +392,12 @@ class SettingsStore:
             else:
                 providers.append(profile)
             self._settings["providers"] = providers
+
+            self._save_settings()
             api_key = submitted_api_key
             if api_key is not None and str(api_key).strip():
                 self._secrets.setdefault("api_keys", {})[profile_id] = str(api_key).strip()
-            self.save()
+                self._save_secrets(force=True)
             return {**profile, "api_key_saved": bool(self._secrets.get("api_keys", {}).get(profile_id))}
 
     def delete_provider(self, profile_id: str) -> None:
@@ -269,18 +405,37 @@ class SettingsStore:
             self._settings["providers"] = [
                 item for item in self._settings.get("providers", []) if item.get("id") != profile_id
             ]
-            self._secrets.get("api_keys", {}).pop(profile_id, None)
+            had_secret = self._secrets.get("api_keys", {}).pop(profile_id, None) is not None
             if self._settings.get("active_provider_id") == profile_id:
                 self._settings["active_provider_id"] = ""
-            self.save()
+            self._save_settings()
+            if had_secret:
+                self._save_secrets(force=False)
 
-    def set_proxy(self, url: str, username: str = "", password: Optional[str] = None) -> None:
+    def set_proxy(
+        self,
+        url: str,
+        username: str = "",
+        password: Optional[str] = None,
+        *,
+        clear_password: bool = False,
+    ) -> None:
         with self._lock:
-            self._settings["proxy_url"] = _normalize_proxy_url(url)
-            self._settings["proxy_username"] = str(username or "").strip()
-            if password is not None:
-                if password:
-                    self._secrets["proxy_password"] = str(password)
-                else:
-                    self._secrets.pop("proxy_password", None)
-            self.save()
+            clean_url, embedded_user, embedded_pass = _extract_proxy_parts(url)
+            self._settings["proxy_url"] = clean_url
+            self._settings["proxy_username"] = str(username or "").strip() or embedded_user
+            self._save_settings()
+
+            secret_changed = False
+            if clear_password or password == "":
+                if self._secrets.pop("proxy_password", None) is not None:
+                    secret_changed = True
+            elif password is not None:
+                self._secrets["proxy_password"] = str(password)
+                secret_changed = True
+            elif embedded_pass:
+                self._secrets["proxy_password"] = embedded_pass
+                secret_changed = True
+
+            if secret_changed:
+                self._save_secrets(force=True)

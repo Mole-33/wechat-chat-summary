@@ -239,34 +239,65 @@ def _protobuf_fields(data: bytes) -> List[Tuple[int, int, object]]:
     return fields
 
 
-def _chatroom_display_name_index(ext_buffer) -> Dict[str, str]:
-    """Return member username -> group-specific display name for WeChat 4.x.
+_WECHAT_USERNAME_RE = re.compile(r"^[A-Za-z0-9_@.\-]{2,160}$")
 
-    ``chat_room.ext_buffer`` contains repeated field 1 member records. Within
-    each record, field 1 is the member username and field 2 is the name shown
-    specifically in that group.
+
+def _chatroom_member_name_index(ext_buffer) -> Dict[str, str]:
+    """Decode group members and their group-specific names from ext_buffer.
+
+    WeChat 4.x releases have used both a flat repeated member list and an
+    additional protobuf wrapper around that list.  Walk a small bounded depth
+    instead of assuming that every member record is directly under the root.
+    Blank group names are retained so callers can still join the username to
+    ``contact.nick_name`` without ever falling back to the local remark.
     """
-    names: Dict[str, str] = {}
-    for field_number, wire_type, value in _protobuf_fields(ext_buffer):
-        if field_number != 1 or wire_type != 2:
-            continue
-        member_fields = _protobuf_fields(value)
-        username_raw = next(
-            (item for number, kind, item in member_fields if number == 1 and kind == 2),
-            b"",
-        )
-        display_raw = next(
-            (item for number, kind, item in member_fields if number == 2 and kind == 2),
-            b"",
-        )
+    members: Dict[str, str] = {}
+
+    def decode_text(value) -> str:
+        if isinstance(value, memoryview):
+            value = value.tobytes()
+        if not isinstance(value, bytes):
+            return ""
         try:
-            username = username_raw.decode("utf-8").strip()
-            display_name = display_raw.decode("utf-8").strip()
-        except (AttributeError, UnicodeDecodeError):
-            continue
-        if username and display_name:
-            names[username] = display_name
-    return names
+            return value.decode("utf-8").replace("\x00", "").strip()
+        except UnicodeDecodeError:
+            return ""
+
+    def visit(payload, depth: int) -> None:
+        if depth > 4:
+            return
+        fields = _protobuf_fields(payload)
+        if not fields:
+            return
+        username_raw = next(
+            (item for number, kind, item in fields if number == 1 and kind == 2),
+            b"",
+        )
+        username = decode_text(username_raw)
+        if username and _WECHAT_USERNAME_RE.fullmatch(username):
+            display_raw = next(
+                (item for number, kind, item in fields if number == 2 and kind == 2),
+                b"",
+            )
+            display_name = decode_text(display_raw)
+            previous = members.get(username, "")
+            if username not in members or (display_name and not previous):
+                members[username] = display_name
+        for _number, kind, value in fields:
+            if kind == 2 and isinstance(value, (bytes, memoryview)):
+                visit(value, depth + 1)
+
+    visit(ext_buffer, 0)
+    return members
+
+
+def _chatroom_display_name_index(ext_buffer) -> Dict[str, str]:
+    """Return only non-empty group-specific display names."""
+    return {
+        username: display_name
+        for username, display_name in _chatroom_member_name_index(ext_buffer).items()
+        if display_name
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -568,6 +599,25 @@ def _find_account_dirs(db_dir: str) -> List[str]:
     return sorted(out)
 
 
+def _account_last_activity(account_dir: str) -> float:
+    """Return newest DB mtime while tolerating live file creation/removal."""
+    recent = 0.0
+    storage = os.path.join(account_dir, "db_storage")
+    try:
+        walker = os.walk(storage)
+        for root, _dirs, files in walker:
+            for name in files:
+                if not name.casefold().endswith(".db"):
+                    continue
+                try:
+                    recent = max(recent, os.path.getmtime(os.path.join(root, name)))
+                except OSError:
+                    continue
+    except OSError:
+        return recent
+    return recent
+
+
 class WeChatDB:
     """微信 4.x 本地数据库读取器"""
 
@@ -601,15 +651,7 @@ class WeChatDB:
         candidates = []
         for d in _find_account_dirs(self.db_dir):
             if os.path.isdir(os.path.join(d, "db_storage")):
-                recent = max(
-                    (
-                        os.path.getmtime(os.path.join(root, f))
-                        for root, _, files in os.walk(os.path.join(d, "db_storage"))
-                        for f in files
-                        if f.endswith(".db") and not f.endswith("-wal")
-                    ),
-                    default=0,
-                )
+                recent = _account_last_activity(d)
                 candidates.append((recent, os.path.basename(d)))
         if not candidates:
             raise RuntimeError("未找到任何已登录账号的数据库")
@@ -625,7 +667,8 @@ class WeChatDB:
             if os.path.normcase(os.path.relpath(root, base)).startswith("migrate"):
                 continue
             for name in names:
-                if not name.endswith(".db") or name.endswith("-wal") or name.endswith("-shm"):
+                lowered = name.casefold()
+                if not lowered.endswith(".db") or lowered.endswith("-wal") or lowered.endswith("-shm"):
                     continue
                 path = os.path.join(root, name)
                 files.append((os.path.relpath(path, base), path, os.path.getsize(path)))
@@ -639,24 +682,36 @@ class WeChatDB:
     def get_self_info(self) -> dict:
         """当前登录账号的昵称等信息"""
         for rel, path, _ in self._db_files:
-            if os.path.basename(path) != "contact.db":
+            if os.path.basename(path).casefold() != "contact.db":
                 continue
             conn = self._open(rel)
-            columns = self._table_columns(conn, "contact")
-            if "username" not in columns:
+            table = self._table_name(conn, "contact")
+            columns = self._table_columns(conn, table) if table else set()
+            username_col = self._pick_column(columns, "username", "user_name")
+            if not table or not username_col:
                 conn.close()
                 continue
-            nick_expr = "nick_name" if "nick_name" in columns else "'' AS nick_name"
-            remark_expr = "remark" if "remark" in columns else "'' AS remark"
-            where = "username=?"
+            nick_col = self._pick_column(columns, "nick_name", "nickname")
+            remark_col = self._pick_column(columns, "remark")
+            alias_col = self._pick_column(columns, "alias")
+            nick_expr = (
+                f"{self._quote_identifier(nick_col)} AS nick_name"
+                if nick_col else "'' AS nick_name"
+            )
+            remark_expr = (
+                f"{self._quote_identifier(remark_col)} AS remark"
+                if remark_col else "'' AS remark"
+            )
+            username_q = self._quote_identifier(username_col)
+            where = f"{username_q}=?"
             params = [self.wxid]
-            if "alias" in columns:
-                where += " OR alias=?"
+            if alias_col:
+                where += f" OR {self._quote_identifier(alias_col)}=?"
                 params.append(self.wxid)
             try:
                 row = conn.execute(
-                    f"SELECT username, {nick_expr}, {remark_expr} "
-                    f"FROM contact WHERE {where} LIMIT 1",
+                    f"SELECT {username_q} AS username, {nick_expr}, {remark_expr} "
+                    f"FROM {self._quote_identifier(table)} WHERE {where} LIMIT 1",
                     tuple(params),
                 ).fetchone()
             finally:
@@ -1614,9 +1669,13 @@ class WeChatDB:
         因此每次动态重扫磁盘并补齐新库密钥，而不是用 __init__ 时的静态缓存。
         """
         self._refresh_db_files()
+        pattern = re.compile(
+            r"^message[\\/](?:message(?:_\d+)?|msg_\d+)\.db$",
+            re.IGNORECASE,
+        )
         return sorted(
-            rel for rel, path, _ in self._db_files
-            if re.match(r"^message[\\/]message_\d+\.db$", rel.replace(os.sep, "/"))
+            rel for rel, _path, _ in self._db_files
+            if pattern.match(rel.replace(os.sep, "/"))
         )
 
     def _refresh_db_files(self) -> None:
@@ -1629,7 +1688,9 @@ class WeChatDB:
         try:
             cur = sorted(
                 n for n in os.listdir(msg_dir)
-                if n.endswith(".db") and not n.endswith("-wal") and not n.endswith("-shm")
+                if n.casefold().endswith(".db")
+                and not n.casefold().endswith("-wal")
+                and not n.casefold().endswith("-shm")
             )
         except OSError:
             return
@@ -1713,7 +1774,8 @@ class WeChatDB:
         """
         conns = []
         try:
-            conns = [self._open(rel) for rel in self._message_dbs()]
+            for rel in self._message_dbs():
+                conns.append(self._open(rel))
             found = self._find_msg_tables(user, conns)
         except sqlite3.DatabaseError as exc:
             for c in conns:
@@ -1773,6 +1835,36 @@ class WeChatDB:
                         conn.close()
         return None
 
+    def _run_multi_msg_query(self, users, build):
+        """Open message shards once and query several chats from one snapshot."""
+        user_list = list(dict.fromkeys(str(user) for user in users if user))
+        if not user_list:
+            return {}
+        for attempt in (0, 1):
+            conns = []
+            try:
+                for rel in self._message_dbs():
+                    conns.append(self._open(rel))
+                tables_by_user = {
+                    user: self._find_msg_tables(user, conns)
+                    for user in user_list
+                }
+                return build(tables_by_user)
+            except sqlite3.DatabaseError as exc:
+                if attempt or not _is_malformed(exc):
+                    raise
+                sys.stderr.write(
+                    "[wechatauto] 批量查询到库损坏(%s)，清缓存重建并重试\n" % exc
+                )
+                self._invalidate_cache()
+            finally:
+                for conn in conns:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        return {}
+
     # 跨分片统一排序键：分片间 local_id 会重复（每片从 1 起），
     # 必须在分片内固定 tie-break，否则同一 sort_seq 的先后会随扫描顺序漂移。
     # 方向选 local_id ASC：实测真实库中 main 的裸扫描在重复 sort_seq 组内
@@ -1805,11 +1897,12 @@ class WeChatDB:
         rows = []
         for conn, table in tables:
             try:
+                projection = self._message_projection(conn, table)
+                table_sql_ext = self._message_sql_fragment(conn, table, sql_ext)
+                table_order_ext = self._message_sql_fragment(conn, table, order_ext)
                 rows += conn.execute(
-                    "SELECT local_id, local_type, real_sender_id, create_time, "
-                    "message_content, source, packed_info_data, compress_content, "
-                    "server_id, sort_seq FROM %s %s %s%s" % (
-                        table, sql_ext, order_ext, limit_sql),
+                    "SELECT %s FROM %s %s %s%s" % (
+                        projection, table, table_sql_ext, table_order_ext, limit_sql),
                     params,
                 ).fetchall()
             except sqlite3.DatabaseError:
@@ -1872,6 +1965,8 @@ class WeChatDB:
         def range_rows(tables):
             rows = []
             for conn, table in tables:
+                projection = self._message_projection(conn, table)
+                table_where = self._message_sql_fragment(conn, table, where)
                 expected_index = table + "_SORTSEQ"
                 index_names = {
                     str(item[1]) for item in conn.execute(
@@ -1883,11 +1978,9 @@ class WeChatDB:
                     if expected_index in index_names else ""
                 )
                 rows += conn.execute(
-                    "SELECT local_id, local_type, real_sender_id, create_time, "
-                    "message_content, source, packed_info_data, compress_content, "
-                    "server_id, sort_seq FROM %s%s %s "
+                    "SELECT %s FROM %s%s %s "
                     "ORDER BY sort_seq ASC, local_id ASC LIMIT %d" % (
-                        table, index_sql, where, cap,
+                        projection, table, index_sql, table_where, cap,
                     ),
                     tuple(params),
                 ).fetchall()
@@ -2025,6 +2118,32 @@ class WeChatDB:
         rows.sort(key=lambda r: r["sort_seq"])
         return self._msg_rows_to_dicts(rows[skip:cap], user)
 
+    def get_new_messages_batch(self, cursors: Dict[str, int]) -> Dict[str, List[dict]]:
+        """Read several chats while opening and validating message shards once."""
+        clean = {
+            str(user): max(0, int(since_seq))
+            for user, since_seq in dict(cursors or {}).items()
+            if user
+        }
+        if not clean:
+            return {}
+
+        def query(tables_by_user):
+            result = {}
+            for user, since_seq in clean.items():
+                tables = tables_by_user.get(user, [])
+                rows = self._shard_rows(
+                    tables, "WHERE sort_seq > ?", (since_seq,),
+                    order_ext=self._MSG_ORDER_ASC, strict=True,
+                ) if tables else []
+                rows.sort(key=lambda row: (row["sort_seq"], row["local_id"]))
+                result[user] = self._msg_rows_to_dicts(rows, user)
+            return result
+
+        return self._run_multi_msg_query(clean, query) or {
+            user: [] for user in clean
+        }
+
     def _msg_rows_to_dicts(self, rows, user: str = "") -> List[dict]:
         """Convert rows and learn a sender map scoped to one group.
 
@@ -2114,6 +2233,7 @@ class WeChatDB:
             sender_username = sender_index.get(int(sender_id), "")
         return {
             "local_id": r["local_id"],
+            "server_id": r["server_id"],
             "type": mtype,
             "sender_id": sender_id,
             "sender_username": sender_username,
@@ -2158,7 +2278,7 @@ class WeChatDB:
         """会话列表（来自 session.db）"""
         sessions = []
         for rel, path, _ in self._db_files:
-            if os.path.basename(path) != "session.db":
+            if os.path.basename(path).casefold() != "session.db":
                 continue
             conn = self._open(rel)
             try:
@@ -2186,7 +2306,7 @@ class WeChatDB:
         """按昵称/备注/微信号搜索联系人"""
         results = []
         for rel, path, _ in self._db_files:
-            if os.path.basename(path) != "contact.db":
+            if os.path.basename(path).casefold() != "contact.db":
                 continue
             conn = self._open(rel)
             try:
@@ -2209,21 +2329,45 @@ class WeChatDB:
 
     def get_nickname(self, user: str) -> str:
         """通过微信号查微信昵称（群聊展示不使用本机通讯录备注）"""
-        for rel, path, _ in self._db_files:
-            if os.path.basename(path) != "contact.db":
-                continue
-            conn = self._open(rel)
-            try:
-                row = conn.execute(
-                    "SELECT nick_name FROM contact WHERE username=? LIMIT 1",
-                    (user,),
-                ).fetchone()
-            finally:
-                conn.close()
-            if row:
-                return str(row["nick_name"] or "").strip() or user
-            break
-        return user
+        return self.get_nicknames([user]).get(user, user)
+
+    def get_nicknames(self, users) -> Dict[str, str]:
+        """Resolve many WeChat nicknames with one contact database open."""
+        wanted = list(dict.fromkeys(
+            str(user).strip() for user in users if str(user).strip()
+        ))
+        if not wanted:
+            return {}
+        result = {user: user for user in wanted}
+        conn = self._contact_conn()
+        if conn is None:
+            return result
+        try:
+            table = self._table_name(conn, "contact")
+            columns = self._table_columns(conn, table) if table else set()
+            username_col = self._pick_column(columns, "username", "user_name")
+            nickname_col = self._pick_column(columns, "nick_name", "nickname")
+            if not table or not username_col or not nickname_col:
+                return result
+            table_q = self._quote_identifier(table)
+            username_q = self._quote_identifier(username_col)
+            nickname_q = self._quote_identifier(nickname_col)
+            for start in range(0, len(wanted), 500):
+                chunk = wanted[start:start + 500]
+                placeholders = ",".join("?" * len(chunk))
+                rows = conn.execute(
+                    f"SELECT {username_q} AS username, {nickname_q} AS nick_name "
+                    f"FROM {table_q} WHERE {username_q} IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall()
+                for row in rows:
+                    username = str(row["username"] or "").strip()
+                    nickname = str(row["nick_name"] or "").replace("\x00", "").strip()
+                    if username:
+                        result[username] = nickname or username
+        finally:
+            conn.close()
+        return result
 
     def username_by_nickname(self, nickname: str) -> Optional[str]:
         """通过昵称/备注反查微信号（contact.db）。
@@ -2257,7 +2401,7 @@ class WeChatDB:
     def _contact_conn(self) -> Optional[sqlite3.Connection]:
         """打开 contact.db（调用方负责 close）；失败返回 None。"""
         for rel, path, _ in self._db_files:
-            if os.path.basename(path) != "contact.db":
+            if os.path.basename(path).casefold() != "contact.db":
                 continue
             try:
                 return self._open(rel)
@@ -2266,15 +2410,101 @@ class WeChatDB:
         return None
 
     @staticmethod
-    def _table_columns(conn: sqlite3.Connection, table: str) -> set:
+    def _table_name(conn: sqlite3.Connection, *candidates: str) -> str:
+        """Resolve table spelling/casing used by a particular WeChat build."""
+        rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+        names = {str(row[0]).casefold(): str(row[0]) for row in rows}
+        for candidate in candidates:
+            found = names.get(str(candidate).casefold())
+            if found:
+                return found
+        return ""
+
+    @staticmethod
+    def _quote_identifier(value: str) -> str:
+        return '"' + str(value).replace('"', '""') + '"'
+
+    @staticmethod
+    def _pick_column(columns: set, *candidates: str) -> str:
+        """Resolve common snake/camel-case column spelling changes."""
+        folded = {str(column).casefold(): str(column) for column in columns}
+        compact = {
+            re.sub(r"[^a-z0-9]", "", str(column).casefold()): str(column)
+            for column in columns
+        }
+        for candidate in candidates:
+            found = folded.get(str(candidate).casefold())
+            if found:
+                return found
+            found = compact.get(re.sub(r"[^a-z0-9]", "", str(candidate).casefold()))
+            if found:
+                return found
+        return ""
+
+    @classmethod
+    def _table_columns(cls, conn: sqlite3.Connection, table: str) -> set:
         """Return a table's columns without assuming one WeChat 4.x schema."""
-        exists = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
-            (table,),
-        ).fetchone()
-        if not exists:
+        actual = cls._table_name(conn, table)
+        if not actual:
             return set()
-        return {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        quoted = cls._quote_identifier(actual)
+        return {row[1] for row in conn.execute(f"PRAGMA table_info({quoted})").fetchall()}
+
+    @classmethod
+    def _message_projection(cls, conn: sqlite3.Connection, table: str) -> str:
+        """Build a projection that tolerates optional message columns.
+
+        Some WeChat 4.x builds omit media-only columns from older shards. Text
+        reads only require the six core columns; projecting NULL/0 for optional
+        fields prevents one such shard from making the whole chat unreadable.
+        """
+        columns = cls._table_columns(conn, table)
+        required = (
+            "local_id", "local_type", "real_sender_id", "create_time",
+            "message_content", "sort_seq",
+        )
+        missing = [name for name in required if not cls._pick_column(columns, name)]
+        if missing:
+            raise sqlite3.DatabaseError(
+                "消息表缺少必要字段 %s: %s" % (", ".join(missing), table)
+            )
+
+        def expression(name: str, default: str = "NULL") -> str:
+            actual = cls._pick_column(columns, name)
+            if not actual:
+                return f"{default} AS {name}"
+            return f"{cls._quote_identifier(actual)} AS {name}"
+
+        return ", ".join([
+            expression("local_id"), expression("local_type"),
+            expression("real_sender_id"), expression("create_time"),
+            expression("message_content"), expression("source"),
+            expression("packed_info_data"), expression("compress_content"),
+            expression("server_id", "0"), expression("sort_seq"),
+        ])
+
+    @classmethod
+    def _message_sql_fragment(
+        cls, conn: sqlite3.Connection, table: str, fragment: str,
+    ) -> str:
+        """Translate canonical message fields to a build's actual spelling."""
+        columns = cls._table_columns(conn, table)
+        translated = str(fragment)
+        for canonical in (
+            "packed_info_data", "compress_content", "message_content",
+            "real_sender_id", "create_time", "local_type", "server_id",
+            "sort_seq", "local_id", "source",
+        ):
+            actual = cls._pick_column(columns, canonical)
+            if actual and actual != canonical:
+                translated = re.sub(
+                    rf"\b{re.escape(canonical)}\b",
+                    cls._quote_identifier(actual), translated,
+                    flags=re.IGNORECASE,
+                )
+        return translated
 
     def get_groups(self) -> List[dict]:
         """列出所有群聊。
@@ -2290,45 +2520,98 @@ class WeChatDB:
         conn = self._contact_conn()
         if conn is not None:
             try:
-                contact_columns = self._table_columns(conn, "contact")
-                if "username" in contact_columns:
-                    nick_expr = "nick_name" if "nick_name" in contact_columns else "'' AS nick_name"
+                contact_table = self._table_name(conn, "contact")
+                contact_columns = self._table_columns(conn, contact_table) if contact_table else set()
+                contact_id_col = self._pick_column(contact_columns, "id")
+                contact_username_col = self._pick_column(
+                    contact_columns, "username", "user_name"
+                )
+                contact_nick_col = self._pick_column(
+                    contact_columns, "nick_name", "nickname"
+                )
+                contact_remark_col = self._pick_column(contact_columns, "remark")
+                if contact_table and contact_username_col:
+                    username_q = self._quote_identifier(contact_username_col)
+                    nick_expr = (
+                        f"{self._quote_identifier(contact_nick_col)} AS nick_name"
+                        if contact_nick_col else "'' AS nick_name"
+                    )
                     for row in conn.execute(
-                        f"SELECT username, {nick_expr} FROM contact "
-                        "WHERE username LIKE '%@chatroom'"
+                        f"SELECT {username_q} AS username, {nick_expr} "
+                        f"FROM {self._quote_identifier(contact_table)} "
+                        f"WHERE {username_q} LIKE '%@chatroom'"
                     ).fetchall():
                         room_names[row["username"]] = row["nick_name"] or row["username"]
 
-                room_columns = self._table_columns(conn, "chat_room")
-                if {"id", "username"}.issubset(room_columns):
-                    owner_expr = "owner" if "owner" in room_columns else "'' AS owner"
+                room_table = self._table_name(conn, "chat_room", "chatroom")
+                room_columns = self._table_columns(conn, room_table) if room_table else set()
+                room_id_col = self._pick_column(room_columns, "id")
+                room_username_col = self._pick_column(
+                    room_columns, "username", "user_name"
+                )
+                room_owner_col = self._pick_column(room_columns, "owner")
+                room_ext_col = self._pick_column(
+                    room_columns, "ext_buffer", "extbuffer"
+                )
+                if room_table and room_id_col and room_username_col:
+                    owner_expr = (
+                        f"{self._quote_identifier(room_owner_col)} AS owner"
+                        if room_owner_col else "'' AS owner"
+                    )
+                    ext_expr = (
+                        f"{self._quote_identifier(room_ext_col)} AS ext_buffer"
+                        if room_ext_col else "NULL AS ext_buffer"
+                    )
                     rooms = conn.execute(
-                        f"SELECT id, username, {owner_expr} FROM chat_room"
+                        f"SELECT {self._quote_identifier(room_id_col)} AS id, "
+                        f"{self._quote_identifier(room_username_col)} AS username, "
+                        f"{owner_expr}, {ext_expr} FROM "
+                        f"{self._quote_identifier(room_table)}"
                     ).fetchall()
                     room_by_id = {
                         row["id"]: {
                             "id": row["id"], "username": row["username"],
                             "owner": row["owner"] or "",
+                            "ext_member_count": len(
+                                _chatroom_member_name_index(row["ext_buffer"])
+                            ),
                         }
                         for row in rooms if row["username"]
                     }
 
-                member_columns = self._table_columns(conn, "chatroom_member")
-                if room_by_id and {"room_id", "member_id"}.issubset(member_columns):
+                member_table = self._table_name(
+                    conn, "chatroom_member", "chat_room_member"
+                )
+                member_columns = self._table_columns(conn, member_table) if member_table else set()
+                member_room_col = self._pick_column(member_columns, "room_id", "roomid")
+                member_id_col = self._pick_column(member_columns, "member_id", "memberid")
+                if room_by_id and member_table and member_room_col and member_id_col:
                     placeholders = ",".join("?" * len(room_by_id))
                     members = conn.execute(
-                        "SELECT room_id, member_id FROM chatroom_member "
-                        "WHERE room_id IN (%s)" % placeholders,
+                        f"SELECT {self._quote_identifier(member_room_col)} AS room_id, "
+                        f"{self._quote_identifier(member_id_col)} AS member_id "
+                        f"FROM {self._quote_identifier(member_table)} WHERE "
+                        f"{self._quote_identifier(member_room_col)} IN ({placeholders})",
                         tuple(room_by_id.keys()),
                     ).fetchall()
                     member_ids = sorted({item["member_id"] for item in members})
-                    if member_ids and {"id", "username"}.issubset(contact_columns):
-                        nick_expr = "nick_name" if "nick_name" in contact_columns else "'' AS nick_name"
-                        remark_expr = "remark" if "remark" in contact_columns else "'' AS remark"
+                    if member_ids and contact_table and contact_id_col and contact_username_col:
+                        nick_expr = (
+                            f"{self._quote_identifier(contact_nick_col)} AS nick_name"
+                            if contact_nick_col else "'' AS nick_name"
+                        )
+                        remark_expr = (
+                            f"{self._quote_identifier(contact_remark_col)} AS remark"
+                            if contact_remark_col else "'' AS remark"
+                        )
                         mp = ",".join("?" * len(member_ids))
                         rows = conn.execute(
-                            f"SELECT id, username, {nick_expr}, {remark_expr} FROM contact "
-                            "WHERE id IN (%s)" % mp, tuple(member_ids),
+                            f"SELECT {self._quote_identifier(contact_id_col)} AS id, "
+                            f"{self._quote_identifier(contact_username_col)} AS username, "
+                            f"{nick_expr}, {remark_expr} FROM "
+                            f"{self._quote_identifier(contact_table)} WHERE "
+                            f"{self._quote_identifier(contact_id_col)} IN ({mp})",
+                            tuple(member_ids),
                         ).fetchall()
                         contact = {row["id"]: row for row in rows}
             finally:
@@ -2339,17 +2622,23 @@ class WeChatDB:
         # same-account fallback and resolve names from contact when possible.
         session_rooms = set()
         for rel, path, _ in self._db_files:
-            if os.path.basename(path) != "session.db":
+            if os.path.basename(path).casefold() != "session.db":
                 continue
             session_conn = None
             try:
                 session_conn = self._open(rel)
-                columns = self._table_columns(session_conn, "SessionTable")
-                if "username" in columns:
+                session_table = self._table_name(
+                    session_conn, "SessionTable", "session_table", "session"
+                )
+                columns = self._table_columns(session_conn, session_table) if session_table else set()
+                username_col = self._pick_column(columns, "username", "user_name")
+                if session_table and username_col:
+                    username_q = self._quote_identifier(username_col)
                     session_rooms.update(
                         row[0] for row in session_conn.execute(
-                            "SELECT username FROM SessionTable "
-                            "WHERE username LIKE '%@chatroom'"
+                            f"SELECT {username_q} FROM "
+                            f"{self._quote_identifier(session_table)} "
+                            f"WHERE {username_q} LIKE '%@chatroom'"
                         ).fetchall() if row[0]
                     )
             except (RuntimeError, sqlite3.DatabaseError):
@@ -2378,7 +2667,7 @@ class WeChatDB:
                 "username": room["username"],
                 "name": room_names.get(room["username"], room["username"]),
                 "owner": room["owner"],
-                "member_count": len(ms),
+                "member_count": max(len(ms), room.get("ext_member_count", 0)),
                 "members": ms,
             })
         known = {item["username"] for item in groups}
@@ -2448,52 +2737,123 @@ class WeChatDB:
         if not conn:
             return []
         rows = []
+        owner = ""
+        member_names: Dict[str, str] = {}
         try:
-            room_columns = self._table_columns(conn, "chat_room")
-            if not {"id", "username"}.issubset(room_columns):
+            room_table = self._table_name(conn, "chat_room", "chatroom")
+            if not room_table:
                 return []
-            owner_expr = "owner" if "owner" in room_columns else "'' AS owner"
-            ext_expr = "ext_buffer" if "ext_buffer" in room_columns else "NULL AS ext_buffer"
+            room_columns = self._table_columns(conn, room_table)
+            room_id_col = self._pick_column(room_columns, "id")
+            room_username_col = self._pick_column(room_columns, "username", "user_name")
+            if not room_id_col or not room_username_col:
+                return []
+            owner_col = self._pick_column(room_columns, "owner")
+            ext_col = self._pick_column(room_columns, "ext_buffer", "extbuffer")
+            room_table_q = self._quote_identifier(room_table)
+            room_id_q = self._quote_identifier(room_id_col)
+            room_username_q = self._quote_identifier(room_username_col)
+            owner_expr = (
+                f"{self._quote_identifier(owner_col)} AS owner"
+                if owner_col else "'' AS owner"
+            )
+            ext_expr = (
+                f"{self._quote_identifier(ext_col)} AS ext_buffer"
+                if ext_col else "NULL AS ext_buffer"
+            )
             room = conn.execute(
-                f"SELECT id, {owner_expr}, {ext_expr} FROM chat_room "
-                "WHERE username=? LIMIT 1",
+                f"SELECT {room_id_q} AS id, {owner_expr}, {ext_expr} "
+                f"FROM {room_table_q} WHERE {room_username_q}=? LIMIT 1",
                 (chatroom_wxid,),
             ).fetchone()
             if not room:
                 return []
-            display_names = _chatroom_display_name_index(room["ext_buffer"])
-            member_columns = self._table_columns(conn, "chatroom_member")
-            contact_columns = self._table_columns(conn, "contact")
-            if (
-                {"room_id", "member_id"}.issubset(member_columns)
-                and {"id", "username"}.issubset(contact_columns)
-            ):
-                nick_expr = "c.nick_name" if "nick_name" in contact_columns else "'' AS nick_name"
-                remark_expr = "c.remark" if "remark" in contact_columns else "'' AS remark"
+            owner = str(room["owner"] or "")
+            member_names = _chatroom_member_name_index(room["ext_buffer"])
+
+            member_table = self._table_name(
+                conn, "chatroom_member", "chat_room_member"
+            )
+            contact_table = self._table_name(conn, "contact")
+            member_columns = self._table_columns(conn, member_table) if member_table else set()
+            contact_columns = self._table_columns(conn, contact_table) if contact_table else set()
+            member_room_col = self._pick_column(member_columns, "room_id", "roomid")
+            member_id_col = self._pick_column(member_columns, "member_id", "memberid")
+            contact_id_col = self._pick_column(contact_columns, "id")
+            contact_username_col = self._pick_column(
+                contact_columns, "username", "user_name"
+            )
+            if all((
+                member_table, contact_table, member_room_col, member_id_col,
+                contact_id_col, contact_username_col,
+            )):
+                nick_col = self._pick_column(contact_columns, "nick_name", "nickname")
+                remark_col = self._pick_column(contact_columns, "remark")
+                nick_expr = (
+                    f"c.{self._quote_identifier(nick_col)} AS nick_name"
+                    if nick_col else "'' AS nick_name"
+                )
+                remark_expr = (
+                    f"c.{self._quote_identifier(remark_col)} AS remark"
+                    if remark_col else "'' AS remark"
+                )
                 rows = conn.execute(
-                    f"SELECT m.member_id, c.username, {nick_expr}, {remark_expr} "
-                    "FROM chatroom_member m "
-                    "LEFT JOIN contact c ON c.id = m.member_id "
-                    "WHERE m.room_id=? AND c.username IS NOT NULL",
+                    f"SELECT m.{self._quote_identifier(member_id_col)} AS member_id, "
+                    f"c.{self._quote_identifier(contact_username_col)} AS username, "
+                    f"{nick_expr}, {remark_expr} "
+                    f"FROM {self._quote_identifier(member_table)} m "
+                    f"LEFT JOIN {self._quote_identifier(contact_table)} c "
+                    f"ON c.{self._quote_identifier(contact_id_col)}="
+                    f"m.{self._quote_identifier(member_id_col)} "
+                    f"WHERE m.{self._quote_identifier(member_room_col)}=? "
+                    f"AND c.{self._quote_identifier(contact_username_col)} IS NOT NULL",
                     (room["id"],),
                 ).fetchall()
+
+            # ext_buffer can contain members that have not yet appeared in
+            # chatroom_member. Resolve all of them in one query, never via
+            # contact.remark, so newly joined users get the correct fallback.
+            known_rows = {str(row["username"] or "") for row in rows}
+            missing_users = [user for user in member_names if user not in known_rows]
+            if missing_users and contact_table and contact_username_col:
+                nick_col = self._pick_column(contact_columns, "nick_name", "nickname")
+                nick_expr = (
+                    f"{self._quote_identifier(nick_col)} AS nick_name"
+                    if nick_col else "'' AS nick_name"
+                )
+                for start in range(0, len(missing_users), 500):
+                    chunk = missing_users[start:start + 500]
+                    placeholders = ",".join("?" * len(chunk))
+                    rows += conn.execute(
+                        f"SELECT 0 AS member_id, "
+                        f"{self._quote_identifier(contact_username_col)} AS username, "
+                        f"{nick_expr}, '' AS remark FROM "
+                        f"{self._quote_identifier(contact_table)} WHERE "
+                        f"{self._quote_identifier(contact_username_col)} "
+                        f"IN ({placeholders})",
+                        tuple(chunk),
+                    ).fetchall()
         finally:
             conn.close()
         members = []
         for r in rows:
+            username = str(r["username"] or "").strip()
+            if not username:
+                continue
             members.append({
-                "username": r["username"],
-                "display_name": display_names.get(r["username"], ""),
+                "username": username,
+                "display_name": member_names.get(username, ""),
                 "nick_name": r["nick_name"],
                 "remark": r["remark"],
-                "is_owner": bool(room["owner"] and r["username"] == room["owner"]),
+                "is_owner": bool(owner and username == owner),
             })
         known = {item["username"] for item in members}
-        for username, display_name in display_names.items():
+        for username, display_name in member_names.items():
             if username not in known:
                 members.append({
                     "username": username, "display_name": display_name,
-                    "nick_name": "", "remark": "", "is_owner": False,
+                    "nick_name": "", "remark": "",
+                    "is_owner": bool(owner and username == owner),
                 })
         members.sort(key=lambda x: x["username"])
         return members
@@ -2528,7 +2888,7 @@ class WeChatDB:
     def _nickname_index(self) -> Dict[str, str]:
         idx = {}
         for rel, path, _ in self._db_files:
-            if os.path.basename(path) != "contact.db":
+            if os.path.basename(path).casefold() != "contact.db":
                 continue
             conn = self._open(rel)
             try:
@@ -2551,7 +2911,7 @@ class WeChatDB:
             return self._sender_id_cache
         idx: Dict[int, str] = {}
         for rel, path, _ in self._db_files:
-            if os.path.basename(path) != "message_resource.db":
+            if os.path.basename(path).casefold() != "message_resource.db":
                 continue
             conn = self._open(rel)
             try:
@@ -2805,15 +3165,7 @@ def list_accounts(db_dir: Optional[str] = None) -> List[dict]:
         return []
     out = []
     for d in _find_account_dirs(db_dir):
-        recent = max(
-            (
-                os.path.getmtime(os.path.join(root, f))
-                for root, _, files in os.walk(os.path.join(d, "db_storage"))
-                for f in files
-                if f.endswith(".db") and not f.endswith("-wal")
-            ),
-            default=0,
-        )
+        recent = _account_last_activity(d)
         account = os.path.basename(d)
         out.append({
             "account": account,

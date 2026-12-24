@@ -8,13 +8,17 @@ import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
+import secrets
 import socket
 import sys
+import threading
 import time
 import traceback
+import urllib.parse
 import urllib.request
 import webbrowser
 from pathlib import Path
+from typing import Optional, Tuple
 
 from config import APP_NAME, APP_VERSION, LOGS_DIR
 
@@ -22,7 +26,11 @@ from config import APP_NAME, APP_VERSION, LOGS_DIR
 LOGGER = logging.getLogger("wechat_ai_summary")
 PORT_START = 18989
 PORT_END = 19038
+INSTANCE_FILE = LOGS_DIR / "instance.json"
 _NULL_STREAMS = []
+
+# Always bypass system/environment HTTP proxies for local 127.0.0.1 probes.
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def ensure_standard_streams() -> None:
@@ -41,6 +49,7 @@ def ensure_standard_streams() -> None:
 
 
 def configure_logging() -> Path:
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
     log_path = LOGS_DIR / "app.log"
     if not LOGGER.handlers:
         LOGGER.setLevel(logging.INFO)
@@ -60,28 +69,110 @@ def show_error(message: str, log_path: Path | None = None) -> None:
         print(detail, file=sys.stderr)
 
 
+def _build_dashboard_url(port: int, token: str = "") -> str:
+    base = f"http://127.0.0.1:{port}"
+    if token:
+        return f"{base}/?token={urllib.parse.quote(token, safe='')}"
+    return base
+
+
+def _redact_url_for_log(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+
+
+def _probe_instance_port(port: int, timeout: float = 0.2) -> bool:
+    """Check whether our dashboard is listening on 127.0.0.1:port without using system proxy."""
+    for endpoint in ("/api/heartbeat", "/api/status"):
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{port}{endpoint}", method="GET")
+            with _LOCAL_OPENER.open(req, timeout=timeout) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            if payload.get("app_name") == APP_NAME:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _read_instance_record(instance_file: Optional[Path] = None) -> dict:
+    path = instance_file or INSTANCE_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_instance_record(port: int, token: str, instance_file: Optional[Path] = None) -> None:
+    path = instance_file or INSTANCE_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "app_name": APP_NAME,
+        "pid": os.getpid(),
+        "port": int(port),
+        "token": token,
+    }
+    tmp_path = path.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def _clear_instance_record(port: int, instance_file: Optional[Path] = None) -> None:
+    path = instance_file or INSTANCE_FILE
+    try:
+        record = _read_instance_record(path)
+        if record.get("pid") == os.getpid() and record.get("port") == port:
+            path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def find_free_port(start_port: int = PORT_START) -> int:
     for port in range(start_port, PORT_END + 1):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            if sock.connect_ex(("127.0.0.1", port)) != 0:
+            try:
+                sock.bind(("127.0.0.1", port))
                 return port
+            except OSError:
+                continue
     raise RuntimeError("本地端口 18989–19038 均被占用，请关闭占用端口的程序后重试")
 
 
-def find_existing_instance() -> str:
-    for port in range(PORT_START, PORT_END + 1):
+def bind_gui_server(start_port: int = PORT_START, *, session_token: str = "") -> Tuple[object, int]:
+    """Bind the HTTP server directly to the first available port to avoid TOCTOU races."""
+    from gui.server import create_gui_server
+
+    for port in range(start_port, PORT_END + 1):
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=0.15) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-            if payload.get("app_name") == APP_NAME:
-                return f"http://127.0.0.1:{port}"
-        except Exception:
+            server = create_gui_server(port, session_token=session_token)
+            return server, port
+        except OSError:
             continue
+    raise RuntimeError("本地端口 18989–19038 均被占用，请关闭占用端口的程序后重试")
+
+
+def find_existing_instance(*, scan_ports: bool = False, instance_file: Optional[Path] = None) -> str:
+    """Locate an already-running dashboard instance in O(1) via instance.json, with optional fallback scan."""
+    record = _read_instance_record(instance_file)
+    port = record.get("port")
+    if isinstance(port, int) and PORT_START <= port <= PORT_END:
+        if _probe_instance_port(port, timeout=0.25):
+            return _build_dashboard_url(port, str(record.get("token") or ""))
+
+    if not scan_ports:
+        return ""
+
+    for candidate in range(PORT_START, PORT_END + 1):
+        if candidate == port:
+            continue
+        if _probe_instance_port(candidate, timeout=0.15):
+            return _build_dashboard_url(candidate)
     return ""
 
 
 def open_existing_dashboard(url: str) -> None:
-    LOGGER.info("检测到已运行实例：%s", url)
+    LOGGER.info("检测到已运行实例：%s", _redact_url_for_log(url))
     if not webbrowser.open(url, new=2):
         show_error(f"应用已在后台运行，请在浏览器中打开：\n{url}")
 
@@ -92,10 +183,11 @@ def launch_default_browser(url: str) -> bool:
         LOGGER.info("测试模式：跳过默认浏览器")
         return True
     opened = bool(webbrowser.open(url, new=2))
+    safe_url = _redact_url_for_log(url)
     if opened:
-        LOGGER.info("已使用系统默认浏览器打开：%s", url)
+        LOGGER.info("已使用系统默认浏览器打开：%s", safe_url)
     else:
-        LOGGER.warning("系统未能自动打开默认浏览器：%s", url)
+        LOGGER.warning("系统未能自动打开默认浏览器：%s", safe_url)
     return opened
 
 
@@ -114,39 +206,48 @@ def run() -> None:
     log_path = configure_logging()
     LOGGER.info("启动 %s v%s，PID=%s", APP_NAME, APP_VERSION, os.getpid())
 
-    existing = find_existing_instance()
+    mutex_handle, already_exists = _create_single_instance_mutex()
+    if already_exists:
+        existing = find_existing_instance(scan_ports=False)
+        if existing:
+            open_existing_dashboard(existing)
+            return
+        for _ in range(20):
+            time.sleep(0.25)
+            existing = find_existing_instance(scan_ports=False)
+            if existing:
+                open_existing_dashboard(existing)
+                return
+        existing = find_existing_instance(scan_ports=True)
+        if existing:
+            open_existing_dashboard(existing)
+            return
+        raise RuntimeError("另一个实例正在启动，请稍候再试")
+
+    existing = find_existing_instance(scan_ports=False)
     if existing:
         open_existing_dashboard(existing)
         return
 
-    mutex_handle, already_exists = _create_single_instance_mutex()
-    if already_exists:
-        for _ in range(20):
-            time.sleep(0.25)
-            existing = find_existing_instance()
-            if existing:
-                open_existing_dashboard(existing)
-                return
-        raise RuntimeError("另一个实例正在启动，请稍候再试")
+    from gui.server import state
 
-    from http.server import ThreadingHTTPServer
-    from gui.server import AppHTTPRequestHandler, state
+    session_token = secrets.token_urlsafe(32)
+    server, port = bind_gui_server(PORT_START, session_token=session_token)
+    dashboard_url = _build_dashboard_url(port, session_token)
+    _write_instance_record(port, session_token)
 
-    port = find_free_port()
-    server = ThreadingHTTPServer(("127.0.0.1", port), AppHTTPRequestHandler)
-    url = f"http://127.0.0.1:{port}"
-    import threading
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
-    LOGGER.info("本地服务已启动：%s", url)
+    LOGGER.info("本地服务已启动：http://127.0.0.1:%s", port)
     state.restore_saved_session_async()
 
     try:
-        if not launch_default_browser(url):
-            show_error(f"无法自动打开默认浏览器，请手动访问：\n{url}", log_path)
+        if not launch_default_browser(dashboard_url):
+            show_error(f"无法自动打开默认浏览器，请手动访问：\n{dashboard_url}", log_path)
         while not state.should_exit:
             time.sleep(0.5)
     finally:
+        _clear_instance_record(port)
         state.cleanup()
         server.shutdown()
         server.server_close()

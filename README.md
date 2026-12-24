@@ -59,9 +59,9 @@ powershell -ExecutionPolicy Bypass -File .\tools\build_portable.ps1
 
 ```powershell
 .\.venv\Scripts\python.exe tools\build_update_manifest.py `
-  --asset "dist\WeChatAISummary-v1.0-windows-x64.zip" `
-  --url "https://github.com/Mole-33/wechat-chat-summary/releases/download/v1.0/WeChatAISummary-v1.0-windows-x64.zip" `
-  --version "1.0" --adapter-version "wechat4-1.2.2.3" `
+  --asset "dist\WeChatAISummary-v1.1-windows-x64.zip" `
+  --url "https://github.com/Mole-33/wechat-chat-summary/releases/download/v1.1/WeChatAISummary-v1.1-windows-x64.zip" `
+  --version "1.1" --adapter-version "wechat4-1.2.2.3" `
   --private-key ".secrets\update-signing-key.pem" `
   --output "dist\update-manifest.json"
 ```

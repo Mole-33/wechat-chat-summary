@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 APP_NAME = "微信群聊 AI 总结助手"
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 GITHUB_REPOSITORY = "Mole-33/wechat-chat-summary"
 
 if getattr(sys, "frozen", False):
@@ -33,8 +33,12 @@ SETTINGS_PATH = DATA_DIR / "settings.json"
 SECRETS_PATH = DATA_DIR / "secrets.bin"
 DB_PATH = DATA_DIR / "wechat_summary_stats.db"
 
-for directory in (DATA_DIR, REPORTS_DIR, EXPORTS_DIR, LOGS_DIR, RUNTIME_DIR):
-    directory.mkdir(parents=True, exist_ok=True)
+
+def ensure_app_dirs() -> None:
+    """Create persistent application directories on demand instead of at import time."""
+    for directory in (DATA_DIR, REPORTS_DIR, LOGS_DIR):
+        directory.mkdir(parents=True, exist_ok=True)
+
 
 DEFAULT_CONFIG = {
     "poll_interval_seconds": 2.0,

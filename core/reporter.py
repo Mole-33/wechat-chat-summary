@@ -1,24 +1,47 @@
+"""Report and Excel exporter with formula-injection protection and lazy rich console support."""
+
+from __future__ import annotations
+
 from pathlib import Path
 from typing import List, Optional
-import openpyxl
-from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-from openpyxl.utils import get_column_letter
-from rich.console import Console
-from rich.table import Table
-from rich.panel import Panel
-from rich.text import Text
 
-from core.models import GroupDailySummary, ChatMessage
+import openpyxl
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+
 from config import REPORTS_DIR
+from core.models import ChatMessage, GroupDailySummary
+
+
+MAX_COL_WIDTH = 60
+MIN_COL_WIDTH = 12
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _sanitize_excel_text(value: object, *, allow_dash_placeholder: bool = False) -> str:
+    """Remove illegal XML control characters and neutralize Excel formula injection."""
+    text = ILLEGAL_CHARACTERS_RE.sub("", "" if value is None else str(value))
+    if allow_dash_placeholder and text == "-":
+        return text
+    if text and text[0] in _FORMULA_PREFIXES:
+        return "'" + text
+    return text
 
 
 class ReportGenerator:
-    """报表与可视化生成器，支持控制台打印、文字简报与专业 Excel 报表导出"""
+    """报表与可视化生成器，支持控制台打印、文字简报与安全 Excel 报表导出"""
 
     def __init__(self, output_dir: Optional[Path] = None):
-        self.output_dir = output_dir or REPORTS_DIR
+        self.output_dir = Path(output_dir or REPORTS_DIR)
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        self.console = Console(force_terminal=True, legacy_windows=False)
+        self._console = None
+
+    def _get_console(self):
+        if self._console is None:
+            from rich.console import Console
+            self._console = Console(force_terminal=True, legacy_windows=False)
+        return self._console
 
     def generate_text_brief(self, summary: GroupDailySummary, top_n: int = 10) -> str:
         """生成精炼美观的微信群排行榜文字简报（可直接复制发到群内）"""
@@ -31,7 +54,9 @@ class ReportGenerator:
         ]
 
         if summary.peak_hour is not None:
-            lines.append(f"⏰ 最热活跃时段：{summary.peak_hour:02d}:00 - {summary.peak_hour+1:02d}:00 ({summary.peak_hour_count}条)")
+            lines.append(
+                f"⏰ 最热活跃时段：{summary.peak_hour:02d}:00 - {summary.peak_hour + 1:02d}:00 ({summary.peak_hour_count}条)"
+            )
 
         lines.append("═" * 32)
         lines.append(f"🏆 今日发言活跃榜 TOP {min(top_n, len(summary.member_stats))}：")
@@ -50,20 +75,29 @@ class ReportGenerator:
         return "\n".join(lines)
 
     def print_console_table(self, summary: GroupDailySummary, top_n: int = 15):
-        """在控制台输出高颜值、彩色格式的每日统计面板"""
-        title = f"[bold cyan]📊 微信群每日统计分析 - {summary.group_name} ({summary.date_str})[/bold cyan]"
+        """在控制台输出彩色统计面板；未安装 rich 时自动降级为纯文本简报"""
+        try:
+            from rich.panel import Panel
+            from rich.table import Table
+            console = self._get_console()
+        except ImportError:
+            print(self.generate_text_brief(summary, top_n=top_n))
+            return
 
-        # 核心指标面板
-        peak_info = f"{summary.peak_hour:02d}:00 - {summary.peak_hour+1:02d}:00 ({summary.peak_hour_count}条)" if summary.peak_hour is not None else "暂无"
+        title = f"[bold cyan]📊 微信群每日统计分析 - {summary.group_name} ({summary.date_str})[/bold cyan]"
+        peak_info = (
+            f"{summary.peak_hour:02d}:00 - {summary.peak_hour + 1:02d}:00 ({summary.peak_hour_count}条)"
+            if summary.peak_hour is not None
+            else "暂无"
+        )
         kpi_text = (
             f"[bold]总发言条数:[/bold] [yellow]{summary.total_messages:,}[/yellow] 条   |   "
             f"[bold]发言群员:[/bold] [green]{summary.total_members_spoke}[/green] 人   |   "
             f"[bold]总字数:[/bold] [magenta]{summary.total_words:,}[/magenta] 字   |   "
             f"[bold]最热时段:[/bold] [cyan]{peak_info}[/cyan]"
         )
-        self.console.print(Panel(kpi_text, title=title, border_style="cyan"))
+        console.print(Panel(kpi_text, title=title, border_style="cyan"))
 
-        # 群员排行榜表格
         table = Table(title=f"🏆 今日群员发言榜 (TOP {min(top_n, len(summary.member_stats))})", border_style="blue")
         table.add_column("排名", justify="center", style="bold")
         table.add_column("群员昵称", style="bold green", min_width=16)
@@ -86,27 +120,29 @@ class ReportGenerator:
                 f"{stat.total_words:,}",
                 f"{stat.avg_words_per_msg}",
                 stat.first_msg_time or "-",
-                stat.last_msg_time or "-"
+                stat.last_msg_time or "-",
             )
 
-        self.console.print(table)
+        console.print(table)
 
     def export_to_excel(
         self,
         summary: GroupDailySummary,
         messages: Optional[List[ChatMessage]] = None,
-        output_path: Optional[Path] = None
+        output_path: Optional[Path] = None,
     ) -> Path:
-        """导出专业格式的 Excel 工作簿，含排行榜、24小时时段分布及全天明细"""
+        """导出专业格式的 Excel 工作簿，含公式注入防护、非法字符清洗与列宽上限"""
         if output_path is None:
-            # 安全文件名过滤
-            safe_group = "".join(c for c in summary.group_name if c.isalnum() or c in ('_', '-'))
+            safe_group = "".join(c for c in summary.group_name if c.isalnum() or c in ("_", "-")).strip("_-")
+            safe_group = safe_group[:48] or "未命名群聊"
             filename = f"微信群统计_{safe_group}_{summary.date_str}.xlsx"
             output_path = self.output_dir / filename
+        else:
+            output_path = Path(output_path)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
 
         wb = openpyxl.Workbook()
 
-        # 样式定义
         header_font = Font(name="Microsoft YaHei", size=11, bold=True, color="FFFFFF")
         header_fill = PatternFill(start_color="2B579A", end_color="2B579A", fill_type="solid")
         title_font = Font(name="Microsoft YaHei", size=14, bold=True, color="2B579A")
@@ -116,36 +152,37 @@ class ReportGenerator:
             left=Side(style="thin", color="D3D3D3"),
             right=Side(style="thin", color="D3D3D3"),
             top=Side(style="thin", color="D3D3D3"),
-            bottom=Side(style="thin", color="D3D3D3")
+            bottom=Side(style="thin", color="D3D3D3"),
         )
         center_align = Alignment(horizontal="center", vertical="center")
         left_align = Alignment(horizontal="left", vertical="center")
+        left_wrap_align = Alignment(horizontal="left", vertical="top", wrap_text=True)
         right_align = Alignment(horizontal="right", vertical="center")
 
-        # -----------------------------------------------------------------
         # Sheet 1: 群员发言排行榜与每日概览
-        # -----------------------------------------------------------------
         ws1 = wb.active
         ws1.title = "今日排行与概览"
         ws1.views.sheetView[0].showGridLines = True
 
-        # 标题栏
         ws1.merge_cells("A1:G1")
-        ws1["A1"] = f"【{summary.group_name}】每日聊天统计报表 - {summary.date_str}"
+        ws1["A1"] = _sanitize_excel_text(f"【{summary.group_name}】每日聊天统计报表 - {summary.date_str}")
         ws1["A1"].font = title_font
         ws1["A1"].alignment = center_align
 
-        # 核心 KPI 汇总卡片
         kpis = [
             ("总发言条数", f"{summary.total_messages:,} 条"),
             ("活跃群员数", f"{summary.total_members_spoke} 人"),
             ("全天总字数", f"{summary.total_words:,} 字"),
-            ("最热时段", f"{summary.peak_hour:02d}:00 - {summary.peak_hour+1:02d}:00 ({summary.peak_hour_count}条)" if summary.peak_hour is not None else "-")
+            (
+                "最热时段",
+                f"{summary.peak_hour:02d}:00 - {summary.peak_hour + 1:02d}:00 ({summary.peak_hour_count}条)"
+                if summary.peak_hour is not None
+                else "-",
+            ),
         ]
-        ws1.append([])  # 空行
+        ws1.append([])
         for idx, (label, val) in enumerate(kpis, 1):
             col_letter = get_column_letter(idx * 2 - 1)
-            next_col = get_column_letter(idx * 2)
             ws1[f"{col_letter}3"] = label
             ws1[f"{col_letter}3"].font = regular_font
             ws1[f"{col_letter}3"].alignment = center_align
@@ -153,9 +190,8 @@ class ReportGenerator:
             ws1[f"{col_letter}4"].font = bold_font
             ws1[f"{col_letter}4"].alignment = center_align
 
-        ws1.append([])  # 空行 (row 5)
+        ws1.append([])
 
-        # 排行榜表头
         headers1 = ["名次", "群员昵称", "发言条数", "条数占比", "总发言字数", "首条发言时间", "最后发言时间"]
         ws1.append(headers1)
         header_row = 6
@@ -166,20 +202,18 @@ class ReportGenerator:
             cell.alignment = center_align
             cell.border = thin_border
 
-        # 填入群员统计明细
         for stat in summary.member_stats:
             row_vals = [
                 stat.rank,
-                stat.nickname,
+                _sanitize_excel_text(stat.nickname),
                 stat.message_count,
                 stat.ratio,
                 stat.total_words,
-                stat.first_msg_time or "-",
-                stat.last_msg_time or "-"
+                _sanitize_excel_text(stat.first_msg_time or "-", allow_dash_placeholder=True),
+                _sanitize_excel_text(stat.last_msg_time or "-", allow_dash_placeholder=True),
             ]
             ws1.append(row_vals)
             curr_row = ws1.max_row
-            # 格式化
             ws1.cell(row=curr_row, column=1).alignment = center_align
             ws1.cell(row=curr_row, column=2).alignment = left_align
             ws1.cell(row=curr_row, column=3).alignment = right_align
@@ -195,9 +229,7 @@ class ReportGenerator:
                 c.font = regular_font
                 c.border = thin_border
 
-        # -----------------------------------------------------------------
         # Sheet 2: 24小时时段分布
-        # -----------------------------------------------------------------
         ws2 = wb.create_sheet(title="24小时时段分布")
         ws2.views.sheetView[0].showGridLines = True
         headers2 = ["时段", "消息条数", "全天占比"]
@@ -212,8 +244,7 @@ class ReportGenerator:
         for h in range(24):
             cnt = summary.hourly_distribution.get(h, 0)
             ratio = (cnt / summary.total_messages) if summary.total_messages > 0 else 0.0
-            row_data = [f"{h:02d}:00 - {h+1:02d}:00", cnt, ratio]
-            ws2.append(row_data)
+            ws2.append([f"{h:02d}:00 - {h + 1:02d}:00", cnt, ratio])
             curr_row = ws2.max_row
             ws2.cell(row=curr_row, column=1).alignment = center_align
             ws2.cell(row=curr_row, column=2).alignment = right_align
@@ -225,9 +256,7 @@ class ReportGenerator:
                 c.font = regular_font
                 c.border = thin_border
 
-        # -----------------------------------------------------------------
         # Sheet 3: 全天消息明细（若提供）
-        # -----------------------------------------------------------------
         if messages:
             ws3 = wb.create_sheet(title="全天消息明细")
             ws3.views.sheetView[0].showGridLines = True
@@ -244,35 +273,41 @@ class ReportGenerator:
                 ws3.append([
                     idx,
                     msg.time_str,
-                    msg.sender_nickname,
-                    msg.msg_type,
-                    msg.content,
-                    msg.word_count
+                    _sanitize_excel_text(msg.sender_nickname),
+                    _sanitize_excel_text(msg.msg_type),
+                    _sanitize_excel_text(msg.content),
+                    msg.word_count,
                 ])
                 curr_row = ws3.max_row
                 ws3.cell(row=curr_row, column=1).alignment = center_align
                 ws3.cell(row=curr_row, column=2).alignment = center_align
                 ws3.cell(row=curr_row, column=3).alignment = left_align
                 ws3.cell(row=curr_row, column=4).alignment = center_align
-                ws3.cell(row=curr_row, column=5).alignment = left_align
+                ws3.cell(row=curr_row, column=5).alignment = left_wrap_align
                 ws3.cell(row=curr_row, column=6).alignment = right_align
                 for col_idx in range(1, len(headers3) + 1):
                     c = ws3.cell(row=curr_row, column=col_idx)
                     c.font = regular_font
                     c.border = thin_border
 
-        # 自动调整各列宽度
+        # 自动调整各列宽度（跳过合并单元格并限制最大宽度）
         for ws in wb.worksheets:
+            merged_coords = {
+                coord for rng in ws.merged_cells.ranges for coord in rng.cells
+            }
             for col in ws.columns:
                 max_len = 0
-                col_letter = get_column_letter(col[0].column)
+                col_idx = col[0].column
+                col_letter = get_column_letter(col_idx)
                 for cell in col:
+                    if (cell.row, cell.column) in merged_coords:
+                        continue
                     val_str = str(cell.value or "")
-                    # 中文字符长度计算加权
-                    w = sum(2 if ord(ch) > 127 else 1 for ch in val_str)
+                    first_line = val_str.splitlines()[0] if val_str else ""
+                    w = sum(2 if ord(ch) > 127 else 1 for ch in first_line[:MAX_COL_WIDTH])
                     if w > max_len:
                         max_len = w
-                ws.column_dimensions[col_letter].width = max(max_len + 3, 12)
+                ws.column_dimensions[col_letter].width = min(max(max_len + 3, MIN_COL_WIDTH), MAX_COL_WIDTH)
 
         wb.save(output_path)
         return output_path

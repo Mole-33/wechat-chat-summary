@@ -12,6 +12,10 @@ from config import DB_PATH
 from core.models import GroupDailySummary, MemberDailyStat
 
 
+SCHEMA_VERSION = 2
+BUSY_TIMEOUT_MS = 5000
+
+
 class StorageManager:
     def __init__(self, db_path: Optional[Path] = None):
         self.db_path = Path(db_path or DB_PATH)
@@ -23,12 +27,22 @@ class StorageManager:
         conn = sqlite3.connect(self.db_path, timeout=10)
         conn.row_factory = sqlite3.Row
         try:
+            conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+            conn.execute("PRAGMA foreign_keys = ON")
             yield conn
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
     def init_db(self) -> None:
         with self._get_connection() as conn:
+            try:
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA synchronous = NORMAL")
+            except sqlite3.DatabaseError:
+                pass
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS daily_group_stats (
@@ -66,6 +80,8 @@ class StorageManager:
                     meta_key TEXT PRIMARY KEY,
                     meta_value TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_daily_group_stats_group_date
+                    ON daily_group_stats(group_id, date_str DESC);
                 """
             )
             columns = {
@@ -98,6 +114,9 @@ class StorageManager:
                     FROM daily_member_stats_legacy"""
                 )
                 conn.execute("DROP TABLE daily_member_stats_legacy")
+            current_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if current_version < SCHEMA_VERSION:
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
 
     def replace_daily_summary(self, group_id: str, summary: GroupDailySummary) -> None:
@@ -195,10 +214,19 @@ class StorageManager:
         )
 
     def get_all_groups(self) -> List[Dict[str, str]]:
+        """Return one entry per group_id using the most recent group_name."""
         with self._get_connection() as conn:
             rows = conn.execute(
-                """SELECT group_id, group_name, MAX(date_str) AS last_date
-                FROM daily_group_stats GROUP BY group_id, group_name
+                """SELECT group_id, group_name, date_str AS last_date
+                FROM (
+                    SELECT group_id, group_name, date_str,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY group_id
+                               ORDER BY date_str DESC, refreshed_at DESC
+                           ) AS rn
+                    FROM daily_group_stats
+                )
+                WHERE rn = 1
                 ORDER BY group_name"""
             ).fetchall()
         return [dict(row) for row in rows]

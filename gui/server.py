@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
-import json
+import copy
 import ctypes
+import hmac
+import json
 import logging
 import mimetypes
 import os
+import re
+import secrets
 import sys
 import threading
 import time
-import traceback
 import urllib.parse
 import uuid
-from datetime import date, datetime, time as dt_time, timedelta
+from datetime import date, datetime, time as dt_time
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -29,14 +33,24 @@ from core.summarizer import summarize_messages, summary_to_markdown
 from core.updater import UpdateManager
 from listeners.wechat4_reader import WeChat4Reader
 
+try:
+    from core.ai_client import _allows_empty_api_key
+except ImportError:  # pragma: no cover - backwards compatibility with older ai_client
+    def _allows_empty_api_key(_profile: Dict[str, Any], _url: str) -> bool:
+        return False
+
 
 LOGGER = logging.getLogger("wechat_ai_summary")
+SESSION_COOKIE_NAME = "wechat_ai_session"
+SESSION_HEADER_NAME = "X-Session-Token"
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_PUBLIC_API_PATHS = {"/api/heartbeat"}
 
 
 if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-    STATIC_DIR = Path(sys._MEIPASS) / "gui" / "static"
+    STATIC_DIR = (Path(sys._MEIPASS) / "gui" / "static").resolve()
 else:
-    STATIC_DIR = Path(__file__).resolve().parent / "static"
+    STATIC_DIR = (Path(__file__).resolve().parent / "static").resolve()
 
 
 def _parse_datetime(value: str, field: str) -> datetime:
@@ -47,6 +61,50 @@ def _parse_datetime(value: str, field: str) -> datetime:
     if parsed.tzinfo is not None:
         parsed = parsed.astimezone().replace(tzinfo=None)
     return parsed
+
+
+def _sanitize_filename_part(value: str, fallback: str = "群聊") -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", str(value or "").strip())
+    cleaned = cleaned.strip(" ._")
+    return cleaned[:48] or fallback
+
+
+def _markdown_to_plain_text(text: str) -> str:
+    """Strip common Markdown formatting for clean .txt export."""
+    plain = re.sub(r"(?m)^#{1,6}\s+", "", text)
+    plain = re.sub(r"(?m)^>\s?", "", plain)
+    plain = re.sub(r"\*\*(.+?)\*\*", r"\1", plain)
+    plain = re.sub(r"`([^`]+)`", r"\1", plain)
+    return plain
+
+
+def _parse_host_header(host_header: str) -> tuple[str, Optional[int]]:
+    raw = str(host_header or "").strip().lower()
+    if not raw or "/" in raw or "@" in raw or " " in raw:
+        return "", None
+    parsed = urllib.parse.urlsplit(f"http://{raw}")
+    try:
+        port = parsed.port
+    except ValueError:
+        return "", None
+    return (parsed.hostname or "").lower(), port
+
+
+def _is_allowed_loopback_origin(origin: str, server_port: int) -> bool:
+    raw = str(origin or "").strip()
+    if not raw or raw.lower() == "null":
+        return False
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme != "http":
+        return False
+    hostname = (parsed.hostname or "").lower()
+    if hostname not in _LOOPBACK_HOSTS:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    return port == server_port
 
 
 def _summary_json(summary, self_nickname: str = "") -> Dict[str, Any]:
@@ -80,7 +138,7 @@ def _summary_json(summary, self_nickname: str = "") -> Dict[str, Any]:
 
 
 class GUIStateManager:
-    def __init__(self):
+    def __init__(self, *, start_scheduler: bool = False):
         self.settings = SettingsStore()
         self.storage = StorageManager()
         self.reporter = ReportGenerator()
@@ -91,6 +149,7 @@ class GUIStateManager:
         self.live_messages: List[Dict[str, Any]] = []
         self.monitor_watermarks: Dict[str, int] = {}
         self.monitor_failures: Dict[str, int] = {}
+        self.monitor_retry_after: Dict[str, float] = {}
         self.monitor_error = ""
         self.is_monitoring = False
         self.should_exit = False
@@ -105,12 +164,22 @@ class GUIStateManager:
         self.summary_jobs: Dict[str, Dict[str, Any]] = {}
         self._summary_job_lock = threading.RLock()
         self._current_summary_job_id = ""
-        self.updater = UpdateManager()
-        self._scheduler_thread = threading.Thread(target=self._scheduler_loop, daemon=True)
-        self._scheduler_thread.start()
+        self.updater = UpdateManager(proxy_provider=lambda: {"proxy_url": self.settings.get("proxy_url", ""), "proxy_username": self.settings.get("proxy_username", ""), "proxy_password": getattr(self.settings, "_secrets", {}).get("proxy_password", "")})
+        self._scheduler_thread: Optional[threading.Thread] = None
+        if start_scheduler:
+            self.ensure_scheduler_started()
+
+    def ensure_scheduler_started(self) -> None:
+        with self._lock:
+            if self._scheduler_thread is not None and self._scheduler_thread.is_alive():
+                return
+            self._scheduler_thread = threading.Thread(target=self._scheduler_loop, daemon=True)
+            self._scheduler_thread.start()
 
     def status(self) -> Dict[str, Any]:
         selected = self.settings.get("selected_groups", [])
+        with self._lock:
+            live_count = len(self.live_messages)
         return {
             "app_name": APP_NAME,
             "version": APP_VERSION,
@@ -122,7 +191,7 @@ class GUIStateManager:
             "startup_state": self.startup_state,
             "startup_message": self.startup_message,
             "selected_groups": selected,
-            "live_message_count": len(self.live_messages),
+            "live_message_count": live_count,
             "schedule_enabled": bool(self.settings.get("schedule_enabled", False)),
             "active_summary_job_id": self.active_summary_job_id(),
             "latest_summary_job_id": self.latest_summary_job_id(),
@@ -135,6 +204,21 @@ class GUIStateManager:
             self._summary_job_lock = threading.RLock()
         if not hasattr(self, "_current_summary_job_id"):
             self._current_summary_job_id = ""
+
+    def get_summary_job(self, job_id: str) -> Optional[Dict[str, Any]]:
+        self._ensure_summary_job_state()
+        with self._summary_job_lock:
+            job = self.summary_jobs.get(job_id)
+            return copy.deepcopy(job) if job is not None else None
+
+    def get_summary_result(self, job_id: str, group_id: str) -> Optional[Dict[str, Any]]:
+        self._ensure_summary_job_state()
+        with self._summary_job_lock:
+            job = self.summary_jobs.get(job_id)
+            if not job:
+                return None
+            result = job.get("results", {}).get(group_id)
+            return copy.deepcopy(result) if result is not None else None
 
     def active_summary_job_id(self) -> str:
         self._ensure_summary_job_state()
@@ -241,7 +325,8 @@ class GUIStateManager:
             self.reader.close()
         self.account_info = {}
         self.groups = {}
-        self.live_messages.clear()
+        with self._lock:
+            self.live_messages.clear()
 
     def select_groups(self, groups: List[Dict[str, str]]) -> None:
         clean = []
@@ -249,9 +334,6 @@ class GUIStateManager:
             group_id = str(item.get("id") or "")
             if group_id in self.groups:
                 clean.append({"id": group_id, "name": self.groups[group_id]["name"]})
-        # 实时读取期间新增群聊时，从它的当前末尾开始监听，不能用默认水位 0
-        # 把整个历史记录误当成实时消息。先准备水位，再发布新的群聊选择，避免
-        # 轮询线程在两步之间看见尚未初始化的新群。
         if self.is_monitoring:
             selected_ids = {item["id"] for item in clean}
             with self._lock:
@@ -265,6 +347,11 @@ class GUIStateManager:
                         watermarks[item["id"]] = self.reader.latest_sequence(item["id"])
             with self._lock:
                 self.monitor_watermarks = watermarks
+                self.monitor_retry_after = {
+                    group_id: retry_at
+                    for group_id, retry_at in getattr(self, "monitor_retry_after", {}).items()
+                    if group_id in selected_ids
+                }
         self.settings.set("selected_groups", clean)
 
     def _group(self, group_id: str) -> Dict[str, Any]:
@@ -282,8 +369,6 @@ class GUIStateManager:
         selected = self.settings.get("selected_groups", [])
         if not selected:
             raise ValueError("请至少选择一个群聊")
-        # 所有需要同时碰数据库锁与状态锁的路径统一按 db -> state 顺序，
-        # 避免保存群聊和启动监听并发时互相等待。
         with self._db_lock:
             with self._lock:
                 if self.is_monitoring:
@@ -293,14 +378,12 @@ class GUIStateManager:
                 for group in selected
             }
             with self._lock:
-                # 另一个并发请求可能已在数据库扫描期间启动了监听。
                 if self.is_monitoring:
                     return {"success": True, "message": "实时读取已在运行"}
                 self.monitor_watermarks = watermarks
                 self.monitor_failures = {}
+                self.monitor_retry_after = {}
                 self.monitor_error = ""
-                # 每个轮询线程使用独立停止事件。旧线程即使正在慢查询，也不会因为
-                # 新一轮 clear() 而被意外复活并与新线程重复读取。
                 stop_event = threading.Event()
                 self._stop_monitor = stop_event
                 self.is_monitoring = True
@@ -316,59 +399,104 @@ class GUIStateManager:
             self.is_monitoring = False
         return {"success": True, "message": "实时读取已停止"}
 
+    def _monitor_failed(self, group_id: str, name: str, exc: Exception) -> None:
+        with self._lock:
+            failures = self.monitor_failures.get(group_id, 0) + 1
+            self.monitor_failures[group_id] = failures
+            retry_after = getattr(self, "monitor_retry_after", None)
+            if retry_after is None:
+                self.monitor_retry_after = {}
+            # Database checkpoint/permission failures should not cause a tight
+            # decrypt loop. Retry quickly once, then back off up to 30 seconds.
+            delay = min(30.0, float(2 ** min(failures - 1, 5)))
+            self.monitor_retry_after[group_id] = time.monotonic() + delay
+            if failures >= 3:
+                self.monitor_error = f"【{name}】连续读取失败：{exc}"
+        if failures in {1, 3}:
+            LOGGER.warning("实时读取【%s】连续失败 %s 次：%s", name, failures, exc)
+
+    def _accept_monitor_batch(
+        self, group_id: str, name: str, batch: Dict[str, Any],
+        event: threading.Event,
+    ) -> None:
+        with self._lock:
+            if event.is_set() or group_id not in self.monitor_watermarks:
+                return
+            self.monitor_failures.pop(group_id, None)
+            getattr(self, "monitor_retry_after", {}).pop(group_id, None)
+            if not self.monitor_failures:
+                self.monitor_error = ""
+            self.monitor_watermarks[group_id] = int(batch["latest_seq"])
+            for message in batch["messages"]:
+                self.live_messages.append({
+                    "time": message.timestamp.strftime("%H:%M:%S"),
+                    "timestamp": message.timestamp.isoformat(timespec="seconds"),
+                    "sender": message.sender_nickname,
+                    "content": message.content,
+                    "group": name,
+                    "is_self": message.sender_id == self.account_info.get("wxid"),
+                })
+            if batch["messages"]:
+                self.live_messages.sort(
+                    key=lambda item: item.get("timestamp", ""), reverse=True,
+                )
+                del self.live_messages[500:]
+
     def _monitor_loop(self, stop_event: Optional[threading.Event] = None) -> None:
         event = stop_event or self._stop_monitor
         current_thread = threading.current_thread()
         try:
             while not event.wait(float(DEFAULT_CONFIG["poll_interval_seconds"])):
                 selected = list(self.settings.get("selected_groups", []))
-                for group in selected:
+                active = []
+                now = time.monotonic()
+                with self._lock:
+                    retry_after = getattr(self, "monitor_retry_after", {})
+                    for group in selected:
+                        group_id = group["id"]
+                        if (
+                            group_id in self.monitor_watermarks
+                            and retry_after.get(group_id, 0.0) <= now
+                        ):
+                            active.append(group)
+                    watermarks = {
+                        group["id"]: self.monitor_watermarks[group["id"]]
+                        for group in active
+                    }
+                if not active or event.is_set():
+                    continue
+
+                read_many = getattr(self.reader, "read_new_many", None)
+                if callable(read_many):
+                    try:
+                        with self._db_lock:
+                            batches = read_many(active, watermarks)
+                    except Exception as exc:
+                        for group in active:
+                            self._monitor_failed(group["id"], group["name"], exc)
+                        continue
+                    for group in active:
+                        batch = batches.get(group["id"], {
+                            "messages": [], "latest_seq": watermarks[group["id"]],
+                        })
+                        self._accept_monitor_batch(
+                            group["id"], group["name"], batch, event,
+                        )
+                    continue
+
+                # Compatibility path for tests and third-party reader adapters.
+                for group in active:
                     if event.is_set():
                         break
                     group_id, name = group["id"], group["name"]
-                    with self._lock:
-                        # 群聊可能刚在运行中被取消；不要再写入它的消息。
-                        if group_id not in self.monitor_watermarks:
-                            continue
-                        since = self.monitor_watermarks[group_id]
                     try:
                         with self._db_lock:
-                            batch = self.reader.read_new(group_id, name, since)
-                        with self._lock:
-                            if event.is_set() or group_id not in self.monitor_watermarks:
-                                continue
-                            self.monitor_failures.pop(group_id, None)
-                            if not self.monitor_failures:
-                                self.monitor_error = ""
-                            self.monitor_watermarks[group_id] = int(batch["latest_seq"])
-                        if not batch["messages"]:
-                            continue
-                        with self._lock:
-                            for message in batch["messages"]:
-                                self.live_messages.append({
-                                    "time": message.timestamp.strftime("%H:%M:%S"),
-                                    "timestamp": message.timestamp.isoformat(timespec="seconds"),
-                                    "sender": message.sender_nickname,
-                                    "content": message.content,
-                                    "group": name,
-                                    "is_self": message.sender_id == self.account_info.get("wxid"),
-                                })
-                            # 多个群按顺序读取，但看板必须按真实消息时间全局排序，
-                            # 不能让“后读取的群”整批盖到较新的消息上面。
-                            self.live_messages.sort(
-                                key=lambda item: item.get("timestamp", ""), reverse=True,
+                            batch = self.reader.read_new(
+                                group_id, name, watermarks[group_id],
                             )
-                            del self.live_messages[500:]
+                        self._accept_monitor_batch(group_id, name, batch, event)
                     except Exception as exc:
-                        with self._lock:
-                            failures = self.monitor_failures.get(group_id, 0) + 1
-                            self.monitor_failures[group_id] = failures
-                        if failures in {1, 3}:
-                            LOGGER.warning("实时读取【%s】连续失败 %s 次：%s", name, failures, exc)
-                        if failures >= 3:
-                            with self._lock:
-                                self.monitor_error = f"【{name}】连续读取失败：{exc}"
-                        continue
+                        self._monitor_failed(group_id, name, exc)
         finally:
             with self._lock:
                 # 退出的旧线程不能把后来新线程的运行状态改成“已停止”。
@@ -401,7 +529,8 @@ class GUIStateManager:
         profile = self.settings.provider_with_secret(provider_id)
         if not profile:
             raise ValueError("请选择有效的 AI 平台配置")
-        if not str(profile.get("api_key") or "").strip():
+        base_url = str(profile.get("base_url") or "")
+        if not str(profile.get("api_key") or "").strip() and not _allows_empty_api_key(profile, base_url):
             raise ValueError("该平台尚未保存 API Key，请先打开“AI 与代理设置”填写并保存")
         if require_model and not str(profile.get("model") or "").strip():
             raise ValueError("该平台尚未选择模型，请先自动获取或手动填写模型名称并保存")
@@ -440,21 +569,24 @@ class GUIStateManager:
 
         def worker_body():
             job = self.summary_jobs[job_id]
-            job["status"] = "running"
+            with self._summary_job_lock:
+                job["status"] = "running"
             provider_kind = getattr(client, "profile", {}).get("kind")
             if provider_kind in {"siliconflow", "minimax"}:
                 provider_name = "MiniMax" if provider_kind == "minimax" else "硅基流动"
-                job["progress"] = 1
-                job["message"] = f"正在检查 {provider_name} API、Key 与网络连接"
+                with self._summary_job_lock:
+                    job["progress"] = 1
+                    job["message"] = f"正在检查 {provider_name} API、Key 与网络连接"
                 try:
                     client.list_models()
                 except Exception as exc:
-                    for group_id in group_ids:
-                        job["errors"][group_id] = str(exc)
-                    job["status"] = "failed"
-                    job["progress"] = 100
-                    job["message"] = "AI 平台连接检查失败，尚未读取微信消息"
-                    job["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                    with self._summary_job_lock:
+                        for group_id in group_ids:
+                            job["errors"][group_id] = str(exc)
+                        job["status"] = "failed"
+                        job["progress"] = 100
+                        job["message"] = "AI 平台连接检查失败，尚未读取微信消息"
+                        job["finished_at"] = datetime.now().isoformat(timespec="seconds")
                     notify("群聊总结失败", f"{provider_name} 连接检查失败：{exc}")
                     return
             completed = 0
@@ -464,47 +596,59 @@ class GUIStateManager:
                     group = self._group(group_id)
                     group_number = completed + 1
                     group_total = len(group_ids)
-                    job["progress"] = round(completed / group_total * 100)
-                    job["message"] = f"正在读取【{group['name']}】聊天记录（{group_number}/{group_total} 群）"
+                    with self._summary_job_lock:
+                        job["progress"] = round(completed / group_total * 100)
+                        job["message"] = f"正在读取【{group['name']}】聊天记录（{group_number}/{group_total} 群）"
 
                     def read_progress(percent, text):
                         group_base = completed / group_total
                         read_part = max(0, min(percent / 100, 1)) * 0.25 / group_total
-                        job["progress"] = round((group_base + read_part) * 100)
-                        job["message"] = f"【{group['name']}】{text}（{group_number}/{group_total} 群）"
+                        with self._summary_job_lock:
+                            job["progress"] = round((group_base + read_part) * 100)
+                            job["message"] = f"【{group['name']}】{text}（{group_number}/{group_total} 群）"
 
                     with self._db_lock:
                         messages = self.reader.read_range(
                             group_id, group["name"], start, end, progress=read_progress,
                         )
-                    job["progress"] = round((completed + 0.25) / group_total * 100)
-                    job["message"] = f"【{group['name']}】已读取 {len(messages)} 条，准备调用 AI"
+                    with self._summary_job_lock:
+                        job["progress"] = round((completed + 0.25) / group_total * 100)
+                        job["message"] = f"【{group['name']}】已读取 {len(messages)} 条，准备调用 AI"
+
                     def progress(call_index, total_calls, text):
                         group_base = completed / len(group_ids)
                         call_ratio = max(0, min(call_index / max(total_calls, 1), 1))
                         group_part = (0.25 + call_ratio * 0.70) / len(group_ids)
-                        job["progress"] = round((group_base + group_part) * 100)
-                        job["message"] = f"【{group['name']}】{text}（{group_number}/{group_total} 群）"
+                        with self._summary_job_lock:
+                            job["progress"] = round((group_base + group_part) * 100)
+                            job["message"] = f"【{group['name']}】{text}（{group_number}/{group_total} 群）"
 
                     result = summarize_messages(client, group["name"], start, end, messages, progress)
-                    job["results"][group_id] = {
-                        "summary": result,
-                        "markdown": summary_to_markdown(result),
-                    }
+                    with self._summary_job_lock:
+                        job["results"][group_id] = {
+                            "summary": result,
+                            "markdown": summary_to_markdown(result),
+                        }
                     if automatic:
                         self.storage.set_meta(f"last_summary_success:{group_id}", end.isoformat())
                 except Exception as exc:
-                    job["errors"][group_id] = str(exc)
+                    with self._summary_job_lock:
+                        job["errors"][group_id] = str(exc)
                 finally:
                     messages.clear()
                 completed += 1
-                job["progress"] = round(completed / len(group_ids) * 100)
-            job["status"] = "completed" if job["results"] else "failed"
-            job["message"] = "总结完成" if job["results"] else "总结失败"
-            job["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                with self._summary_job_lock:
+                    job["progress"] = round(completed / len(group_ids) * 100)
+            with self._summary_job_lock:
+                has_results = bool(job["results"])
+                result_count = len(job["results"])
+                error_count = len(job["errors"])
+                job["status"] = "completed" if has_results else "failed"
+                job["message"] = "总结完成" if has_results else "总结失败"
+                job["finished_at"] = datetime.now().isoformat(timespec="seconds")
             notify(
-                "群聊总结完成" if job["results"] else "群聊总结失败",
-                f"成功 {len(job['results'])} 个群，失败 {len(job['errors'])} 个群",
+                "群聊总结完成" if has_results else "群聊总结失败",
+                f"成功 {result_count} 个群，失败 {error_count} 个群",
             )
 
         def worker():
@@ -512,12 +656,13 @@ class GUIStateManager:
                 worker_body()
             except Exception as exc:
                 LOGGER.exception("总结任务意外失败：%s", job_id)
-                job = self.summary_jobs[job_id]
-                job["errors"]["_global"] = str(exc)
-                job["status"] = "failed"
-                job["progress"] = 100
-                job["message"] = "总结任务意外失败"
-                job["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                with self._summary_job_lock:
+                    job = self.summary_jobs[job_id]
+                    job["errors"]["_global"] = str(exc)
+                    job["status"] = "failed"
+                    job["progress"] = 100
+                    job["message"] = "总结任务意外失败"
+                    job["finished_at"] = datetime.now().isoformat(timespec="seconds")
             finally:
                 with self._summary_job_lock:
                     if self._current_summary_job_id == job_id:
@@ -556,6 +701,7 @@ class GUIStateManager:
         if not runnable or not provider_id:
             return
         self.storage.set_meta("schedule_last_fired_day", now.strftime("%Y-%m-%d"))
+
         def dispatch_scheduled_jobs():
             for group_id, start in runnable:
                 if self.should_exit:
@@ -569,9 +715,10 @@ class GUIStateManager:
                 except Exception as exc:
                     LOGGER.exception("定时总结启动失败：%s", exc)
                     continue
-                while self.summary_jobs.get(job_id, {}).get("status") in {"queued", "running"}:
-                    if self.should_exit:
-                        return
+                while True:
+                    job = self.get_summary_job(job_id) or {}
+                    if job.get("status") not in {"queued", "running"} or self.should_exit:
+                        break
                     time.sleep(1)
 
         threading.Thread(target=dispatch_scheduled_jobs, daemon=True).start()
@@ -587,7 +734,7 @@ class GUIStateManager:
             self._current_summary_job_id = ""
 
 
-state = GUIStateManager()
+state = GUIStateManager(start_scheduler=False)
 
 
 class AppHTTPRequestHandler(BaseHTTPRequestHandler):
@@ -596,18 +743,93 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         return
 
+    @property
+    def _state(self) -> GUIStateManager:
+        return getattr(self.server, "state_manager", state)
+
+    @property
+    def _session_token(self) -> str:
+        return str(getattr(self.server, "session_token", "") or "")
+
+    @property
+    def _server_port(self) -> int:
+        return int(self.server.server_address[1])
+
+    def _send_security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "same-origin")
+
     def _json(self, data: Any, status: int = 200):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
+        self._send_security_headers()
         self.end_headers()
         self.wfile.write(body)
 
+    def _reject(self, message: str, status: int = 403) -> None:
+        self._json({"success": False, "message": message}, status)
+
+    def _extract_request_token(self) -> str:
+        header_token = str(self.headers.get(SESSION_HEADER_NAME) or "").strip()
+        if header_token:
+            return header_token
+        raw_cookie = self.headers.get("Cookie")
+        if raw_cookie:
+            jar = SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+            except Exception:
+                return ""
+            morsel = jar.get(SESSION_COOKIE_NAME)
+            if morsel is not None:
+                return str(morsel.value or "").strip()
+        return ""
+
+    def _validate_request_security(self, *, path: str, is_mutation: bool) -> bool:
+        """Enforce loopback Host, same-origin CSRF checks, and session token auth."""
+        host_header = self.headers.get("Host")
+        if host_header:
+            hostname, port = _parse_host_header(host_header)
+            if hostname not in _LOOPBACK_HOSTS or (port is not None and port != self._server_port):
+                self._reject("拒绝非法的 Host 请求头", 403)
+                return False
+
+        sec_fetch_site = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch_site == "cross-site" and (is_mutation or path.startswith("/api/")):
+            self._reject("拒绝跨站请求", 403)
+            return False
+
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            if not _is_allowed_loopback_origin(origin, self._server_port):
+                self._reject("拒绝跨源请求", 403)
+                return False
+        elif is_mutation:
+            referer = self.headers.get("Referer")
+            if referer and not _is_allowed_loopback_origin(referer, self._server_port):
+                self._reject("拒绝非法来源的写请求", 403)
+                return False
+
+        expected_token = self._session_token
+        if expected_token and path.startswith("/api/") and path not in _PUBLIC_API_PATHS:
+            provided = self._extract_request_token()
+            if not provided or not hmac.compare_digest(provided, expected_token):
+                self._reject("无效的本地会话令牌，请通过应用重新打开看板", 403)
+                return False
+        return True
+
     def _payload(self) -> Dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0"))
+        raw_length = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw_length)
+        except ValueError:
+            raise ValueError("无效的 Content-Length 请求头") from None
+        if length < 0:
+            raise ValueError("无效的 Content-Length 请求头")
         if length > 2_000_000:
             raise ValueError("请求内容过大")
         raw = self.rfile.read(length) if length else b"{}"
@@ -623,25 +845,48 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
+        if not self._validate_request_security(path=path, is_mutation=False):
+            return
+
+        manager = self._state
         try:
+            # Exchange initial URL ?token=... for an HttpOnly SameSite=Strict cookie and scrub URL.
+            expected_token = self._session_token
+            if expected_token and path in ("", "/") and "token" in query:
+                provided = query.get("token", [""])[0]
+                if not provided or not hmac.compare_digest(provided, expected_token):
+                    return self._reject("无效的启动令牌，请重新启动应用打开看板", 403)
+                self.send_response(302)
+                self.send_header(
+                    "Set-Cookie",
+                    f"{SESSION_COOKIE_NAME}={expected_token}; HttpOnly; SameSite=Strict; Path=/",
+                )
+                self.send_header("Location", "/")
+                self.send_header("Cache-Control", "no-store")
+                self._send_security_headers()
+                self.end_headers()
+                return
+
+            if path == "/api/heartbeat":
+                return self._json({"status": "ok", "app_name": APP_NAME, "version": APP_VERSION})
             if path == "/api/status":
-                return self._json(state.status())
+                return self._json(manager.status())
             if path == "/api/accounts":
-                return self._json({"accounts": state.reader.accounts()})
+                return self._json({"accounts": manager.reader.accounts()})
             if path == "/api/groups":
-                return self._json({"groups": list(state.groups.values())})
+                return self._json({"groups": list(manager.groups.values())})
             if path == "/api/settings":
-                return self._json(state.settings.public_settings())
+                return self._json(manager.settings.public_settings())
             if path == "/api/messages/live":
-                with state._lock:
-                    return self._json({"messages": state.live_messages[:200]})
+                with manager._lock:
+                    return self._json({"messages": list(manager.live_messages[:200])})
             if path == "/api/stats/today":
                 group_id = query.get("group_id", [""])[0]
                 day = query.get("date", [date.today().isoformat()])[0]
-                return self._json(state.refresh_stats(group_id, day))
+                return self._json(manager.refresh_stats(group_id, day))
             if path == "/api/summary/job":
                 job_id = query.get("id", [""])[0]
-                job = state.summary_jobs.get(job_id)
+                job = manager.get_summary_job(job_id)
                 if not job:
                     raise ValueError("未找到总结任务")
                 return self._json(job)
@@ -649,34 +894,39 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 job_id = query.get("id", [""])[0]
                 group_id = query.get("group_id", [""])[0]
                 fmt = query.get("format", ["md"])[0]
-                job = state.summary_jobs.get(job_id, {})
-                result = job.get("results", {}).get(group_id)
+                result = manager.get_summary_result(job_id, group_id)
                 if not result:
                     raise ValueError("未找到可导出的总结")
                 text = result["markdown"]
                 if fmt == "txt":
-                    text = text.replace("# ", "").replace("## ", "")
+                    text = _markdown_to_plain_text(text)
                 body = text.encode("utf-8")
-                safe = "群聊总结." + ("txt" if fmt == "txt" else "md")
+                summary_meta = result.get("summary") or {}
+                group_part = _sanitize_filename_part(summary_meta.get("group_name", ""), "群聊总结")
+                start_part = str(summary_meta.get("start") or "")[:10]
+                end_part = str(summary_meta.get("end") or "")[:10]
+                date_part = f"_{start_part}_{end_part}" if start_part and end_part else ""
+                ext = "txt" if fmt == "txt" else "md"
+                safe = f"{group_part}{date_part}_总结.{ext}" if summary_meta.get("group_name") else f"群聊总结.{ext}"
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
                 self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{urllib.parse.quote(safe)}")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
+                self._send_security_headers()
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            if path == "/api/heartbeat":
-                return self._json({"status": "ok"})
 
-            file_path = STATIC_DIR / ("index.html" if path in ("", "/") else path.lstrip("/"))
-            if file_path.exists() and file_path.is_file() and STATIC_DIR in file_path.resolve().parents:
+            file_path = (STATIC_DIR / ("index.html" if path in ("", "/") else path.lstrip("/"))).resolve()
+            if file_path.exists() and file_path.is_file() and STATIC_DIR in file_path.parents:
                 content = file_path.read_bytes()
                 mime = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
                 self.send_response(200)
                 self.send_header("Content-Type", f"{mime}; charset=utf-8")
                 self.send_header("Content-Length", str(len(content)))
                 self.send_header("Cache-Control", "no-cache")
+                self._send_security_headers()
                 self.end_headers()
                 self.wfile.write(content)
                 return
@@ -686,12 +936,16 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
+        if not self._validate_request_security(path=path, is_mutation=True):
+            return
+
+        manager = self._state
         try:
             payload = self._payload()
             if path == "/api/wechat/connect":
-                return self._json(state.connect(str(payload.get("account") or "")))
+                return self._json(manager.connect(str(payload.get("account") or "")))
             if path == "/api/wechat/disconnect":
-                state.disconnect()
+                manager.disconnect()
                 return self._json({"success": True})
             if path == "/api/wechat/relaunch-admin":
                 if not getattr(sys, "frozen", False):
@@ -701,47 +955,51 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 )
                 if result <= 32:
                     raise RuntimeError("未能请求管理员权限")
-                state.should_exit = True
+                manager.should_exit = True
                 return self._json({"success": True, "message": "正在以管理员身份重新启动"})
             if path == "/api/groups/select":
-                state.select_groups(payload.get("groups") or [])
+                manager.select_groups(payload.get("groups") or [])
                 return self._json({"success": True})
             if path == "/api/monitor/start":
-                return self._json(state.start_monitoring())
+                return self._json(manager.start_monitoring())
             if path == "/api/monitor/stop":
-                return self._json(state.stop_monitoring())
+                return self._json(manager.stop_monitoring())
             if path == "/api/providers/save":
-                return self._json({"success": True, "provider": state.settings.upsert_provider(payload)})
+                return self._json({"success": True, "provider": manager.settings.upsert_provider(payload)})
             if path == "/api/providers/delete":
-                state.settings.delete_provider(str(payload.get("id") or ""))
+                manager.settings.delete_provider(str(payload.get("id") or ""))
                 return self._json({"success": True})
             if path == "/api/providers/models":
-                models = state._client(str(payload.get("id") or "")).list_models()
+                models = manager._client(str(payload.get("id") or "")).list_models()
                 return self._json({"success": True, "models": models})
             if path == "/api/providers/test":
-                client = state._client(str(payload.get("id") or ""))
+                client = manager._client(str(payload.get("id") or ""))
                 if client.profile.get("model"):
                     response = client.chat("你是连接测试助手。", "只回复：连接成功")
                     return self._json({"success": True, "message": response["content"][:100]})
                 models = client.list_models()
                 return self._json({"success": True, "message": f"连接成功，可用模型 {len(models)} 个"})
             if path == "/api/proxy/save":
-                state.settings.set_proxy(payload.get("url", ""), payload.get("username", ""), payload.get("password"))
+                manager.settings.set_proxy(payload.get("url", ""), payload.get("username", ""), payload.get("password"), clear_password=bool(payload.get("clear_password")))
                 return self._json({"success": True})
             if path == "/api/update/check":
-                return self._json(state.updater.check())
+                return self._json(manager.updater.check())
             if path == "/api/update/stage":
-                checked = state.updater.check()
+                checked = manager.updater.check()
                 if not checked.get("available"):
                     return self._json(checked)
-                staged = state.updater.stage(checked["asset"])
-                return self._json({"success": True, "path": str(staged), "message": "更新包已验证并下载；退出应用后解压覆盖即可，当前版本可作为回滚副本"})
+                staged = manager.updater.stage(checked["asset"])
+                return self._json({
+                    "success": True,
+                    "path": str(staged),
+                    "message": "更新包已验证并下载；退出应用后解压覆盖即可，当前版本可作为回滚副本",
+                })
             if path == "/api/summary/run":
                 start = _parse_datetime(payload.get("start"), "开始时间")
                 end = _parse_datetime(payload.get("end"), "结束时间")
                 if end <= start:
                     raise ValueError("结束时间必须晚于开始时间")
-                job_id = state.start_summary_job(
+                job_id = manager.start_summary_job(
                     payload.get("group_ids") or [], start, end,
                     str(payload.get("provider_id") or ""), automatic=False,
                 )
@@ -749,23 +1007,23 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/settings/schedule":
                 value = str(payload.get("time") or "23:30")
                 datetime.strptime(value, "%H:%M")
-                state.settings.set("daily_summary_time", value)
-                state.settings.set("schedule_enabled", bool(payload.get("enabled")))
-                state.settings.set("active_provider_id", str(payload.get("provider_id") or ""))
-                state.settings.set("first_backfill", payload.get("first_backfill") or {})
+                manager.settings.set("daily_summary_time", value)
+                manager.settings.set("schedule_enabled", bool(payload.get("enabled")))
+                manager.settings.set("active_provider_id", str(payload.get("provider_id") or ""))
+                manager.settings.set("first_backfill", payload.get("first_backfill") or {})
                 return self._json({"success": True})
             if path == "/api/report/excel":
                 group_id = str(payload.get("group_id") or "")
                 day = str(payload.get("date") or date.today().isoformat())
-                group = state._group(group_id)
+                group = manager._group(group_id)
                 target = date.fromisoformat(day)
                 start, end = datetime.combine(target, dt_time.min), datetime.combine(target, dt_time.max)
-                with state._db_lock:
-                    messages = state.reader.read_range(group_id, group["name"], start, end)
+                with manager._db_lock:
+                    messages = manager.reader.read_range(group_id, group["name"], start, end)
                 if not messages:
                     raise ValueError("该日期没有文字消息")
-                summary = state.engine.compute_daily_summary(messages, group["name"], day)
-                path_out = state.reporter.export_to_excel(summary, messages)
+                summary = manager.engine.compute_daily_summary(messages, group["name"], day)
+                path_out = manager.reporter.export_to_excel(summary, messages)
                 messages.clear()
                 try:
                     os.startfile(path_out)
@@ -776,19 +1034,43 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 os.startfile(REPORTS_DIR.resolve())
                 return self._json({"success": True})
             if path == "/api/shutdown":
-                state.should_exit = True
+                manager.should_exit = True
                 return self._json({"success": True})
             self.send_error(404)
         except Exception as exc:
             self._error(exc)
 
 
-def run_gui_server(port: int = 18989, restore_saved_session: bool = True):
+def create_gui_server(
+    port: int = 18989,
+    *,
+    session_token: Optional[str] = None,
+    state_manager: Optional[GUIStateManager] = None,
+) -> ThreadingHTTPServer:
+    """Create a configured local-only dashboard HTTP server."""
+    manager = state_manager if state_manager is not None else state
+    manager.ensure_scheduler_started()
     server = ThreadingHTTPServer(("127.0.0.1", port), AppHTTPRequestHandler)
+    server.state_manager = manager
+    server.session_token = str(session_token or "")
+    return server
+
+
+def run_gui_server(
+    port: int = 18989,
+    restore_saved_session: bool = True,
+    *,
+    session_token: Optional[str] = None,
+    require_token: bool = False,
+):
+    token = session_token if session_token is not None else (secrets.token_urlsafe(32) if require_token else "")
+    server = create_gui_server(port, session_token=token)
     if restore_saved_session:
         state.restore_saved_session_async()
     server.serve_forever()
 
 
 if __name__ == "__main__":
-    run_gui_server()
+    startup_token = secrets.token_urlsafe(32)
+    print(f"Dashboard URL: http://127.0.0.1:18989/?token={startup_token}")
+    run_gui_server(session_token=startup_token)

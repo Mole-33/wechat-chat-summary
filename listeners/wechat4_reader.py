@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import gc
+import logging
 import os
 import shutil
 import sqlite3
@@ -11,7 +13,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from core.models import ChatMessage
 from vendor.wechat4_db import (
@@ -21,6 +23,53 @@ from vendor.wechat4_db import (
     auto_detect_db_dir,
     list_accounts,
 )
+
+
+LOGGER = logging.getLogger("wechat_ai_summary")
+LARGE_DB_THRESHOLD_BYTES = 64 * 1024 * 1024
+PROCESS_CHECK_TTL_SECONDS = 2.5
+
+_PROCESS_CACHE_LOCK = threading.Lock()
+_PROCESS_CACHE_VALUE: Optional[bool] = None
+_PROCESS_CACHE_TS: float = 0.0
+
+
+@dataclass(frozen=True)
+class _StampInfo:
+    """Structured view of vendor-compatible .stamp metadata."""
+
+    version: int
+    src_mtime: float
+    src_size: int
+    wal_mtime: float
+    wal_size: int
+    applied: int
+    wal_salt: str
+
+    def serialize(self) -> str:
+        # Keep comma-separated format compatible with vendor.wechat4_db.WeChatDB._open.
+        return (
+            f"{self.version},{self.src_mtime!r},{self.src_size},"
+            f"{self.wal_mtime!r},{self.wal_size},{self.applied},{self.wal_salt}"
+        )
+
+    @classmethod
+    def parse(cls, raw: str) -> Optional["_StampInfo"]:
+        parts = raw.strip().split(",")
+        if len(parts) < 7:
+            return None
+        try:
+            return cls(
+                version=int(parts[0]),
+                src_mtime=float(parts[1]),
+                src_size=int(parts[2]),
+                wal_mtime=float(parts[3]),
+                wal_size=int(parts[4]),
+                applied=int(parts[5]),
+                wal_salt=parts[6],
+            )
+        except ValueError:
+            return None
 
 
 def detect_db_dir() -> Optional[str]:
@@ -65,7 +114,8 @@ class EphemeralWeChatDB(WeChatDB):
         else:
             try:
                 cfg_info = self.extract_master_key()
-            except Exception:
+            except Exception as exc:
+                LOGGER.debug("读取微信 cfg 主密钥失败，将使用内存扫描主路径：%s", exc)
                 cfg_info = None
             if cfg_info:
                 master, cfg_dword, current_wxid = cfg_info
@@ -100,12 +150,13 @@ class EphemeralWeChatDB(WeChatDB):
             wal = self._wal_path(rel)
             if not wal:
                 return (src_stat.st_mtime_ns, src_stat.st_size, 0, 0, b"")
-            wal_stat = os.stat(wal)
             try:
+                wal_stat = os.stat(wal)
                 with open(wal, "rb") as handle:
                     salt = handle.read(24)[16:24]
             except OSError:
-                salt = b""
+                # A checkpoint can remove the WAL after _wal_path observed it.
+                return (src_stat.st_mtime_ns, src_stat.st_size, 0, 0, b"")
             return (
                 src_stat.st_mtime_ns, src_stat.st_size,
                 wal_stat.st_mtime_ns, wal_stat.st_size, salt,
@@ -118,34 +169,36 @@ class EphemeralWeChatDB(WeChatDB):
             return main_unchanged and same_wal_generation and after_wal_size >= before_wal_size
 
         def discard_rel_cache():
-            dst = os.path.join(self.workdir, rel.replace(os.sep, "__"))
+            dst_path = os.path.join(self.workdir, rel.replace(os.sep, "__"))
             for suffix in ("", ".stamp", "-wal", "-shm"):
                 try:
-                    os.remove(dst + suffix)
+                    os.remove(dst_path + suffix)
                 except OSError:
                     pass
 
         last_error = None
         src = self._db_path(rel)
         dst = os.path.join(self.workdir, rel.replace(os.sep, "__"))
-        stamp = dst + ".stamp"
-        is_large = os.path.getsize(src) > 64 * 1024 * 1024
+        stamp_path = Path(dst + ".stamp")
+        is_large = os.path.getsize(src) > LARGE_DB_THRESHOLD_BYTES
 
         # 大型库首次打开或源文件已变化时，直接走下方的一致性快照路径。
         # 避免先对活跃库完整解密数次，又因 checkpoint 世代变化全部丢弃。
         cache_current = False
-        if is_large and os.path.exists(dst) and os.path.exists(stamp):
+        if is_large and os.path.exists(dst) and stamp_path.exists():
             try:
-                parts = Path(stamp).read_text(encoding="ascii").split(",")
+                info = _StampInfo.parse(stamp_path.read_text(encoding="ascii"))
                 current = source_generation()
-                cache_current = (
-                    int(parts[0]) == STAMP_VERSION
-                    and float(parts[1]) == os.path.getmtime(src)
-                    and int(parts[2]) == os.path.getsize(src)
-                    and int(parts[4]) <= current[3]
-                    and parts[6] == current[4].hex()
+                cache_current = bool(
+                    info
+                    and info.version == STAMP_VERSION
+                    and info.src_mtime == os.path.getmtime(src)
+                    and info.src_size == os.path.getsize(src)
+                    and info.wal_size <= current[3]
+                    and info.wal_salt == current[4].hex()
                 )
-            except (OSError, ValueError, IndexError):
+            except OSError as exc:
+                LOGGER.debug("读取大型库缓存标记失败（%s）：%s", rel, exc)
                 cache_current = False
 
         attempts = 1 if (not is_large or cache_current) else 0
@@ -172,7 +225,7 @@ class EphemeralWeChatDB(WeChatDB):
         snap_db = dst + ".encrypted-snapshot"
         snap_wal = snap_db + "-wal"
         if wal_path:
-            for _ in range(3):
+            for attempt in range(1, 4):
                 try:
                     main_before = os.stat(src)
                     wal_stat_before = os.stat(wal_path)
@@ -191,24 +244,28 @@ class EphemeralWeChatDB(WeChatDB):
                         or snap_wal_size < self.WAL_HEADER_SZ
                         or (snap_wal_size - self.WAL_HEADER_SZ) % self.WAL_FRAME_SZ
                     ):
+                        LOGGER.debug("第 %s 次 WAL 一致性快照检测到并发变更（%s），将重试", attempt, rel)
                         time.sleep(0.15)
                         continue
                     self._decrypt_file(snap_db, dst, self._keys[rel])
                     applied = self._merge_wal(dst, snap_wal, self._keys[rel], 0)
                     if self._check_merged(dst):
-                        src_mtime, src_size = main_before.st_mtime, main_before.st_size
-                        wal_mtime, wal_size = wal_stat_before.st_mtime, snap_wal_size
-                        with open(dst + ".stamp", "w", encoding="ascii") as stamp:
-                            stamp.write(
-                                f"{STAMP_VERSION},{src_mtime!r},{src_size},"
-                                f"{wal_mtime!r},{wal_size},{applied},{wal_salt_after.hex()}"
-                            )
+                        stamp_info = _StampInfo(
+                            version=STAMP_VERSION,
+                            src_mtime=main_before.st_mtime,
+                            src_size=main_before.st_size,
+                            wal_mtime=wal_stat_before.st_mtime,
+                            wal_size=snap_wal_size,
+                            applied=applied,
+                            wal_salt=wal_salt_after.hex(),
+                        )
+                        stamp_path.write_text(stamp_info.serialize(), encoding="ascii")
                         conn = sqlite3.connect(f"file:{dst}?mode=ro", uri=True)
                         conn.row_factory = sqlite3.Row
                         conn.text_factory = _sqlite_text_factory
                         return conn
-                except OSError:
-                    pass
+                except OSError as exc:
+                    LOGGER.debug("第 %s 次创建 WAL 一致性快照失败（%s）：%s", attempt, rel, exc)
                 finally:
                     for snapshot in (snap_db, snap_wal):
                         try:
@@ -216,6 +273,7 @@ class EphemeralWeChatDB(WeChatDB):
                         except OSError:
                             pass
                 time.sleep(0.2)
+            LOGGER.warning("数据库 %s 的 WAL 一致性快照重试均失败，回退至主文件只读快照", rel)
         self._decrypt_file(src, dst, self._keys[rel])
         if not self._check_merged(dst):
             raise last_error
@@ -231,11 +289,16 @@ class EphemeralWeChatDB(WeChatDB):
             except OSError:
                 # WeChat may checkpoint and remove the WAL between retries.
                 wal_mtime, wal_size, wal_salt = 0.0, 0, ""
-        with open(dst + ".stamp", "w", encoding="ascii") as stamp:
-            stamp.write(
-                f"{STAMP_VERSION},{src_mtime!r},{src_size},"
-                f"{wal_mtime!r},{wal_size},0,{wal_salt}"
-            )
+        stamp_info = _StampInfo(
+            version=STAMP_VERSION,
+            src_mtime=src_mtime,
+            src_size=src_size,
+            wal_mtime=wal_mtime,
+            wal_size=wal_size,
+            applied=0,
+            wal_salt=wal_salt,
+        )
+        stamp_path.write_text(stamp_info.serialize(), encoding="ascii")
         conn = sqlite3.connect(f"file:{dst}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         conn.text_factory = _sqlite_text_factory
@@ -252,18 +315,43 @@ class WeChat4Reader:
         self._temp: Optional[tempfile.TemporaryDirectory] = None
         self._member_cache: Dict[str, Dict[str, str]] = {}
         self._member_cache_time: Dict[str, float] = {}
+        self._live_seen: Dict[str, Tuple[int, Set[tuple]]] = {}
         self._lock = threading.RLock()
 
     @staticmethod
-    def is_wechat_running() -> bool:
+    def clear_process_cache() -> None:
+        global _PROCESS_CACHE_VALUE, _PROCESS_CACHE_TS
+        with _PROCESS_CACHE_LOCK:
+            _PROCESS_CACHE_VALUE = None
+            _PROCESS_CACHE_TS = 0.0
+
+    @staticmethod
+    def is_wechat_running(*, force_refresh: bool = False) -> bool:
+        """Check whether WeChat is running, using a short TTL cache to avoid repeated process scans."""
+        global _PROCESS_CACHE_VALUE, _PROCESS_CACHE_TS
+        now = time.monotonic()
+        with _PROCESS_CACHE_LOCK:
+            if (
+                not force_refresh
+                and _PROCESS_CACHE_VALUE is not None
+                and (now - _PROCESS_CACHE_TS) < PROCESS_CHECK_TTL_SECONDS
+            ):
+                return _PROCESS_CACHE_VALUE
+
         try:
             import psutil
-            return any(
+            running = any(
                 (proc.info.get("name") or "").lower() in {"weixin.exe", "wechat.exe"}
                 for proc in psutil.process_iter(["name"])
             )
-        except Exception:
-            return False
+        except Exception as exc:
+            LOGGER.debug("检测微信进程失败：%s", exc)
+            running = False
+
+        with _PROCESS_CACHE_LOCK:
+            _PROCESS_CACHE_VALUE = running
+            _PROCESS_CACHE_TS = time.monotonic()
+        return running
 
     @staticmethod
     def accounts() -> List[dict]:
@@ -292,6 +380,25 @@ class WeChat4Reader:
                     keys_file=keys_file,
                 )
                 self.account = account
+                message_databases = self.db._message_dbs()
+                if not message_databases:
+                    raise RuntimeError(
+                        "当前账号目录中没有找到微信 4.x 消息数据库，请确认选择了"
+                        "正在登录的账号，或在微信中打开一次任意聊天后重试"
+                    )
+                unavailable_messages = [
+                    rel for rel in message_databases
+                    if rel not in self.db._keys or not self.db._key_works(rel)
+                ]
+                if unavailable_messages:
+                    raise RuntimeError(
+                        "有 %d 个消息分片无法解密（%s）。请保持当前账号登录；"
+                        "若微信以管理员身份运行，本程序也需使用管理员权限"
+                        % (
+                            len(unavailable_messages),
+                            "、".join(Path(rel).name for rel in unavailable_messages[:3]),
+                        )
+                    )
                 info = self.db.get_self_info()
                 self._self_username = str(info.get("username") or self.db.wxid)
                 if not self.db._keys:
@@ -316,6 +423,7 @@ class WeChat4Reader:
             self._self_username = ""
             self._member_cache.clear()
             self._member_cache_time.clear()
+            self._live_seen.clear()
             gc.collect()
             if self._temp is not None:
                 try:
@@ -344,22 +452,52 @@ class WeChat4Reader:
         groups.sort(key=lambda item: item["name"].casefold())
         return groups
 
-    def _members(self, group_id: str) -> Dict[str, str]:
+    @staticmethod
+    def _clean_name(value) -> str:
+        return " ".join(str(value or "").replace("\x00", "").split()).strip()
+
+    def _members(self, group_id: str, force: bool = False) -> Dict[str, str]:
         with self._lock:
             refreshed_at = self._member_cache_time.get(group_id, 0.0)
-            if group_id not in self._member_cache or time.monotonic() - refreshed_at >= 60.0:
+            if (
+                force or group_id not in self._member_cache
+                or time.monotonic() - refreshed_at >= 60.0
+            ):
                 db = self._require_db()
                 members: Dict[str, str] = {}
                 for item in db.get_group_members(group_id):
                     username = str(item.get("username") or "").strip()
                     if not username:
                         continue
-                    display_name = str(item.get("display_name") or "").strip()
-                    nickname = str(item.get("nick_name") or "").strip()
+                    display_name = self._clean_name(item.get("display_name"))
+                    nickname = self._clean_name(item.get("nick_name"))
                     members[username] = display_name or nickname or username
                 self._member_cache[group_id] = members
                 self._member_cache_time[group_id] = time.monotonic()
             return self._member_cache[group_id]
+
+    def _members_for_rows(self, group_id: str, rows: List[dict]) -> Dict[str, str]:
+        """Refresh once for unknown senders, then bulk-resolve WeChat nicknames."""
+        if not rows:
+            return {}
+        members = self._members(group_id)
+        unknown = {
+            str(row.get("sender_username") or "").strip()
+            for row in rows
+            if row.get("sender_username")
+            and str(row.get("sender_username") or "").strip() not in members
+        }
+        if unknown:
+            members = self._members(group_id, force=True)
+            unknown = {username for username in unknown if username not in members}
+        if unknown:
+            db = self._require_db()
+            fallback = db.get_nicknames(unknown)
+            with self._lock:
+                members = self._member_cache.setdefault(group_id, members)
+                for username in unknown:
+                    members[username] = self._clean_name(fallback.get(username)) or username
+        return members
 
     def _convert(
         self,
@@ -376,7 +514,7 @@ class WeChat4Reader:
             sender = members.get(sender_id)
             if not sender:
                 info = db.get_self_info()
-                sender = str(info.get("nick_name") or "").strip() or "我"
+                sender = self._clean_name(info.get("nick_name")) or "我"
         else:
             sender_id = row.get("sender_username") or str(row.get("sender_id") or "")
             sender = members.get(sender_id)
@@ -387,6 +525,7 @@ class WeChat4Reader:
                     db.get_nickname(sender_id)
                     if sender_id and not sender_id.isdigit() else "未知成员"
                 )
+        sender = self._clean_name(sender) or "未知成员"
         return ChatMessage(
             id=int(row.get("sort_seq") or row.get("local_id") or 0),
             timestamp=datetime.fromtimestamp(int(row.get("create_time") or 0)),
@@ -424,7 +563,7 @@ class WeChat4Reader:
         if progress:
             progress(70, f"已定位 {len(rows)} 条文字消息，正在解析群成员")
         messages: List[ChatMessage] = []
-        members = self._members(group_id) if rows else {}
+        members = self._members_for_rows(group_id, rows)
         total = max(len(rows), 1)
         for index, row in enumerate(rows, 1):
             messages.append(self._convert(group_id, group_name, row, members))
@@ -434,30 +573,128 @@ class WeChat4Reader:
         return messages
 
     def latest_sequence(self, group_id: str) -> int:
-        rows = self._require_db().get_messages(group_id, limit=1)
-        return int(rows[0].get("sort_seq") or 0) if rows else 0
+        rows = self._require_db().get_messages(group_id, limit=1000)
+        latest = max((int(row.get("sort_seq") or 0) for row in rows), default=0)
+        keys = {
+            self._row_identity(row) for row in rows
+            if int(row.get("sort_seq") or 0) == latest
+        }
+        with self._lock:
+            self._live_seen[group_id] = (latest, keys)
+        return latest
+
+    @staticmethod
+    def _row_identity(row: dict) -> tuple:
+        server_id = row.get("server_id")
+        if server_id not in (None, "", 0, "0"):
+            return ("server", str(server_id))
+        return (
+            "local", int(row.get("sort_seq") or 0),
+            int(row.get("local_id") or 0),
+            str(row.get("sender_username") or row.get("sender_id") or ""),
+            int(row.get("create_time") or 0), str(row.get("content") or ""),
+        )
+
+    def _convert_live_rows(
+        self, group_id: str, group_name: str, since_seq: int, rows: List[dict],
+    ) -> dict:
+        """Deduplicate the overlap boundary and advance a lossless watermark."""
+        with self._lock:
+            seen_seq, seen_keys = self._live_seen.get(group_id, (-1, set()))
+            boundary_seen = set(seen_keys) if seen_seq == since_seq else set()
+
+        unique_rows = []
+        batch_seen = set()
+        for row in rows:
+            seq = int(row.get("sort_seq") or 0)
+            identity = self._row_identity(row)
+            if identity in batch_seen:
+                continue
+            batch_seen.add(identity)
+            if seq < since_seq:
+                continue
+            if seq == since_seq and (seen_seq != since_seq or identity in boundary_seen):
+                continue
+            unique_rows.append(row)
+
+        latest = max(
+            [since_seq] + [int(row.get("sort_seq") or 0) for row in rows]
+        )
+        latest_keys = {
+            self._row_identity(row) for row in rows
+            if int(row.get("sort_seq") or 0) == latest
+        }
+        if latest == since_seq:
+            latest_keys.update(boundary_seen)
+        if len(latest_keys) > 4096:
+            latest_keys = set(list(latest_keys)[-4096:])
+
+        members = self._members_for_rows(group_id, unique_rows)
+        converted = [
+            self._convert(group_id, group_name, row, members)
+            for row in unique_rows if row.get("type") == "文本"
+        ]
+        converted.sort(key=lambda item: (item.timestamp, item.id or 0))
+        # Advance the in-memory dedupe cursor only after name resolution and
+        # conversion succeed. A transient contact DB error must be retryable.
+        with self._lock:
+            self._live_seen[group_id] = (latest, latest_keys)
+        return {"messages": converted, "latest_seq": latest}
 
     def read_new(self, group_id: str, group_name: str, since_seq: int) -> dict:
         db = self._require_db()
         page_size = 500
         rows = []
         offset = 0
+        query_since = max(0, int(since_seq) - 1) if since_seq else 0
         # 同一轮使用固定 since_seq 并排空全部分页后才推进水位。否则当两次轮询
         # 之间累积超过 500 条（尤其边界上 sort_seq 相同）时，后页会永久漏读。
         while True:
             page = db.get_new_messages(
-                group_id, since_seq=since_seq, limit=page_size, offset=offset,
+                group_id, since_seq=query_since, limit=page_size, offset=offset,
             )
             rows.extend(page)
             if len(page) < page_size:
                 break
             offset += len(page)
-        members = self._members(group_id) if rows else {}
-        converted = [
-            self._convert(group_id, group_name, row, members)
-            for row in rows
-            if row.get("type") == "文本"
-        ]
-        converted.sort(key=lambda item: (item.timestamp, item.id or 0))
-        latest = max([since_seq] + [int(row.get("sort_seq") or 0) for row in rows])
-        return {"messages": converted, "latest_seq": latest}
+        return self._convert_live_rows(group_id, group_name, int(since_seq), rows)
+
+    def read_new_many(
+        self, groups: List[dict], watermarks: Dict[str, int],
+    ) -> Dict[str, dict]:
+        """Read all selected groups from one consistent message snapshot."""
+        db = self._require_db()
+        group_map = {
+            str(item.get("id") or ""): str(item.get("name") or "")
+            for item in groups if item.get("id")
+        }
+        query_cursors = {
+            group_id: max(0, int(watermarks.get(group_id, 0)) - 1)
+            if int(watermarks.get(group_id, 0)) else 0
+            for group_id in group_map
+        }
+        rows_by_group = db.get_new_messages_batch(query_cursors)
+        with self._lock:
+            previous_seen = {
+                group_id: (
+                    self._live_seen[group_id][0],
+                    set(self._live_seen[group_id][1]),
+                ) if group_id in self._live_seen else None
+                for group_id in group_map
+            }
+        try:
+            return {
+                group_id: self._convert_live_rows(
+                    group_id, group_name, int(watermarks.get(group_id, 0)),
+                    list(rows_by_group.get(group_id, [])),
+                )
+                for group_id, group_name in group_map.items()
+            }
+        except Exception:
+            with self._lock:
+                for group_id, previous in previous_seen.items():
+                    if previous is None:
+                        self._live_seen.pop(group_id, None)
+                    else:
+                        self._live_seen[group_id] = previous
+            raise
