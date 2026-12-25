@@ -473,10 +473,21 @@ def summary_to_markdown(summary: Dict) -> str:
                 parts.append(str(item))
         return "；".join(parts)
 
+    meta_parts = [
+        f"时间：{summary.get('start', '')} 至 {summary.get('end', '')}",
+        f"{summary.get('message_count', 0)} 条文字消息",
+    ]
+    usage = summary.get("usage")
+    if isinstance(usage, dict) and int(usage.get("total_tokens") or 0) > 0:
+        meta_parts.append(f"消耗 {int(usage['total_tokens']):,} Tokens")
+    elapsed = summary.get("elapsed_seconds")
+    if isinstance(elapsed, (int, float)) and elapsed > 0:
+        meta_parts.append(f"耗时 {elapsed}s")
+
     lines = [
         f"# {summary.get('group_name', '')} 群聊总结",
         "",
-        f"> 时间：{summary.get('start', '')} 至 {summary.get('end', '')} · {summary.get('message_count', 0)} 条文字消息",
+        "> " + " · ".join(meta_parts),
         "",
         "## 核心摘要",
         "",

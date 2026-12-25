@@ -718,6 +718,35 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("请先连接微信账号", json.loads(body)["message"])
 
+    def test_summary_jobs_list_returns_sorted_privacy_safe_metadata(self):
+        self.manager.summary_jobs = {
+            "older": {
+                "id": "older", "status": "completed", "progress": 100, "message": "总结完成",
+                "created_at": "2026-09-17T10:00:00", "finished_at": "2026-09-17T10:01:00",
+                "automatic": False, "group_names": ["A群"],
+                "results": {"a@chatroom": {"summary": {"group_name": "A群", "core_summary": "机密正文"}, "markdown": "机密正文"}},
+                "errors": {},
+            },
+            "newer": {
+                "id": "newer", "status": "completed", "progress": 100, "message": "总结完成",
+                "created_at": "2026-09-17T11:00:00", "finished_at": "2026-09-17T11:02:00",
+                "automatic": True, "group_names": ["B群"],
+                "results": {"b@chatroom": {"summary": {"group_name": "B群", "core_summary": "私密内容"}, "markdown": "私密内容"}},
+                "errors": {},
+            },
+        }
+        status, _, body = self._raw_request(
+            "GET", "/api/summary/jobs", headers={"X-Session-Token": self.token}
+        )
+        self.assertEqual(status, 200)
+        raw_text = body.decode("utf-8")
+        self.assertNotIn("机密正文", raw_text)
+        self.assertNotIn("私密内容", raw_text)
+        jobs = json.loads(raw_text)["jobs"]
+        self.assertEqual([j["id"] for j in jobs], ["newer", "older"])
+        self.assertEqual(jobs[0]["group_names"], ["B群"])
+        self.assertTrue(jobs[0]["automatic"])
+
 
 if __name__ == "__main__":
     unittest.main()

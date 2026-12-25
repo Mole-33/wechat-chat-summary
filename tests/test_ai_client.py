@@ -292,6 +292,39 @@ class TestCompatibleAIClient(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "所属仓库不匹配"):
                 mgr.verify_manifest({**wrong_repo, "signature": wrong_sig})
 
+    def test_provider_optional_advanced_parameters_validation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            store = SettingsStore(root / "settings.json", root / "secrets.bin")
+            saved = store.upsert_provider({
+                "kind": "custom",
+                "name": "Local Ollama",
+                "base_url": "http://127.0.0.1:11434/v1",
+                "model": "qwen2.5:14b",
+                "timeout_seconds": 90,
+                "chunk_token_limit": 24000,
+                "max_concurrency": 4,
+                "temperature": 0.3,
+                "json_mode": True,
+                "allow_empty_api_key": True,
+                "bypass_system_proxy": True,
+            })
+            self.assertEqual(saved["timeout_seconds"], 90)
+            self.assertEqual(saved["chunk_token_limit"], 24000)
+            self.assertEqual(saved["max_concurrency"], 4)
+            self.assertEqual(saved["temperature"], 0.3)
+            self.assertTrue(saved["json_mode"])
+            self.assertTrue(saved["allow_empty_api_key"])
+            self.assertTrue(saved["bypass_system_proxy"])
+
+            with self.assertRaisesRegex(ValueError, "温度参数"):
+                store.upsert_provider({
+                    "id": saved["id"],
+                    "kind": "custom",
+                    "base_url": "http://127.0.0.1:11434/v1",
+                    "temperature": 5.0,
+                })
+
 
 if __name__ == "__main__":
     unittest.main()

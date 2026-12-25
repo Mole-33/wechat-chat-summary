@@ -43,6 +43,11 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 PAGE_SZ = 4096
 RESERVE_SZ = 80  # IV(16) + HMAC(64)
+_ZERO_RESERVE = b"\x00" * RESERVE_SZ
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+_SMALL_DECRYPT_THRESHOLD = 2 * 1024 * 1024
+_MSG_DB_RE = re.compile(r"^message[\\/](?:message(?:_\d+)?|msg_\d+)\.db$", re.IGNORECASE)
+_ANY_MSG_DB_RE = re.compile(r"^message[\\/].*\.db$", re.IGNORECASE)
 STAMP_VERSION = 4  # v4: 记录 WAL salt，安全区分 checkpoint 前后的 WAL 世代
 CONFIG_CIPHER_NAME = b"com.Tencent.WCDB.Config.Cipher"
 CONFIG_XOR_MASK = bytes.fromhex(
@@ -466,19 +471,25 @@ def extract_master_key_from_cfg(pid: int) -> Optional[Tuple[str, int, str]]:
         _k32.CloseHandle(h)
 
 
-def _decrypt_page(enc_key: bytes, page: bytes, pgno: int) -> bytes:
+def _decrypt_page(
+    enc_key: bytes, page: bytes, pgno: int, *, aes_alg=None,
+) -> bytes:
     iv = page[PAGE_SZ - RESERVE_SZ: PAGE_SZ - RESERVE_SZ + 16]
+    if aes_alg is None:
+        raw_key = enc_key[:32] if len(enc_key) == 48 else enc_key
+        aes_alg = algorithms.AES(raw_key)
+    dec = Cipher(aes_alg, modes.CBC(iv)).decryptor()
     if pgno == 1:
         # 48 字节 key（key+salt）= cipher_plaintext_header_size 明文头模式：
         # 页 1 前 16 字节是明文头（非加密 salt），加密数据从 offset 16 开始；
         # 解密后拼接明文头 + 明文数据 + reserve。
-        if len(enc_key) == 48:
-            enc = page[16: PAGE_SZ - RESERVE_SZ]
-            return page[:16] + _aes_cbc_decrypt(enc_key[:32], iv, enc) + b"\x00" * RESERVE_SZ
         enc = page[16: PAGE_SZ - RESERVE_SZ]
-        return b"SQLite format 3\x00" + _aes_cbc_decrypt(enc_key, iv, enc) + b"\x00" * RESERVE_SZ
+        plain = dec.update(enc) + dec.finalize()
+        prefix = page[:16] if len(enc_key) == 48 else _SQLITE_MAGIC
+        return prefix + plain + _ZERO_RESERVE
     enc = page[: PAGE_SZ - RESERVE_SZ]
-    return _aes_cbc_decrypt(enc_key[:32] if len(enc_key) == 48 else enc_key, iv, enc) + b"\x00" * RESERVE_SZ
+    plain = dec.update(enc) + dec.finalize()
+    return plain + _ZERO_RESERVE
 
 
 def _looks_like_text(t: str) -> bool:
@@ -544,6 +555,7 @@ def _extract_text_from_blob(content: bytes) -> Optional[str]:
 
 
 _ZSTD_MODULE = None
+_ZSTD_TLS = threading.local()
 
 
 def _get_zstd_module():
@@ -555,7 +567,7 @@ def _get_zstd_module():
     """
     global _ZSTD_MODULE
     if _ZSTD_MODULE is not None:
-        return _ZSTD_MODULE
+        return _ZSTD_MODULE or None
     for mod_name in ("zstandard", "zstd"):
         try:
             _ZSTD_MODULE = __import__(mod_name)
@@ -567,11 +579,16 @@ def _get_zstd_module():
 
 
 def _zstd_decompress(zstd, content: bytes) -> Optional[str]:
-    """用 zstd 解压微信消息帧并解码 UTF-8，失败返回 None。"""
+    """用线程局部复用的 zstd 解压器解压微信消息帧并解码 UTF-8，失败返回 None。"""
     if not content:
         return None
     try:
-        dctx = zstd.ZstdDecompressor()
+        cached_mod = getattr(_ZSTD_TLS, "mod", None)
+        dctx = getattr(_ZSTD_TLS, "dctx", None)
+        if dctx is None or cached_mod is not zstd:
+            dctx = zstd.ZstdDecompressor()
+            _ZSTD_TLS.mod = zstd
+            _ZSTD_TLS.dctx = dctx
         decompressed = dctx.decompress(content, max_output_size=200000)
         if not decompressed:
             return None
@@ -1694,33 +1711,53 @@ class WeChatDB:
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         chunk_pages = 256
         chunk_size = PAGE_SZ * chunk_pages
+        raw_key = key[:32] if len(key) == 48 else key
+        aes_alg = algorithms.AES(raw_key)
 
         def decrypt_chunk(first_pgno: int, data: bytes) -> bytes:
-            out = bytearray()
-            for offset in range(0, len(data), PAGE_SZ):
+            page_count = (len(data) + PAGE_SZ - 1) // PAGE_SZ
+            out = bytearray(page_count * PAGE_SZ)
+            for idx in range(page_count):
+                offset = idx * PAGE_SZ
                 page = data[offset:offset + PAGE_SZ]
                 if len(page) < PAGE_SZ:
                     page += b"\x00" * (PAGE_SZ - len(page))
-                out.extend(_decrypt_page(key, page, first_pgno + offset // PAGE_SZ))
+                out[offset:offset + PAGE_SZ] = _decrypt_page(
+                    key, page, first_pgno + idx, aes_alg=aes_alg,
+                )
             return bytes(out)
 
-        workers = min(8, max(2, os.cpu_count() or 2))
-        pending = deque()
+        try:
+            src_size = os.path.getsize(src)
+        except OSError:
+            src_size = 0
         tmp_dst = f"{dst}.decrypt.{os.getpid()}.tmp"
         try:
-            with open(src, "rb") as fin, open(tmp_dst, "wb") as fout, \
-                    ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wxdb-decrypt") as pool:
-                pgno = 1
-                while True:
-                    data = fin.read(chunk_size)
-                    if not data:
-                        break
-                    pending.append(pool.submit(decrypt_chunk, pgno, data))
-                    pgno += (len(data) + PAGE_SZ - 1) // PAGE_SZ
-                    if len(pending) >= workers * 2:
+            if src_size <= _SMALL_DECRYPT_THRESHOLD:
+                with open(src, "rb") as fin, open(tmp_dst, "wb") as fout:
+                    pgno = 1
+                    while True:
+                        data = fin.read(chunk_size)
+                        if not data:
+                            break
+                        fout.write(decrypt_chunk(pgno, data))
+                        pgno += (len(data) + PAGE_SZ - 1) // PAGE_SZ
+            else:
+                workers = min(8, max(2, os.cpu_count() or 2))
+                pending = deque()
+                with open(src, "rb") as fin, open(tmp_dst, "wb") as fout, \
+                        ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wxdb-decrypt") as pool:
+                    pgno = 1
+                    while True:
+                        data = fin.read(chunk_size)
+                        if not data:
+                            break
+                        pending.append(pool.submit(decrypt_chunk, pgno, data))
+                        pgno += (len(data) + PAGE_SZ - 1) // PAGE_SZ
+                        if len(pending) >= workers * 2:
+                            fout.write(pending.popleft().result())
+                    while pending:
                         fout.write(pending.popleft().result())
-                while pending:
-                    fout.write(pending.popleft().result())
             os.replace(tmp_dst, dst)
         except Exception:
             try:
@@ -1734,13 +1771,9 @@ class WeChatDB:
         因此每次动态重扫磁盘并补齐新库密钥，而不是用 __init__ 时的静态缓存。
         """
         self._refresh_db_files()
-        pattern = re.compile(
-            r"^message[\\/](?:message(?:_\d+)?|msg_\d+)\.db$",
-            re.IGNORECASE,
-        )
         return sorted(
             rel for rel, _path, _ in self._db_files
-            if pattern.match(rel.replace(os.sep, "/"))
+            if _MSG_DB_RE.match(rel.replace(os.sep, "/"))
         )
 
     def _refresh_db_files(self) -> None:
@@ -1762,7 +1795,7 @@ class WeChatDB:
         prev = sorted(
             os.path.basename(path)
             for rel, path, _ in self._db_files
-            if re.match(r"^message[\\/].*\.db$", rel.replace(os.sep, "/"))
+            if _ANY_MSG_DB_RE.match(rel.replace(os.sep, "/"))
         )
         if cur == prev:
             return
@@ -1900,6 +1933,32 @@ class WeChatDB:
                         conn.close()
         return None
 
+    def _find_msg_tables_batch(
+        self, users: List[str], conns: List[sqlite3.Connection],
+    ) -> Dict[str, List[Tuple[sqlite3.Connection, str]]]:
+        """Locate message tables for many chats with one sqlite_master query per shard."""
+        table_to_users: Dict[str, List[str]] = {}
+        for user in users:
+            target = "Msg_" + _md5_hex(user.encode())
+            table_to_users.setdefault(target, []).append(user)
+        found: Dict[str, List[Tuple[sqlite3.Connection, str]]] = {user: [] for user in users}
+        targets = list(table_to_users.keys())
+        if not targets:
+            return found
+        for conn in conns:
+            for start in range(0, len(targets), 500):
+                chunk = targets[start:start + 500]
+                placeholders = ",".join("?" * len(chunk))
+                rows = conn.execute(
+                    f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall()
+                for row in rows:
+                    tname = row[0]
+                    for user in table_to_users.get(tname, ()):
+                        found[user].append((conn, tname))
+        return found
+
     def _run_multi_msg_query(self, users, build):
         """Open message shards once and query several chats from one snapshot."""
         user_list = list(dict.fromkeys(str(user) for user in users if user))
@@ -1910,10 +1969,7 @@ class WeChatDB:
             try:
                 for rel in self._message_dbs():
                     conns.append(self._open(rel))
-                tables_by_user = {
-                    user: self._find_msg_tables(user, conns)
-                    for user in user_list
-                }
+                tables_by_user = self._find_msg_tables_batch(user_list, conns)
                 return build(tables_by_user)
             except sqlite3.DatabaseError as exc:
                 if attempt or not _is_malformed(exc):

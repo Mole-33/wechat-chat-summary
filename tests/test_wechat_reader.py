@@ -892,6 +892,39 @@ class RangeQueryTests(unittest.TestCase):
         self.assertEqual(list(cache.keys()), ["a.db"])
         self.assertEqual(len(cache["a.db"]), PAGE_SZ)
 
+    def test_find_msg_tables_batch_resolves_multiple_chats_across_shards(self):
+        from vendor.wechat4_db import _md5_hex
+
+        conns = []
+        users = ["roomA@chatroom", "roomB@chatroom", "missing@chatroom"]
+        try:
+            c1 = sqlite3.connect(":memory:")
+            c1.execute(f"CREATE TABLE Msg_{_md5_hex(b'roomA@chatroom')} (id INT)")
+            c2 = sqlite3.connect(":memory:")
+            c2.execute(f"CREATE TABLE Msg_{_md5_hex(b'roomA@chatroom')} (id INT)")
+            c2.execute(f"CREATE TABLE Msg_{_md5_hex(b'roomB@chatroom')} (id INT)")
+            conns = [c1, c2]
+            db = WeChatDB.__new__(WeChatDB)
+            found = db._find_msg_tables_batch(users, conns)
+        finally:
+            for c in conns:
+                c.close()
+        self.assertEqual(len(found["roomA@chatroom"]), 2)
+        self.assertEqual(len(found["roomB@chatroom"]), 1)
+        self.assertEqual(found["missing@chatroom"], [])
+
+    def test_zstd_decompress_reuses_thread_local_context(self):
+        from vendor.wechat4_db import _get_zstd_module, _zstd_decompress
+
+        zstd = _get_zstd_module()
+        if zstd is None:
+            self.skipTest("zstandard not installed")
+        cctx = zstd.ZstdCompressor()
+        blob1 = cctx.compress("第一条压缩消息".encode("utf-8"))
+        blob2 = cctx.compress("第二条压缩消息".encode("utf-8"))
+        self.assertEqual(_zstd_decompress(zstd, blob1), "第一条压缩消息")
+        self.assertEqual(_zstd_decompress(zstd, blob2), "第二条压缩消息")
+
 
 if __name__ == "__main__":
     unittest.main()

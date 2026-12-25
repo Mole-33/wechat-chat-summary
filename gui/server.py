@@ -253,6 +253,33 @@ class GUIStateManager:
                 key=lambda job_id: self.summary_jobs[job_id].get("created_at") or "",
             )
 
+    def list_summary_jobs(self) -> List[Dict[str, Any]]:
+        """Return privacy-safe metadata for in-memory summary jobs from this session."""
+        self._ensure_summary_job_state()
+        with self._summary_job_lock:
+            items = []
+            for job in self.summary_jobs.values():
+                group_names = list(job.get("group_names") or [])
+                if not group_names:
+                    for item in (job.get("results") or {}).values():
+                        name = (item.get("summary") or {}).get("group_name")
+                        if name:
+                            group_names.append(str(name))
+                items.append({
+                    "id": job.get("id", ""),
+                    "status": job.get("status", ""),
+                    "progress": job.get("progress", 0),
+                    "message": job.get("message", ""),
+                    "created_at": job.get("created_at", ""),
+                    "finished_at": job.get("finished_at", ""),
+                    "automatic": bool(job.get("automatic", False)),
+                    "group_names": group_names,
+                    "result_count": len(job.get("results") or {}),
+                    "error_count": len(job.get("errors") or {}),
+                })
+            items.sort(key=lambda item: item.get("created_at") or "", reverse=True)
+            return items
+
     def _prune_summary_jobs(self, keep: int = 20) -> None:
         finished = sorted(
             (
@@ -598,6 +625,12 @@ class GUIStateManager:
         if self.active_summary_job_id():
             raise ValueError("已有总结任务正在运行，请等待当前任务完成")
         client = self._client(provider_id, require_model=True)
+        resolved_group_names = []
+        for gid in group_ids:
+            try:
+                resolved_group_names.append(str(self._group(gid).get("name") or gid))
+            except ValueError:
+                resolved_group_names.append(gid)
         job_id = uuid.uuid4().hex
         cancel_event = threading.Event()
         with self._summary_job_lock:
@@ -607,6 +640,7 @@ class GUIStateManager:
             self.summary_jobs[job_id] = {
                 "id": job_id, "status": "queued", "progress": 0,
                 "message": "任务已创建，准备读取聊天记录", "results": {}, "errors": {},
+                "group_names": resolved_group_names,
                 "created_at": datetime.now().isoformat(timespec="seconds"),
                 "automatic": automatic,
             }
@@ -1018,6 +1052,8 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/stats/dates":
                 group_id = query.get("group_id", [""])[0]
                 return self._json({"dates": manager.storage.get_available_dates(group_id) if group_id else []})
+            if path == "/api/summary/jobs":
+                return self._json({"jobs": manager.list_summary_jobs()})
             if path == "/api/summary/job":
                 job_id = query.get("id", [""])[0]
                 job = manager.get_summary_job(job_id)

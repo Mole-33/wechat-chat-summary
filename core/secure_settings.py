@@ -400,8 +400,32 @@ class SettingsStore:
             }
             for opt_key in _OPTIONAL_PROVIDER_KEYS:
                 if opt_key in payload:
-                    if payload[opt_key] is not None:
-                        profile[opt_key] = payload[opt_key]
+                    raw_val = payload[opt_key]
+                    if raw_val is None or raw_val == "":
+                        continue
+                    if opt_key in {"chunk_token_limit", "merge_token_limit"}:
+                        try:
+                            profile[opt_key] = max(1_000, min(int(raw_val), 200_000))
+                        except (TypeError, ValueError):
+                            raise ValueError("分段 Token 上限必须为 1000–200000 之间的整数") from None
+                    elif opt_key == "max_concurrency":
+                        try:
+                            profile[opt_key] = max(1, min(int(raw_val), 8))
+                        except (TypeError, ValueError):
+                            raise ValueError("并发请求数必须为 1–8 之间的整数") from None
+                    elif opt_key == "temperature":
+                        try:
+                            temp_val = float(raw_val)
+                        except (TypeError, ValueError):
+                            raise ValueError("温度参数必须为 0.0–2.0 之间的数字") from None
+                        if not 0.0 <= temp_val <= 2.0:
+                            raise ValueError("温度参数必须在 0.0–2.0 之间")
+                        profile[opt_key] = round(temp_val, 3)
+                    elif opt_key in {"json_mode", "allow_empty_api_key", "bypass_system_proxy"}:
+                        if bool(raw_val):
+                            profile[opt_key] = True
+                    else:
+                        profile[opt_key] = raw_val
                 elif opt_key in existing_profile:
                     profile[opt_key] = existing_profile[opt_key]
 

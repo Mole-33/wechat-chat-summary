@@ -86,7 +86,7 @@
             <label>结束时间<input id="summaryEnd" type="datetime-local" class="form-control"></label>
             <label>AI 平台<select id="summaryProvider" class="form-control"><option value="">请先配置平台</option></select></label>
           </div>
-          <div class="action-row"><button id="btnRunSummary" class="btn btn-primary">立即开始总结</button><button id="btnCancelSummary" type="button" class="btn btn-danger-ghost hidden">取消总结</button></div>
+          <div class="action-row"><button id="btnRunSummary" class="btn btn-primary">立即开始总结</button><button id="btnCancelSummary" type="button" class="btn btn-danger-ghost hidden">取消总结</button><select id="summaryHistorySelect" class="form-control summary-history-select hidden" aria-label="本次会话历史总结"></select></div>
           <div id="jobProgress" class="progress-box hidden"><div><span id="progressText">处理中</span><strong id="progressPercent">0%</strong></div><div class="progress-track"><i id="progressBar"></i></div></div>
           <div id="summaryResults" class="summary-results"><div class="empty-state"><span>✨</span><p>选择时间范围和 AI 平台后直接开始总结</p></div></div>
         </article>
@@ -131,6 +131,20 @@
           </div>
           <label>API Key<input id="providerApiKey" type="password" class="form-control" placeholder="在这里填写 API Key；留空保留已保存密钥" autocomplete="new-password" spellcheck="false"></label>
           <label>模型<div class="inline-controls"><select id="providerModelList" class="form-control"><option value="">自动获取后选择</option></select><input id="providerModel" class="form-control" placeholder="或手动输入"></div></label>
+          <details class="advanced-settings">
+            <summary>高级参数（分段 Token、并发数、超时、本地直连）</summary>
+            <div class="advanced-grid">
+              <label>请求超时（秒）<input id="providerTimeout" type="number" min="10" max="600" class="form-control" placeholder="默认 180"></label>
+              <label>单段 Token 上限<input id="providerChunkLimit" type="number" min="1000" max="200000" step="1000" class="form-control" placeholder="默认 12000"></label>
+              <label>最大并发段数<input id="providerConcurrency" type="number" min="1" max="8" class="form-control" placeholder="默认 3"></label>
+              <label>采样温度<input id="providerTemperature" type="number" min="0" max="2" step="0.1" class="form-control" placeholder="默认 0.2"></label>
+            </div>
+            <div class="checkbox-row">
+              <label><input id="providerJsonMode" type="checkbox"> 强制 JSON 模式</label>
+              <label><input id="providerAllowEmptyKey" type="checkbox"> 允许免 API Key</label>
+              <label><input id="providerBypassProxy" type="checkbox"> 绕过系统代理</label>
+            </div>
+          </details>
           <div class="action-row">
             <button id="btnFetchModels" type="button" class="btn btn-secondary">获取模型</button>
             <button id="btnTestProvider" type="button" class="btn btn-secondary">测试连接</button>

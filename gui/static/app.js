@@ -579,6 +579,16 @@ function resetProviderModelList() {
   if (sel) sel.innerHTML = '<option value="">自动获取后选择</option>';
 }
 
+function resetAdvancedProviderFields() {
+  if ($("providerTimeout")) $("providerTimeout").value = "";
+  if ($("providerChunkLimit")) $("providerChunkLimit").value = "";
+  if ($("providerConcurrency")) $("providerConcurrency").value = "";
+  if ($("providerTemperature")) $("providerTemperature").value = "";
+  if ($("providerJsonMode")) $("providerJsonMode").checked = false;
+  if ($("providerAllowEmptyKey")) $("providerAllowEmptyKey").checked = false;
+  if ($("providerBypassProxy")) $("providerBypassProxy").checked = false;
+}
+
 function loadProviderForm(id) {
   resetProviderModelList();
   const p = state.providers.find((x) => x.id === id);
@@ -588,6 +598,7 @@ function loadProviderForm(id) {
     $("providerApiKey").value = "";
     $("providerApiKey").placeholder = "在这里填写 API Key；留空保留已保存密钥";
     $("providerModel").value = "";
+    resetAdvancedProviderFields();
     return;
   }
   $("providerKind").value = p.kind;
@@ -600,6 +611,13 @@ function loadProviderForm(id) {
     ? "本地服务可留空（免 Key）"
     : "请输入 API Key";
   $("providerModel").value = p.model || "";
+  if ($("providerTimeout")) $("providerTimeout").value = p.timeout_seconds && p.timeout_seconds !== 180 ? p.timeout_seconds : "";
+  if ($("providerChunkLimit")) $("providerChunkLimit").value = p.chunk_token_limit ?? "";
+  if ($("providerConcurrency")) $("providerConcurrency").value = p.max_concurrency ?? "";
+  if ($("providerTemperature")) $("providerTemperature").value = p.temperature ?? "";
+  if ($("providerJsonMode")) $("providerJsonMode").checked = !!p.json_mode;
+  if ($("providerAllowEmptyKey")) $("providerAllowEmptyKey").checked = !!p.allow_empty_api_key;
+  if ($("providerBypassProxy")) $("providerBypassProxy").checked = !!p.bypass_system_proxy;
   updateProviderAddressVisibility();
 }
 
@@ -629,6 +647,13 @@ async function saveProvider(silent = false) {
       base_url: baseUrl,
       api_key: apiKey || undefined,
       model: $("providerModel").value || $("providerModelList").value,
+      timeout_seconds: $("providerTimeout")?.value ? Number($("providerTimeout").value) : 180,
+      chunk_token_limit: $("providerChunkLimit")?.value ? Number($("providerChunkLimit").value) : "",
+      max_concurrency: $("providerConcurrency")?.value ? Number($("providerConcurrency").value) : "",
+      temperature: $("providerTemperature")?.value !== "" && $("providerTemperature")?.value != null ? Number($("providerTemperature").value) : "",
+      json_mode: !!$("providerJsonMode")?.checked,
+      allow_empty_api_key: !!$("providerAllowEmptyKey")?.checked,
+      bypass_system_proxy: !!$("providerBypassProxy")?.checked,
     };
     const data = await api("/api/providers/save", { method: "POST", body: JSON.stringify(payload) });
     await loadSettings();
@@ -805,6 +830,58 @@ async function runSummary() {
   }
 }
 
+async function loadSummaryHistory(selectedId = "") {
+  const sel = $("summaryHistorySelect");
+  if (!sel) return;
+  try {
+    const data = await api("/api/summary/jobs");
+    const jobs = data.jobs || [];
+    if (jobs.length <= 1) {
+      sel.classList.add("hidden");
+      sel.innerHTML = "";
+      return;
+    }
+    const statusText = { queued: "排队中", running: "进行中", completed: "已完成", failed: "失败", cancelled: "已取消" };
+    sel.innerHTML = "";
+    jobs.forEach((j) => {
+      const names = (j.group_names || []).slice(0, 2).join("、") || "群聊总结";
+      const suffix = (j.group_names || []).length > 2 ? ` 等${j.group_names.length}群` : "";
+      const timeLabel = String(j.created_at || "").slice(11, 16);
+      const tag = j.automatic ? "[定时] " : "";
+      sel.add(new Option(`${tag}${timeLabel} · ${names}${suffix}（${statusText[j.status] || j.status}）`, j.id));
+    });
+    const target = selectedId || state.jobId || state.lastJobId || jobs[0].id;
+    if ([...sel.options].some((o) => o.value === target)) sel.value = target;
+    sel.classList.remove("hidden");
+  } catch (_) {}
+}
+
+async function viewSummaryHistoryJob(jobId) {
+  if (!jobId) return;
+  if (state.jobId && jobId !== state.jobId) {
+    toast("当前有总结任务正在运行，请等待完成后切换历史记录", "error");
+    if ($("summaryHistorySelect")) $("summaryHistorySelect").value = state.jobId;
+    return;
+  }
+  try {
+    const job = await api(`/api/summary/job?id=${encodeURIComponent(jobId)}`);
+    state.lastJobId = jobId;
+    $("jobProgress").classList.remove("hidden");
+    $("progressText").textContent = job.message || "";
+    $("progressPercent").textContent = `${job.progress || 0}%`;
+    $("progressBar").style.width = `${job.progress || 0}%`;
+    const labels = { queued: "准备中", running: "总结中", completed: "已完成", failed: "失败", cancelled: "已取消" };
+    $("summaryStatus").textContent = labels[job.status] || "处理中";
+    if (job.status === "cancelled" && !Object.keys(job.results || {}).length) {
+      $("summaryResults").innerHTML = '<div class="empty-state"><span>⏹</span><p>总结任务已取消</p></div>';
+    } else {
+      renderSummaryResults(job);
+    }
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
 async function pollJob() {
   const jobId = state.jobId;
   if (!jobId) return;
@@ -827,6 +904,7 @@ async function pollJob() {
       state.jobId = "";
       setSummaryRunningUI(false);
       $("btnRunSummary").textContent = "再次开始总结";
+      loadSummaryHistory(jobId);
       return;
     }
     setTimeout(pollJob, 900);
@@ -984,6 +1062,7 @@ function bind() {
   });
   $("btnRunSummary").onclick = runSummary;
   if ($("btnCancelSummary")) $("btnCancelSummary").onclick = cancelSummary;
+  if ($("summaryHistorySelect")) $("summaryHistorySelect").onchange = (e) => viewSummaryHistoryJob(e.target.value);
   $("btnSaveSchedule").onclick = saveSchedule;
   document.addEventListener("click", (event) => {
     if (!$("groupSelect").contains(event.target)) toggleGroupDropdown(false);
@@ -1083,6 +1162,7 @@ async function init() {
   await loadSettings();
   await loadAccounts();
   await refreshStatus();
+  await loadSummaryHistory();
   if (state.status.connected) {
     await syncGroupsFromServer();
   }
