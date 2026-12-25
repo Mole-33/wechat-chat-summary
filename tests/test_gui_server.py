@@ -586,7 +586,11 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.manager = GUIStateManager.__new__(GUIStateManager)
         self.manager.settings = SettingsStore(root / "settings.json", root / "secrets.bin")
         self.manager.storage = StorageManager(root / "stats.db")
-        self.manager.reader = SimpleNamespace(connected=False, accounts=lambda: [])
+        self.manager.reader = SimpleNamespace(
+            connected=False,
+            accounts=lambda: [],
+            is_wechat_running=lambda: False,
+        )
         self.manager.account_info = {}
         self.manager.groups = {}
         self.manager.live_messages = []
