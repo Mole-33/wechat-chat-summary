@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from config import APP_NAME, APP_VERSION, DEFAULT_CONFIG, REPORTS_DIR
+from config import APP_NAME, APP_VERSION, DEFAULT_CONFIG, LOGS_DIR, REPORTS_DIR
 from core.ai_client import APIClientCancelledError, APIClientError, CompatibleAIClient
 from core.notifications import notify
 from core.reporter import ReportGenerator
@@ -415,6 +415,15 @@ class GUIStateManager:
                     for group_id, retry_at in getattr(self, "monitor_retry_after", {}).items()
                     if group_id in selected_ids
                 }
+                monitor_failures = getattr(self, "monitor_failures", None)
+                if isinstance(monitor_failures, dict):
+                    self.monitor_failures = {
+                        group_id: count
+                        for group_id, count in monitor_failures.items()
+                        if group_id in selected_ids
+                    }
+                    if not self.monitor_failures:
+                        self.monitor_error = ""
         self.settings.set("selected_groups", clean)
 
     def _group(self, group_id: str) -> Dict[str, Any]:
@@ -1253,6 +1262,10 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/report/open-folder":
                 REPORTS_DIR.mkdir(parents=True, exist_ok=True)
                 os.startfile(REPORTS_DIR.resolve())
+                return self._json({"success": True})
+            if path == "/api/logs/open-folder":
+                LOGS_DIR.mkdir(parents=True, exist_ok=True)
+                os.startfile(LOGS_DIR.resolve())
                 return self._json({"success": True})
             if path == "/api/shutdown":
                 manager.should_exit = True

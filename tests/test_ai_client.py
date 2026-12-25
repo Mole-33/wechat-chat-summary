@@ -352,6 +352,35 @@ class TestCompatibleAIClient(unittest.TestCase):
                 })
             self.assertEqual(staged, target)
 
+    def test_json_mode_falls_back_when_model_rejects_response_format(self):
+        client = CompatibleAIClient({
+            "base_url": "https://api.example/v1",
+            "api_key": "test",
+            "model": "legacy-model",
+            "json_mode": True,
+        })
+        seen_bodies = []
+
+        def respond(request, **_kwargs):
+            body = json.loads(request.data.decode("utf-8"))
+            seen_bodies.append(body)
+            if "response_format" in body:
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    400,
+                    "Bad Request",
+                    Message(),
+                    io.BytesIO(b'{"error":{"message":"response_format json_object is not supported"}}'),
+                )
+            return _Response({"choices": [{"message": {"content": '{"core_summary":"降级成功"}'}}]})
+
+        with patch.object(client.opener, "open", side_effect=respond):
+            res = client.chat("system", "user")
+        self.assertEqual(res["content"], '{"core_summary":"降级成功"}')
+        self.assertEqual(len(seen_bodies), 2)
+        self.assertIn("response_format", seen_bodies[0])
+        self.assertNotIn("response_format", seen_bodies[1])
+
 
 if __name__ == "__main__":
     unittest.main()

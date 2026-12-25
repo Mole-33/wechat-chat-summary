@@ -10,6 +10,7 @@ const state = {
   jobPollFailures: 0,
   liveVersion: -1,
   liveMessages: [],
+  lastStats: null,
   lastStatsBrief: "",
   status: {},
   startupNotice: "",
@@ -66,10 +67,16 @@ async function api(path, options = {}) {
 }
 
 function toast(message, kind = "") {
+  const container = $("toastContainer");
+  while (container.children.length >= 4) {
+    container.firstElementChild.remove();
+  }
   const node = document.createElement("div");
   node.className = `toast ${kind}`;
   node.textContent = message;
-  $("toastContainer").appendChild(node);
+  node.title = "点击关闭提示";
+  node.onclick = () => node.remove();
+  container.appendChild(node);
   setTimeout(() => node.remove(), 4200);
 }
 
@@ -491,21 +498,14 @@ async function refreshStats() {
   }
 }
 
-function renderStats(s) {
-  state.lastStatsBrief = s.text_brief || "";
-  if ($("btnCopyBrief")) $("btnCopyBrief").disabled = !state.lastStatsBrief;
-  $("kpiMessages").textContent = fmt(s.total_messages);
-  $("kpiMembers").textContent = fmt(s.total_members);
-  $("kpiWords").textContent = fmt(s.total_words);
-  $("kpiPeak").textContent =
-    s.peak_hour == null
-      ? "--"
-      : `${String(s.peak_hour).padStart(2, "0")}:00–${String(s.peak_hour + 1).padStart(2, "0")}:00`;
-  $("kpiPeakCount").textContent = s.peak_hour_count ? `${s.peak_hour_count} 条` : "";
-
+function renderLeaderboardRows() {
+  const s = state.lastStats;
   const body = $("leaderboardBody");
   body.innerHTML = "";
-  (s.leaderboard || []).forEach((m) => {
+  const rows = s?.leaderboard || [];
+  const q = ($("statsSearch")?.value || "").trim().toLowerCase();
+  const filtered = q ? rows.filter((m) => String(m.nickname || "").toLowerCase().includes(q)) : rows;
+  filtered.forEach((m) => {
     const rank = Number(m.rank) || 0;
     const ratio = Math.max(0, Math.min(Number(m.ratio) || 0, 100));
     const tr = document.createElement("tr");
@@ -519,8 +519,26 @@ function renderStats(s) {
     body.appendChild(tr);
   });
   if (!body.children.length) {
-    body.innerHTML = '<tr><td colspan="6" class="empty-cell">该日期没有文字消息</td></tr>';
+    body.innerHTML = `<tr><td colspan="6" class="empty-cell">${
+      q && rows.length ? "没有匹配的群员" : "该日期没有文字消息"
+    }</td></tr>`;
   }
+}
+
+function renderStats(s) {
+  state.lastStats = s || null;
+  state.lastStatsBrief = s.text_brief || "";
+  if ($("btnCopyBrief")) $("btnCopyBrief").disabled = !state.lastStatsBrief;
+  $("kpiMessages").textContent = fmt(s.total_messages);
+  $("kpiMembers").textContent = fmt(s.total_members);
+  $("kpiWords").textContent = fmt(s.total_words);
+  $("kpiPeak").textContent =
+    s.peak_hour == null
+      ? "--"
+      : `${String(s.peak_hour).padStart(2, "0")}:00–${String(s.peak_hour + 1).padStart(2, "0")}:00`;
+  $("kpiPeakCount").textContent = s.peak_hour_count ? `${s.peak_hour_count} 条` : "";
+
+  renderLeaderboardRows();
 
   const chart = $("hourlyChart");
   chart.innerHTML = "";
@@ -1062,6 +1080,7 @@ function bind() {
   $("btnRefreshStats").onclick = refreshStats;
   $("statsGroup").onchange = refreshStats;
   $("statsDate").onchange = refreshStats;
+  if ($("statsSearch")) $("statsSearch").oninput = debounce(renderLeaderboardRows, 100);
   $("summaryProvider").onchange = (e) => {
     const providerId = e.target.value;
     state.settings.active_provider_id = providerId;
@@ -1163,6 +1182,8 @@ function bind() {
   };
   $("btnReports").onclick = () =>
     api("/api/report/open-folder", { method: "POST", body: "{}" }).catch((e) => toast(e.message, "error"));
+  if ($("btnOpenLogs")) $("btnOpenLogs").onclick = () =>
+    api("/api/logs/open-folder", { method: "POST", body: "{}" }).catch((e) => toast(e.message, "error"));
   $("btnExit").onclick = async () => {
     try {
       await api("/api/shutdown", { method: "POST", body: "{}" });

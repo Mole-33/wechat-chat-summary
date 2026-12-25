@@ -387,7 +387,20 @@ class CompatibleAIClient:
             # M3 enables reasoning by default. A chat-summary task benefits from
             # direct JSON output and lower latency rather than a visible chain of thought.
             body["thinking"] = {"type": "disabled"}
-        payload = self._request("POST", url, body, max_attempts=3, cancel_event=cancel_event)
+        try:
+            payload = self._request("POST", url, body, max_attempts=3, cancel_event=cancel_event)
+        except APIClientError as exc:
+            msg = str(exc).lower()
+            if (
+                "response_format" in body
+                and "http 400" in msg
+                and any(tok in msg for tok in ("response_format", "json_object", "not support", "unsupported"))
+            ):
+                fallback_body = dict(body)
+                fallback_body.pop("response_format", None)
+                payload = self._request("POST", url, fallback_body, max_attempts=3, cancel_event=cancel_event)
+            else:
+                raise
         error = _error_message(payload)
         if error and not payload.get("choices"):
             raise APIClientError(f"平台返回错误：{error}")

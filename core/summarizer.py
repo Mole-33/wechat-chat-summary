@@ -20,6 +20,7 @@ MAX_ALLOWED_WORKERS = 8
 
 _CJK_RE = re.compile(r"[\u3400-\u9fff]+")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 _THINK_CLOSED_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
 _THINK_UNCLOSED_RE = re.compile(r"<think>.*$", re.S | re.I)
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.S | re.I)
@@ -114,6 +115,29 @@ def _strip_reasoning_blocks(content: str) -> str:
     return text
 
 
+_LIST_ITEM_TEXT_KEYS = {
+    "topics": ("title", "summary"),
+    "decisions": ("text",),
+    "action_items": ("task",),
+    "links_files": ("value", "type"),
+    "open_questions": ("question",),
+    "active_members": ("name", "contribution"),
+}
+
+
+def _is_meaningful_item(key: str, item) -> bool:
+    if item is None:
+        return False
+    if isinstance(item, str):
+        return bool(item.strip())
+    if isinstance(item, dict):
+        primary_keys = _LIST_ITEM_TEXT_KEYS.get(key)
+        if primary_keys:
+            return any(str(item.get(k) or "").strip() for k in primary_keys)
+        return any(str(v or "").strip() for v in item.values())
+    return True
+
+
 def _normalize_summary_dict(parsed: Dict | None, fallback_text: str = "") -> Dict:
     defaults: Dict = {
         "core_summary": "",
@@ -136,20 +160,13 @@ def _normalize_summary_dict(parsed: Dict | None, fallback_text: str = "") -> Dic
             if not isinstance(raw_list, list):
                 defaults[key] = []
             else:
-                cleaned_items = []
-                for item in raw_list:
-                    if item is None:
-                        continue
-                    if isinstance(item, str) and not item.strip():
-                        continue
-                    cleaned_items.append(item)
-                defaults[key] = cleaned_items
+                defaults[key] = [item for item in raw_list if _is_meaningful_item(key, item)]
     return defaults
 
 
 def _try_parse_json(content: str) -> Tuple[Dict, bool]:
     cleaned = _strip_reasoning_blocks(content)
-    text = cleaned
+    text = cleaned.lstrip("\ufeff")
     fenced = _FENCED_JSON_RE.search(text)
     if fenced:
         text = fenced.group(1).strip()
@@ -175,6 +192,18 @@ def _try_parse_json(content: str) -> Tuple[Dict, bool]:
         except json.JSONDecodeError:
             pass
         pos = idx + 1
+
+    # Last-resort cleanup for common LLM trailing commas inside JSON objects/arrays.
+    start_idx = text.find("{")
+    end_idx = text.rfind("}")
+    if 0 <= start_idx < end_idx:
+        repaired_text = _TRAILING_COMMA_RE.sub(r"\1", text[start_idx : end_idx + 1])
+        try:
+            parsed = json.loads(repaired_text)
+            if isinstance(parsed, dict):
+                return _normalize_summary_dict(parsed), True
+        except json.JSONDecodeError:
+            pass
 
     return _normalize_summary_dict(None, fallback_text=cleaned), False
 
@@ -238,6 +267,7 @@ def _call_and_parse(
     )
     repair_resp = _invoke_chat(client, SYSTEM_PROMPT, repair_prompt, cancel_event=cancel_event)
     with usage_lock:
+        usage_totals["repair_calls"] = usage_totals.get("repair_calls", 0) + 1
         _accumulate_usage(usage_totals, repair_resp.get("usage"))
     repaired, _ = _try_parse_json(str(repair_resp.get("content") or ""))
     return repaired
@@ -327,7 +357,10 @@ def summarize_messages(
 
     progress_lock = threading.Lock()
     usage_lock = threading.Lock()
-    usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "api_calls": 0}
+    usage_totals = {
+        "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+        "api_calls": 0, "repair_calls": 0,
+    }
 
     def check_cancelled() -> None:
         if cancel_event is not None and cancel_event.is_set():

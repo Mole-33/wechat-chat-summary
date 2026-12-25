@@ -92,7 +92,7 @@
         </article>
 
         <article class="panel glass-card">
-          <div class="panel-header"><h2>📋 全员发言统计排行榜</h2><div class="inline-controls compact"><select id="statsGroup" class="form-control"></select><input id="statsDate" type="date" list="statsDateOptions" class="form-control"><datalist id="statsDateOptions"></datalist><button id="btnRefreshStats" class="btn btn-secondary">刷新</button></div></div>
+          <div class="panel-header"><h2>📋 全员发言统计排行榜</h2><div class="inline-controls compact"><select id="statsGroup" class="form-control"></select><input id="statsDate" type="date" list="statsDateOptions" class="form-control"><datalist id="statsDateOptions"></datalist><input id="statsSearch" class="form-control stats-search" placeholder="搜索群员" aria-label="搜索群员" autocomplete="off"><button id="btnRefreshStats" class="btn btn-secondary">刷新</button></div></div>
           <div class="table-container"><table class="leaderboard-table"><thead><tr><th>排名</th><th>群员昵称</th><th>条数</th><th>占比</th><th>累计字数</th><th>首发时间</th></tr></thead><tbody id="leaderboardBody"><tr><td colspan="6" class="empty-cell">暂无统计数据</td></tr></tbody></table></div>
           <div id="hourlyChart" class="hourly-chart"></div>
           <div class="action-row right"><button id="btnCopyBrief" type="button" class="btn btn-secondary">复制排行榜简报</button><button id="btnExcel" class="btn btn-secondary">导出当天 Excel</button><button id="btnReports" class="btn btn-secondary">打开报表目录</button></div>
@@ -162,6 +162,9 @@
             <button id="btnClearProxyPassword" type="button" class="btn btn-danger-ghost">清空密码</button>
           </div>
           <div class="security-note">🔐 API Key 与代理密码不会返回到浏览器页面，也不会写入日志。</div>
+          <div class="action-row">
+            <button id="btnOpenLogs" type="button" class="btn btn-secondary btn-xs">打开诊断日志目录</button>
+          </div>
         </section>
       </div>
     </form>

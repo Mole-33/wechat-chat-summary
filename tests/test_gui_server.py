@@ -747,6 +747,20 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertEqual(jobs[0]["group_names"], ["B群"])
         self.assertTrue(jobs[0]["automatic"])
 
+    def test_unselecting_failing_group_clears_monitor_error(self):
+        self.manager.groups = {
+            "a@chatroom": {"id": "a@chatroom", "name": "A群"},
+            "b@chatroom": {"id": "b@chatroom", "name": "B群"},
+        }
+        self.manager.is_monitoring = True
+        self.manager.monitor_watermarks = {"a@chatroom": 10, "b@chatroom": 20}
+        self.manager.monitor_failures = {"a@chatroom": 4}
+        self.manager.monitor_error = "【A群】连续读取失败：忙"
+
+        self.manager.select_groups([{"id": "b@chatroom", "name": "B群"}])
+        self.assertEqual(self.manager.monitor_failures, {})
+        self.assertEqual(self.manager.monitor_error, "")
+
 
 if __name__ == "__main__":
     unittest.main()

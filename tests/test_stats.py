@@ -251,6 +251,21 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertTrue(out.exists())
         self.assertNotEqual(calls[0], out)
 
+    def test_json_parser_handles_trailing_commas_and_empty_dict_items(self):
+        from core.summarizer import _try_parse_json
+
+        raw = (
+            '\ufeff{"core_summary": "总结", '
+            '"topics": [{"title": "", "summary": ""}, {"title": "话题1", "summary": "内容",}], '
+            '"action_items": [{"task": "", "owner": "未明确"}, {"task": "发版", "owner": "张三",},],}'
+        )
+        parsed, ok = _try_parse_json(raw)
+        self.assertTrue(ok)
+        self.assertEqual(len(parsed["topics"]), 1)
+        self.assertEqual(parsed["topics"][0]["title"], "话题1")
+        self.assertEqual(len(parsed["action_items"]), 1)
+        self.assertEqual(parsed["action_items"][0]["task"], "发版")
+
     def test_api_key_is_dpapi_encrypted(self):
         settings = SettingsStore(Path(self.tmp.name) / "settings.json", Path(self.tmp.name) / "secrets.bin")
         profile = settings.upsert_provider({
