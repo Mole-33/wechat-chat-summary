@@ -145,21 +145,27 @@ class EphemeralWeChatDB(WeChatDB):
         snapshot. Falling back keeps reads available without touching WeChat.
         """
         def source_generation():
-            src = self._db_path(rel)
             src_stat = os.stat(src)
             wal = self._wal_path(rel)
             if not wal:
-                return (src_stat.st_mtime_ns, src_stat.st_size, 0, 0, b"")
+                return (
+                    src_stat.st_mtime_ns, src_stat.st_size,
+                    0, 0, b"", src_stat.st_mtime, 0.0,
+                )
             try:
                 wal_stat = os.stat(wal)
                 with open(wal, "rb") as handle:
                     salt = handle.read(24)[16:24]
             except OSError:
                 # A checkpoint can remove the WAL after _wal_path observed it.
-                return (src_stat.st_mtime_ns, src_stat.st_size, 0, 0, b"")
+                return (
+                    src_stat.st_mtime_ns, src_stat.st_size,
+                    0, 0, b"", src_stat.st_mtime, 0.0,
+                )
             return (
                 src_stat.st_mtime_ns, src_stat.st_size,
                 wal_stat.st_mtime_ns, wal_stat.st_size, salt,
+                src_stat.st_mtime, wal_stat.st_mtime,
             )
 
         def generation_is_compatible(before, after):
@@ -180,33 +186,42 @@ class EphemeralWeChatDB(WeChatDB):
         src = self._db_path(rel)
         dst = os.path.join(self.workdir, rel.replace(os.sep, "__"))
         stamp_path = Path(dst + ".stamp")
-        is_large = os.path.getsize(src) > LARGE_DB_THRESHOLD_BYTES
+        current = source_generation()
+        is_large = current[1] > LARGE_DB_THRESHOLD_BYTES
+
+        # 快速路径：源文件与 WAL 均未发生变化时，直接复用已校验的私有解密副本，
+        # 避免每次 2 秒轮询对每个未变化分片重复执行 stat/WAL 读取。
+        cache_current = False
+        if rel in self._keys and os.path.exists(dst) and stamp_path.exists():
+            try:
+                info = _StampInfo.parse(stamp_path.read_text(encoding="ascii"))
+                current_salt_hex = current[4].hex()
+                if (
+                    info
+                    and info.version == STAMP_VERSION
+                    and info.src_mtime == current[5]
+                    and info.src_size == current[1]
+                    and info.wal_salt == current_salt_hex
+                ):
+                    if info.wal_mtime == current[6] and info.wal_size == current[3]:
+                        conn = sqlite3.connect(f"file:{dst}?mode=ro", uri=True)
+                        conn.row_factory = sqlite3.Row
+                        conn.text_factory = _sqlite_text_factory
+                        return conn
+                    if is_large and info.wal_size <= current[3]:
+                        cache_current = True
+            except (OSError, sqlite3.Error) as exc:
+                LOGGER.debug("读取缓存标记失败（%s）：%s", rel, exc)
+                cache_current = False
 
         # 大型库首次打开或源文件已变化时，直接走下方的一致性快照路径。
         # 避免先对活跃库完整解密数次，又因 checkpoint 世代变化全部丢弃。
-        cache_current = False
-        if is_large and os.path.exists(dst) and stamp_path.exists():
-            try:
-                info = _StampInfo.parse(stamp_path.read_text(encoding="ascii"))
-                current = source_generation()
-                cache_current = bool(
-                    info
-                    and info.version == STAMP_VERSION
-                    and info.src_mtime == os.path.getmtime(src)
-                    and info.src_size == os.path.getsize(src)
-                    and info.wal_size <= current[3]
-                    and info.wal_salt == current[4].hex()
-                )
-            except OSError as exc:
-                LOGGER.debug("读取大型库缓存标记失败（%s）：%s", rel, exc)
-                cache_current = False
-
         attempts = 1 if (not is_large or cache_current) else 0
         for _ in range(attempts):
             before = source_generation()
             try:
                 conn = super()._open(rel)
-            except RuntimeError as exc:
+            except (RuntimeError, OSError) as exc:
                 last_error = exc
                 time.sleep(0.25)
                 continue
@@ -312,6 +327,8 @@ class WeChat4Reader:
         self.db: Optional[EphemeralWeChatDB] = None
         self.account = ""
         self._self_username = ""
+        self._self_nickname = ""
+        self._self_info_loaded = False
         self._temp: Optional[tempfile.TemporaryDirectory] = None
         self._member_cache: Dict[str, Dict[str, str]] = {}
         self._member_cache_time: Dict[str, float] = {}
@@ -401,12 +418,14 @@ class WeChat4Reader:
                     )
                 info = self.db.get_self_info()
                 self._self_username = str(info.get("username") or self.db.wxid)
+                self._self_nickname = self._clean_name(info.get("nick_name"))
+                self._self_info_loaded = True
                 if not self.db._keys:
                     raise RuntimeError("未能从微信进程取得数据库解密信息，请确认微信已登录并允许读取进程")
                 return {
                     "account": account,
                     "wxid": self._self_username,
-                    "nickname": str(info.get("nick_name") or "").strip() or self.db.wxid,
+                    "nickname": self._self_nickname or self.db.wxid,
                     "unavailable_databases": len(self.db.unkeyed),
                 }
             except Exception:
@@ -421,6 +440,8 @@ class WeChat4Reader:
                 self.db = None
             self.account = ""
             self._self_username = ""
+            self._self_nickname = ""
+            self._self_info_loaded = False
             self._member_cache.clear()
             self._member_cache_time.clear()
             self._live_seen.clear()
@@ -499,6 +520,17 @@ class WeChat4Reader:
                     members[username] = self._clean_name(fallback.get(username)) or username
         return members
 
+    def _self_identity(self, db: EphemeralWeChatDB) -> Tuple[str, str]:
+        """Cache self username and nickname once per connection to avoid per-message contact.db opens."""
+        if not self._self_info_loaded:
+            info = db.get_self_info() if hasattr(db, "get_self_info") else {}
+            if not isinstance(info, dict):
+                info = {}
+            self._self_username = str(info.get("username") or getattr(db, "wxid", "") or "")
+            self._self_nickname = self._clean_name(info.get("nick_name"))
+            self._self_info_loaded = True
+        return self._self_username or getattr(db, "wxid", ""), self._self_nickname
+
     def _convert(
         self,
         group_id: str,
@@ -510,11 +542,8 @@ class WeChat4Reader:
         if members is None:
             members = self._members(group_id)
         if row.get("is_self") or row.get("sender_id") in (2, "2", 3, "3"):
-            sender_id = self._self_username or db.get_self_info().get("username") or db.wxid
-            sender = members.get(sender_id)
-            if not sender:
-                info = db.get_self_info()
-                sender = self._clean_name(info.get("nick_name")) or "我"
+            sender_id, self_nickname = self._self_identity(db)
+            sender = members.get(sender_id) or self_nickname or "我"
         else:
             sender_id = row.get("sender_username") or str(row.get("sender_id") or "")
             sender = members.get(sender_id)

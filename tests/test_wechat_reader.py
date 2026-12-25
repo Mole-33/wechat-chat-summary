@@ -821,6 +821,110 @@ class RangeQueryTests(unittest.TestCase):
         })
         self.assertEqual(message.sender_nickname, "未知成员")
 
+    def test_self_info_is_cached_across_multiple_outgoing_messages(self):
+        class FakeDB:
+            wxid = "wxid_self"
+
+            def __init__(self):
+                self.self_info_calls = 0
+
+            def get_group_members(self, _group_id):
+                return []
+
+            def get_self_info(self):
+                self.self_info_calls += 1
+                return {"username": "wxid_self", "nick_name": "缓存昵称"}
+
+        reader = WeChat4Reader()
+        reader.db = FakeDB()
+        for seq in range(1, 6):
+            msg = reader._convert("room@chatroom", "群", {
+                "local_id": seq, "sort_seq": seq, "type": "文本", "sender_id": 3,
+                "sender_username": "", "create_time": 1789574400 + seq, "content": f"消息{seq}",
+            })
+            self.assertEqual(msg.sender_nickname, "缓存昵称")
+        self.assertEqual(reader.db.self_info_calls, 1)
+
+    def test_get_groups_chunks_large_member_sets_without_sql_limit_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "contact.db")
+            conn = sqlite3.connect(path)
+            conn.executescript(
+                "CREATE TABLE chat_room(id INTEGER, username TEXT, owner TEXT, ext_buffer BLOB);"
+                "CREATE TABLE chatroom_member(room_id INTEGER, member_id INTEGER);"
+                "CREATE TABLE contact(id INTEGER, username TEXT, nick_name TEXT, remark TEXT);"
+            )
+            conn.execute("INSERT INTO chat_room VALUES(1, 'big@chatroom', 'wxid_1', NULL)")
+            conn.execute("INSERT INTO contact VALUES(10000, 'big@chatroom', '大群', '')")
+            contacts = [(i, f"wxid_{i}", f"成员{i}", "") for i in range(1, 1101)]
+            links = [(1, i) for i in range(1, 1101)]
+            conn.executemany("INSERT INTO contact VALUES(?,?,?,?)", contacts)
+            conn.executemany("INSERT INTO chatroom_member VALUES(?,?)", links)
+            conn.commit()
+            conn.close()
+
+            db = WeChatDB.__new__(WeChatDB)
+            db._db_files = []
+
+            def contact_conn():
+                current = sqlite3.connect(path)
+                current.row_factory = sqlite3.Row
+                return current
+
+            db._contact_conn = contact_conn
+            groups = db.get_groups()
+
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["member_count"], 1100)
+        self.assertEqual(len(groups[0]["members"]), 1100)
+
+    def test_read_db_page1_cache_reads_each_database_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = os.path.join(tmp, "a.db")
+            p2 = os.path.join(tmp, "short.db")
+            with open(p1, "wb") as handle:
+                handle.write(b"\x11" * PAGE_SZ)
+            with open(p2, "wb") as handle:
+                handle.write(b"too-short")
+            db = WeChatDB.__new__(WeChatDB)
+            db._db_files = [("a.db", p1, PAGE_SZ), ("short.db", p2, 9)]
+            cache = db._read_db_page1_cache()
+        self.assertEqual(list(cache.keys()), ["a.db"])
+        self.assertEqual(len(cache["a.db"]), PAGE_SZ)
+
+    def test_find_msg_tables_batch_resolves_multiple_chats_across_shards(self):
+        from vendor.wechat4_db import _md5_hex
+
+        conns = []
+        users = ["roomA@chatroom", "roomB@chatroom", "missing@chatroom"]
+        try:
+            c1 = sqlite3.connect(":memory:")
+            c1.execute(f"CREATE TABLE Msg_{_md5_hex(b'roomA@chatroom')} (id INT)")
+            c2 = sqlite3.connect(":memory:")
+            c2.execute(f"CREATE TABLE Msg_{_md5_hex(b'roomA@chatroom')} (id INT)")
+            c2.execute(f"CREATE TABLE Msg_{_md5_hex(b'roomB@chatroom')} (id INT)")
+            conns = [c1, c2]
+            db = WeChatDB.__new__(WeChatDB)
+            found = db._find_msg_tables_batch(users, conns)
+        finally:
+            for c in conns:
+                c.close()
+        self.assertEqual(len(found["roomA@chatroom"]), 2)
+        self.assertEqual(len(found["roomB@chatroom"]), 1)
+        self.assertEqual(found["missing@chatroom"], [])
+
+    def test_zstd_decompress_reuses_thread_local_context(self):
+        from vendor.wechat4_db import _get_zstd_module, _zstd_decompress
+
+        zstd = _get_zstd_module()
+        if zstd is None:
+            self.skipTest("zstandard not installed")
+        cctx = zstd.ZstdCompressor()
+        blob1 = cctx.compress("第一条压缩消息".encode("utf-8"))
+        blob2 = cctx.compress("第二条压缩消息".encode("utf-8"))
+        self.assertEqual(_zstd_decompress(zstd, blob1), "第一条压缩消息")
+        self.assertEqual(_zstd_decompress(zstd, blob2), "第二条压缩消息")
+
 
 if __name__ == "__main__":
     unittest.main()

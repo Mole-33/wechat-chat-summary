@@ -104,6 +104,38 @@ def _read_instance_record(instance_file: Optional[Path] = None) -> dict:
         return {}
 
 
+def _pid_is_alive(pid: object) -> bool:
+    """Fast check whether a recorded instance PID still exists, avoiding slow loopback timeouts."""
+    if not isinstance(pid, int) or pid <= 0:
+        return True
+    if sys.platform == "win32":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000; STILL_ACTIVE = 259.
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5  # Access denied means process exists.
+        try:
+            exit_code = wintypes.DWORD(0)
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == 259
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
 def _write_instance_record(port: int, token: str, instance_file: Optional[Path] = None) -> None:
     path = instance_file or INSTANCE_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -113,9 +145,13 @@ def _write_instance_record(port: int, token: str, instance_file: Optional[Path] 
         "port": int(port),
         "token": token,
     }
-    tmp_path = path.with_suffix(".tmp")
-    tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp_path, path)
+    tmp_path = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _clear_instance_record(port: int, instance_file: Optional[Path] = None) -> None:
@@ -157,7 +193,7 @@ def find_existing_instance(*, scan_ports: bool = False, instance_file: Optional[
     record = _read_instance_record(instance_file)
     port = record.get("port")
     if isinstance(port, int) and PORT_START <= port <= PORT_END:
-        if _probe_instance_port(port, timeout=0.25):
+        if _pid_is_alive(record.get("pid")) and _probe_instance_port(port, timeout=0.25):
             return _build_dashboard_url(port, str(record.get("token") or ""))
 
     if not scan_ports:
@@ -202,60 +238,66 @@ def _create_single_instance_mutex():
     return handle, already_exists
 
 
+def _close_mutex(mutex_handle) -> None:
+    if mutex_handle and sys.platform == "win32":
+        ctypes.windll.kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        ctypes.windll.kernel32.CloseHandle.restype = wintypes.BOOL
+        ctypes.windll.kernel32.CloseHandle(mutex_handle)
+
+
 def run() -> None:
     log_path = configure_logging()
     LOGGER.info("启动 %s v%s，PID=%s", APP_NAME, APP_VERSION, os.getpid())
 
     mutex_handle, already_exists = _create_single_instance_mutex()
-    if already_exists:
-        existing = find_existing_instance(scan_ports=False)
-        if existing:
-            open_existing_dashboard(existing)
-            return
-        for _ in range(20):
-            time.sleep(0.25)
+    try:
+        if already_exists:
             existing = find_existing_instance(scan_ports=False)
             if existing:
                 open_existing_dashboard(existing)
                 return
-        existing = find_existing_instance(scan_ports=True)
+            for _ in range(20):
+                time.sleep(0.25)
+                existing = find_existing_instance(scan_ports=False)
+                if existing:
+                    open_existing_dashboard(existing)
+                    return
+            existing = find_existing_instance(scan_ports=True)
+            if existing:
+                open_existing_dashboard(existing)
+                return
+            raise RuntimeError("另一个实例正在启动，请稍候再试")
+
+        existing = find_existing_instance(scan_ports=False)
         if existing:
             open_existing_dashboard(existing)
             return
-        raise RuntimeError("另一个实例正在启动，请稍候再试")
 
-    existing = find_existing_instance(scan_ports=False)
-    if existing:
-        open_existing_dashboard(existing)
-        return
+        from gui.server import state
 
-    from gui.server import state
+        session_token = secrets.token_urlsafe(32)
+        server, port = bind_gui_server(PORT_START, session_token=session_token)
+        dashboard_url = _build_dashboard_url(port, session_token)
+        _write_instance_record(port, session_token)
 
-    session_token = secrets.token_urlsafe(32)
-    server, port = bind_gui_server(PORT_START, session_token=session_token)
-    dashboard_url = _build_dashboard_url(port, session_token)
-    _write_instance_record(port, session_token)
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        LOGGER.info("本地服务已启动：http://127.0.0.1:%s", port)
+        state.restore_saved_session_async()
 
-    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
-    server_thread.start()
-    LOGGER.info("本地服务已启动：http://127.0.0.1:%s", port)
-    state.restore_saved_session_async()
-
-    try:
-        if not launch_default_browser(dashboard_url):
-            show_error(f"无法自动打开默认浏览器，请手动访问：\n{dashboard_url}", log_path)
-        while not state.should_exit:
-            time.sleep(0.5)
+        try:
+            if not launch_default_browser(dashboard_url):
+                show_error(f"无法自动打开默认浏览器，请手动访问：\n{dashboard_url}", log_path)
+            while not state.should_exit:
+                time.sleep(0.5)
+        finally:
+            _clear_instance_record(port)
+            state.cleanup()
+            server.shutdown()
+            server.server_close()
+            LOGGER.info("应用已安全退出")
     finally:
-        _clear_instance_record(port)
-        state.cleanup()
-        server.shutdown()
-        server.server_close()
-        if mutex_handle and sys.platform == "win32":
-            ctypes.windll.kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-            ctypes.windll.kernel32.CloseHandle.restype = wintypes.BOOL
-            ctypes.windll.kernel32.CloseHandle(mutex_handle)
-        LOGGER.info("应用已安全退出")
+        _close_mutex(mutex_handle)
 
 
 def main() -> None:

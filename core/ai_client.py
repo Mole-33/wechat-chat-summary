@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import email.utils
 import http.client
 import ipaddress
 import json
+import random
 import socket
+import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from config import APP_VERSION
 
@@ -19,10 +24,24 @@ class APIClientError(RuntimeError):
     pass
 
 
+class APIClientCancelledError(APIClientError):
+    pass
+
+
 TRANSIENT_HTTP_CODES = {429, 502, 503, 504}
 REDIRECT_HTTP_CODES = {301, 302, 303, 307, 308}
 MAX_RETRY_AFTER_SECONDS = 30.0
-_REASONING_MODEL_PREFIXES = ("o1", "o3", "o4-mini", "deepseek-reasoner")
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "deepseek-reasoner")
+_TRANSIENT_STREAM_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.IncompleteRead,
+    http.client.BadStatusLine,
+    ConnectionResetError,
+    ConnectionAbortedError,
+    BrokenPipeError,
+    ssl.SSLEOFError,
+)
 
 
 def _error_message(payload) -> str:
@@ -114,6 +133,40 @@ def _format_proxy_target(proxy_url: str) -> str:
     return target
 
 
+def _parse_retry_after(header_value: str) -> Optional[float]:
+    raw = str(header_value or "").strip()
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (dt - datetime.now(timezone.utc)).total_seconds()
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _extract_message_text(content) -> str:
+    """Normalize string or content-block list responses from OpenAI-compatible APIs."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") in (None, "text", "output_text"):
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "\n".join(parts)
+    return "" if content is None else str(content)
+
+
 def _is_reasoning_model(model: str) -> bool:
     lowered = model.strip().lower()
     return any(
@@ -150,7 +203,23 @@ class CompatibleAIClient:
             handlers.append(urllib.request.ProxyHandler({}))
         self.opener = urllib.request.build_opener(*handlers)
 
-    def _request(self, method: str, url: str, payload=None, timeout: int | None = None, max_attempts: int = 1):
+    def _sleep_backoff(self, delay: float, cancel_event: Optional[threading.Event]) -> None:
+        clamped = max(0.1, min(delay, MAX_RETRY_AFTER_SECONDS))
+        if cancel_event is not None:
+            if cancel_event.wait(clamped):
+                raise APIClientCancelledError("请求已取消")
+        else:
+            time.sleep(clamped)
+
+    def _request(
+        self,
+        method: str,
+        url: str,
+        payload=None,
+        timeout: int | None = None,
+        max_attempts: int = 1,
+        cancel_event: Optional[threading.Event] = None,
+    ):
         if not self.api_key and not _allows_empty_api_key(self.profile, url):
             raise APIClientError("该平台尚未保存 API Key")
         body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -165,57 +234,79 @@ class CompatibleAIClient:
         request_timeout = max(5, int(timeout or self.timeout))
         attempts = max(1, int(max_attempts))
         for attempt in range(attempts):
+            if cancel_event is not None and cancel_event.is_set():
+                raise APIClientCancelledError("请求已取消")
             request = urllib.request.Request(url, data=body, method=method, headers=headers)
             try:
                 with self.opener.open(request, timeout=request_timeout) as response:
-                    raw = response.read().decode("utf-8", errors="replace")
+                    try:
+                        raw_bytes = response.read(MAX_RESPONSE_BYTES + 1)
+                    except TypeError:
+                        raw_bytes = response.read()
+                    if len(raw_bytes) > MAX_RESPONSE_BYTES:
+                        raise APIClientError("AI 平台响应内容过大，已中止读取")
+                    raw = raw_bytes.decode("utf-8", errors="replace")
                 return json.loads(raw)
+            except APIClientError:
+                raise
             except urllib.error.HTTPError as exc:
                 if exc.code in TRANSIENT_HTTP_CODES and attempt + 1 < attempts:
-                    retry_after = str((exc.headers or {}).get("Retry-After") or "").strip()
+                    retry_after = _parse_retry_after((exc.headers or {}).get("Retry-After") or "")
                     try:
-                        delay = float(retry_after)
-                    except ValueError:
-                        delay = 0.75 * (2 ** attempt)
-                    time.sleep(max(0.1, min(delay, MAX_RETRY_AFTER_SECONDS)))
+                        exc.close()
+                    except Exception:
+                        pass
+                    if retry_after is not None:
+                        delay = retry_after
+                    else:
+                        delay = 0.75 * (2 ** attempt) * random.uniform(0.85, 1.15)
+                    self._sleep_backoff(delay, cancel_event)
                     continue
                 self._raise_http_error(exc)
-            except (http.client.RemoteDisconnected, ConnectionResetError) as exc:
+            except _TRANSIENT_STREAM_ERRORS as exc:
                 if attempt + 1 < attempts:
-                    time.sleep(0.75 * (2 ** attempt))
+                    self._sleep_backoff(0.75 * (2 ** attempt), cancel_event)
                     continue
                 self._raise_network_error(exc, request_timeout)
             except (urllib.error.URLError, socket.timeout, TimeoutError) as exc:
                 reason = getattr(exc, "reason", None)
-                if isinstance(reason, (http.client.RemoteDisconnected, ConnectionResetError)) and attempt + 1 < attempts:
-                    time.sleep(0.75 * (2 ** attempt))
+                if isinstance(reason, _TRANSIENT_STREAM_ERRORS) and attempt + 1 < attempts:
+                    self._sleep_backoff(0.75 * (2 ** attempt), cancel_event)
                     continue
+                self._raise_network_error(exc, request_timeout)
+            except (http.client.HTTPException, OSError) as exc:
                 self._raise_network_error(exc, request_timeout)
             except json.JSONDecodeError:
                 raise APIClientError("平台返回了无法解析的响应") from None
         raise APIClientError("AI 平台请求失败")
 
     def _raise_http_error(self, exc: urllib.error.HTTPError) -> None:
-        if exc.code in REDIRECT_HTTP_CODES:
-            location = str((exc.headers or {}).get("Location") or "")
-            host = urllib.parse.urlparse(location).hostname or "未知地址"
-            if host.endswith("siliconflow.cn"):
-                raise APIClientError(
-                    "硅基流动 API 地址被重定向到网页登录页；"
-                    "请重新保存“硅基流动”内置平台，程序会自动使用官方 API 地址"
-                ) from None
-            raise APIClientError(f"API 地址被重定向到 {host}，请检查是否填写了开放平台 API 地址") from None
-        detail = exc.read().decode("utf-8", errors="replace")[:800]
         try:
-            parsed = json.loads(detail)
-            detail = _error_message(parsed) or detail
-        except Exception:
-            pass
-        if exc.code == 407:
-            detail = detail or "代理身份验证失败，请检查代理用户名和密码"
-        elif exc.code == 429:
-            detail = detail or "请求过于频繁，请稍后重试"
-        raise APIClientError(f"平台返回 HTTP {exc.code}：{detail}") from None
+            if exc.code in REDIRECT_HTTP_CODES:
+                location = str((exc.headers or {}).get("Location") or "")
+                host = urllib.parse.urlparse(location).hostname or "未知地址"
+                if host.endswith("siliconflow.cn"):
+                    raise APIClientError(
+                        "硅基流动 API 地址被重定向到网页登录页；"
+                        "请重新保存“硅基流动”内置平台，程序会自动使用官方 API 地址"
+                    ) from None
+                raise APIClientError(f"API 地址被重定向到 {host}，请检查是否填写了开放平台 API 地址") from None
+            detail = exc.read().decode("utf-8", errors="replace")[:800]
+            try:
+                parsed = json.loads(detail)
+                detail = _error_message(parsed) or detail
+            except Exception:
+                pass
+            if exc.code == 407:
+                detail = detail or "代理身份验证失败，请检查代理用户名和密码"
+            elif exc.code == 429:
+                detail = detail or "请求过于频繁，请稍后重试"
+            raise APIClientError(f"平台返回 HTTP {exc.code}：{detail}") from None
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
 
     def _raise_network_error(self, exc: Exception, timeout: int) -> None:
         reason = getattr(exc, "reason", exc)
@@ -240,9 +331,11 @@ class CompatibleAIClient:
             ) from None
         raise APIClientError(f"无法连接 AI 平台：{reason}") from None
 
-    def list_models(self) -> List[str]:
+    def list_models(self, *, cancel_event: Optional[threading.Event] = None) -> List[str]:
         url = _endpoint(str(self.profile.get("base_url") or ""), "models")
-        payload = self._request("GET", url, timeout=min(self.timeout, 30), max_attempts=2)
+        payload = self._request(
+            "GET", url, timeout=min(self.timeout, 30), max_attempts=2, cancel_event=cancel_event,
+        )
         if isinstance(payload, dict):
             data = payload.get("data", payload.get("models", []))
         elif isinstance(payload, list):
@@ -269,6 +362,7 @@ class CompatibleAIClient:
         *,
         temperature: float | None = None,
         json_mode: bool = False,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict:
         model = str(self.profile.get("model") or "").strip()
         if not model:
@@ -293,15 +387,15 @@ class CompatibleAIClient:
             # M3 enables reasoning by default. A chat-summary task benefits from
             # direct JSON output and lower latency rather than a visible chain of thought.
             body["thinking"] = {"type": "disabled"}
-        payload = self._request("POST", url, body, max_attempts=3)
+        payload = self._request("POST", url, body, max_attempts=3, cancel_event=cancel_event)
         error = _error_message(payload)
         if error and not payload.get("choices"):
             raise APIClientError(f"平台返回错误：{error}")
         try:
-            content = payload["choices"][0]["message"]["content"]
+            content = _extract_message_text(payload["choices"][0]["message"]["content"])
         except (KeyError, IndexError, TypeError):
             raise APIClientError("平台响应中缺少模型输出文本") from None
-        return {"content": content or "", "usage": payload.get("usage", {})}
+        return {"content": content, "usage": payload.get("usage", {})}
 
     def _resolve_temperature(self, model: str, override: float | None) -> float | None:
         if override is not None:

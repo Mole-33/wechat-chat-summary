@@ -84,6 +84,16 @@ def _is_valid_sha256(value: str) -> bool:
         return False
 
 
+class _AllowedHostRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Ensure every redirect hop stays within the trusted GitHub HTTPS allowlist."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not _is_allowed_update_url(resolved):
+            raise ValueError("更新重定向地址不在受信任的 GitHub 域名白名单内")
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
 class UpdateManager:
     def __init__(
         self,
@@ -109,7 +119,7 @@ class UpdateManager:
                 proxy_password = str(cfg.get("proxy_password") or proxy_password)
             except Exception:
                 pass
-        handlers = []
+        handlers = [_AllowedHostRedirectHandler()]
         if proxy_url:
             authed = _build_proxy_url(proxy_url, proxy_username, proxy_password)
             handlers.append(urllib.request.ProxyHandler({"http": authed, "https": authed}))
@@ -141,9 +151,12 @@ class UpdateManager:
         )
         with self._open_url(request, timeout=20) as response:
             try:
-                return json.loads(response.read().decode("utf-8"))
+                parsed = json.loads(response.read().decode("utf-8"))
             except json.JSONDecodeError:
                 raise RuntimeError("更新服务器返回了无法解析的 JSON 数据") from None
+        if not isinstance(parsed, dict):
+            raise RuntimeError("更新服务器返回的 JSON 结构无效")
+        return parsed
 
     def verify_manifest(self, manifest: Dict) -> Dict:
         signature = manifest.get("signature", "")

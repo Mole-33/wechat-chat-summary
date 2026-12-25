@@ -315,6 +315,21 @@ class SettingsStore:
             self._settings[key] = value
             self._save_settings()
 
+    def update(self, values: Dict[str, Any]) -> None:
+        """Atomically persist multiple non-secret settings in a single write."""
+        with self._lock:
+            self._settings.update(values)
+            self._save_settings()
+
+    def proxy_config(self) -> Dict[str, str]:
+        """Thread-safe snapshot of proxy settings including the DPAPI-decrypted password."""
+        with self._lock:
+            return {
+                "proxy_url": str(self._settings.get("proxy_url") or ""),
+                "proxy_username": str(self._settings.get("proxy_username") or ""),
+                "proxy_password": str(self._secrets.get("proxy_password") or ""),
+            }
+
     def public_settings(self) -> Dict[str, Any]:
         with self._lock:
             return {
@@ -370,18 +385,47 @@ class SettingsStore:
 
             providers = list(self._settings.get("providers", []))
             existing_profile = next((item for item in providers if item.get("id") == profile_id), {})
+            raw_timeout = payload.get("timeout_seconds", existing_profile.get("timeout_seconds", 180))
+            try:
+                parsed_timeout = int(raw_timeout) if raw_timeout not in (None, "") else 180
+            except (TypeError, ValueError):
+                parsed_timeout = int(existing_profile.get("timeout_seconds", 180) or 180)
             profile: Dict[str, Any] = {
                 "id": profile_id,
                 "kind": kind,
                 "name": str(payload.get("name") or default["name"]).strip(),
                 "base_url": str(submitted_base_url or default["base_url"]).strip().rstrip("/"),
                 "model": str(payload.get("model") or "").strip(),
-                "timeout_seconds": max(10, min(int(payload.get("timeout_seconds", existing_profile.get("timeout_seconds", 180))), 600)),
+                "timeout_seconds": max(10, min(parsed_timeout, 600)),
             }
             for opt_key in _OPTIONAL_PROVIDER_KEYS:
                 if opt_key in payload:
-                    if payload[opt_key] is not None:
-                        profile[opt_key] = payload[opt_key]
+                    raw_val = payload[opt_key]
+                    if raw_val is None or raw_val == "":
+                        continue
+                    if opt_key in {"chunk_token_limit", "merge_token_limit"}:
+                        try:
+                            profile[opt_key] = max(1_000, min(int(raw_val), 200_000))
+                        except (TypeError, ValueError):
+                            raise ValueError("分段 Token 上限必须为 1000–200000 之间的整数") from None
+                    elif opt_key == "max_concurrency":
+                        try:
+                            profile[opt_key] = max(1, min(int(raw_val), 8))
+                        except (TypeError, ValueError):
+                            raise ValueError("并发请求数必须为 1–8 之间的整数") from None
+                    elif opt_key == "temperature":
+                        try:
+                            temp_val = float(raw_val)
+                        except (TypeError, ValueError):
+                            raise ValueError("温度参数必须为 0.0–2.0 之间的数字") from None
+                        if not 0.0 <= temp_val <= 2.0:
+                            raise ValueError("温度参数必须在 0.0–2.0 之间")
+                        profile[opt_key] = round(temp_val, 3)
+                    elif opt_key in {"json_mode", "allow_empty_api_key", "bypass_system_proxy"}:
+                        if bool(raw_val):
+                            profile[opt_key] = True
+                    else:
+                        profile[opt_key] = raw_val
                 elif opt_key in existing_profile:
                     profile[opt_key] = existing_profile[opt_key]
 

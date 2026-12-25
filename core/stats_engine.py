@@ -81,7 +81,8 @@ class StatsEngine:
             sender_id = str(m.sender_id).strip() if m.sender_id is not None else ""
             member_key = f"id:{sender_id}" if sender_id else f"nickname:{nick}"
             info = member_dict[member_key]
-            info["nickname"] = nick
+            if info["count"] == 0 or nick not in ("未知昵称", "未知成员") or info["nickname"] in ("未知昵称", "未知成员"):
+                info["nickname"] = nick
             info["member_key"] = member_key
             info["count"] += 1
             info["words"] += m.word_count
@@ -107,7 +108,9 @@ class StatsEngine:
                 last_msg_time=info["last_time"],
             ))
 
-        member_stats.sort(key=lambda x: (x.message_count, x.total_words), reverse=True)
+        member_stats.sort(
+            key=lambda x: (-x.message_count, -x.total_words, x.first_msg_time or "99:99:99", x.nickname)
+        )
         for idx, stat in enumerate(member_stats, 1):
             stat.rank = idx
 

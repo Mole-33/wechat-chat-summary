@@ -43,6 +43,11 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 PAGE_SZ = 4096
 RESERVE_SZ = 80  # IV(16) + HMAC(64)
+_ZERO_RESERVE = b"\x00" * RESERVE_SZ
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+_SMALL_DECRYPT_THRESHOLD = 2 * 1024 * 1024
+_MSG_DB_RE = re.compile(r"^message[\\/](?:message(?:_\d+)?|msg_\d+)\.db$", re.IGNORECASE)
+_ANY_MSG_DB_RE = re.compile(r"^message[\\/].*\.db$", re.IGNORECASE)
 STAMP_VERSION = 4  # v4: 记录 WAL salt，安全区分 checkpoint 前后的 WAL 世代
 CONFIG_CIPHER_NAME = b"com.Tencent.WCDB.Config.Cipher"
 CONFIG_XOR_MASK = bytes.fromhex(
@@ -466,19 +471,25 @@ def extract_master_key_from_cfg(pid: int) -> Optional[Tuple[str, int, str]]:
         _k32.CloseHandle(h)
 
 
-def _decrypt_page(enc_key: bytes, page: bytes, pgno: int) -> bytes:
+def _decrypt_page(
+    enc_key: bytes, page: bytes, pgno: int, *, aes_alg=None,
+) -> bytes:
     iv = page[PAGE_SZ - RESERVE_SZ: PAGE_SZ - RESERVE_SZ + 16]
+    if aes_alg is None:
+        raw_key = enc_key[:32] if len(enc_key) == 48 else enc_key
+        aes_alg = algorithms.AES(raw_key)
+    dec = Cipher(aes_alg, modes.CBC(iv)).decryptor()
     if pgno == 1:
         # 48 字节 key（key+salt）= cipher_plaintext_header_size 明文头模式：
         # 页 1 前 16 字节是明文头（非加密 salt），加密数据从 offset 16 开始；
         # 解密后拼接明文头 + 明文数据 + reserve。
-        if len(enc_key) == 48:
-            enc = page[16: PAGE_SZ - RESERVE_SZ]
-            return page[:16] + _aes_cbc_decrypt(enc_key[:32], iv, enc) + b"\x00" * RESERVE_SZ
         enc = page[16: PAGE_SZ - RESERVE_SZ]
-        return b"SQLite format 3\x00" + _aes_cbc_decrypt(enc_key, iv, enc) + b"\x00" * RESERVE_SZ
+        plain = dec.update(enc) + dec.finalize()
+        prefix = page[:16] if len(enc_key) == 48 else _SQLITE_MAGIC
+        return prefix + plain + _ZERO_RESERVE
     enc = page[: PAGE_SZ - RESERVE_SZ]
-    return _aes_cbc_decrypt(enc_key[:32] if len(enc_key) == 48 else enc_key, iv, enc) + b"\x00" * RESERVE_SZ
+    plain = dec.update(enc) + dec.finalize()
+    return plain + _ZERO_RESERVE
 
 
 def _looks_like_text(t: str) -> bool:
@@ -544,6 +555,7 @@ def _extract_text_from_blob(content: bytes) -> Optional[str]:
 
 
 _ZSTD_MODULE = None
+_ZSTD_TLS = threading.local()
 
 
 def _get_zstd_module():
@@ -555,7 +567,7 @@ def _get_zstd_module():
     """
     global _ZSTD_MODULE
     if _ZSTD_MODULE is not None:
-        return _ZSTD_MODULE
+        return _ZSTD_MODULE or None
     for mod_name in ("zstandard", "zstd"):
         try:
             _ZSTD_MODULE = __import__(mod_name)
@@ -567,11 +579,16 @@ def _get_zstd_module():
 
 
 def _zstd_decompress(zstd, content: bytes) -> Optional[str]:
-    """用 zstd 解压微信消息帧并解码 UTF-8，失败返回 None。"""
+    """用线程局部复用的 zstd 解压器解压微信消息帧并解码 UTF-8，失败返回 None。"""
     if not content:
         return None
     try:
-        dctx = zstd.ZstdDecompressor()
+        cached_mod = getattr(_ZSTD_TLS, "mod", None)
+        dctx = getattr(_ZSTD_TLS, "dctx", None)
+        if dctx is None or cached_mod is not zstd:
+            dctx = zstd.ZstdDecompressor()
+            _ZSTD_TLS.mod = zstd
+            _ZSTD_TLS.dctx = dctx
         decompressed = dctx.decompress(content, max_output_size=200000)
         if not decompressed:
             return None
@@ -1038,16 +1055,18 @@ class WeChatDB:
                 return None
 
             needles = self._find_bytes(h, read, CONFIG_CIPHER_NAME)
+            needle_set = set(needles)
             pairs = [
                 struct.pack("<Q", addr) + struct.pack("<Q", len(CONFIG_CIPHER_NAME))
                 for addr in needles
             ]
+            pair_hits = self._find_bytes_multi(h, read, pairs)
             for pair in pairs:
-                for qaddr in self._find_bytes(h, read, pair):
+                for qaddr in pair_hits.get(pair, ()):
                     node = read(qaddr - 0x10, 0x50)
                     if not node or len(node) < 0x40:
                         continue
-                    if struct.unpack_from("<Q", node, 0x10)[0] not in needles:
+                    if struct.unpack_from("<Q", node, 0x10)[0] not in needle_set:
                         continue
                     if struct.unpack_from("<Q", node, 0x18)[0] != len(CONFIG_CIPHER_NAME):
                         continue
@@ -1099,17 +1118,28 @@ class WeChatDB:
                 continue
         return out
 
+    def _read_db_page1_cache(self) -> Dict[str, bytes]:
+        """Read page 1 of every discovered database once per key-matching pass."""
+        pages: Dict[str, bytes] = {}
+        for rel, path, _ in self._db_files:
+            try:
+                with open(path, "rb") as f:
+                    page1 = f.read(PAGE_SZ)
+                if len(page1) >= PAGE_SZ:
+                    pages[rel] = page1
+            except OSError:
+                continue
+        return pages
+
     def _keys_from_candidates(self, cands) -> Dict[str, bytes]:
         """把候选材料对**当前 self._db_files** 逐个 HMAC 校验，返回可用密钥。"""
         keys: Dict[str, bytes] = {}
+        page1_cache = self._read_db_page1_cache()
         for cand, salt in cands:
-            for rel, path, _ in self._db_files:
+            if len(keys) >= len(page1_cache):
+                break
+            for rel, page1 in page1_cache.items():
                 if rel in keys:
-                    continue
-                try:
-                    with open(path, "rb") as f:
-                        page1 = f.read(PAGE_SZ)
-                except OSError:
                     continue
                 if _verify_enc_key(cand, page1, salt=salt):
                     keys[rel] = cand + (salt or b"")
@@ -1176,6 +1206,20 @@ class WeChatDB:
         return True
 
     def _find_weixin_pids(self) -> List[int]:
+        try:
+            import psutil
+
+            pids = [
+                int(proc.info["pid"])
+                for proc in psutil.process_iter(["pid", "name"])
+                if (proc.info.get("name") or "").lower() == "weixin.exe"
+                and proc.info.get("pid")
+            ]
+            if pids:
+                return pids
+        except Exception:
+            pass
+
         import subprocess
 
         try:
@@ -1208,18 +1252,27 @@ class WeChatDB:
                     return buf.raw[: br.value]
                 return None
 
+            page1_cache = self._read_db_page1_cache()
+            if not page1_cache:
+                return {}
             needles = self._find_bytes(h, read, CONFIG_CIPHER_NAME)
+            needle_set = set(needles)
             pairs = [
                 struct.pack("<Q", addr) + struct.pack("<Q", len(CONFIG_CIPHER_NAME))
                 for addr in needles
             ]
+            pair_hits = self._find_bytes_multi(h, read, pairs)
             keys: Dict[str, bytes] = {}
             for pair in pairs:
-                for qaddr in self._find_bytes(h, read, pair):
+                if len(keys) >= len(page1_cache):
+                    break
+                for qaddr in pair_hits.get(pair, ()):
+                    if len(keys) >= len(page1_cache):
+                        break
                     node = read(qaddr - 0x10, 0x50)
                     if not node or len(node) < 0x40:
                         continue
-                    if struct.unpack_from("<Q", node, 0x10)[0] not in needles:
+                    if struct.unpack_from("<Q", node, 0x10)[0] not in needle_set:
                         continue
                     if struct.unpack_from("<Q", node, 0x18)[0] != len(CONFIG_CIPHER_NAME):
                         continue
@@ -1262,11 +1315,9 @@ class WeChatDB:
                             if explicit:
                                 salt_choices.append(explicit)
                             for salt_opt in salt_choices:
-                                for rel, path, _ in self._db_files:
+                                for rel, page1 in page1_cache.items():
                                     if rel in keys:
                                         continue
-                                    with open(path, "rb") as f:
-                                        page1 = f.read(PAGE_SZ)
                                     if _verify_enc_key(cand, page1, salt=salt_opt):
                                         # 显式 salt 通过 → 存 key+salt（明文头模式）；
                                         # 文件头 salt 通过 → 存裸 key
@@ -1285,9 +1336,14 @@ class WeChatDB:
         )
 
     @staticmethod
-    def _find_bytes(h, read, needle: bytes) -> List[int]:
-        def scan(private_only: bool) -> List[int]:
-            hits = []
+    def _find_bytes_multi(h, read, needles: List[bytes]) -> Dict[bytes, List[int]]:
+        """Scan process memory once and collect hit addresses for all needles."""
+        unique = list(dict.fromkeys(n for n in needles if n))
+        if not unique:
+            return {}
+
+        def scan(private_only: bool) -> Dict[bytes, List[int]]:
+            hits: Dict[bytes, List[int]] = {n: [] for n in unique}
             addr = 0
             while True:
                 mbi = _MBI()
@@ -1306,19 +1362,28 @@ class WeChatDB:
                     buf = read(mbi.BaseAddress or 0, mbi.RegionSize)
                     if buf:
                         base = mbi.BaseAddress or 0
-                        pos = 0
-                        while True:
-                            pos = buf.find(needle, pos)
-                            if pos < 0:
-                                break
-                            hits.append(base + pos)
-                            pos += 1
+                        for needle in unique:
+                            pos = 0
+                            bucket = hits[needle]
+                            while True:
+                                pos = buf.find(needle, pos)
+                                if pos < 0:
+                                    break
+                                bucket.append(base + pos)
+                                pos += 1
                 addr = (mbi.BaseAddress or 0) + mbi.RegionSize
             return hits
 
+        private_hits = scan(private_only=True)
+        if any(private_hits.values()):
+            return private_hits
+        return scan(private_only=False)
+
+    @classmethod
+    def _find_bytes(cls, h, read, needle: bytes) -> List[int]:
         # Config.Cipher 对象及引用位于进程私有堆。优先跳过庞大的 DLL 映像和
         # 数据库映射；极少数版本若私有区未命中，再回退原来的全区域扫描。
-        return scan(private_only=True) or scan(private_only=False)
+        return cls._find_bytes_multi(h, read, [needle]).get(needle, [])
 
     def _stable_key_dirs(self) -> List[str]:
         """稳定密钥副本目录（不随 TEMP 清理而丢失）。
@@ -1481,14 +1546,21 @@ class WeChatDB:
         src_mtime = os.path.getmtime(src)
         src_size = os.path.getsize(src)
         wal_path = self._wal_path(rel)
-        wal_mtime = os.path.getmtime(wal_path) if wal_path else 0.0
-        wal_size = os.path.getsize(wal_path) if wal_path else 0
+        wal_mtime = 0.0
+        wal_size = 0
         wal_salt = ""
         if wal_path:
             try:
+                wal_stat = os.stat(wal_path)
+                wal_mtime = wal_stat.st_mtime
+                wal_size = wal_stat.st_size
                 with open(wal_path, "rb") as wal_handle:
                     wal_salt = wal_handle.read(24)[16:24].hex()
             except OSError:
+                # 微信 checkpoint 可能在检查间隙删除 WAL，回退为无 WAL 状态。
+                wal_path = None
+                wal_mtime = 0.0
+                wal_size = 0
                 wal_salt = ""
         stamp = dst + ".stamp"
         old = None
@@ -1595,11 +1667,12 @@ class WeChatDB:
                 wal_salt = wal_hdr[16:24]
                 wal_size = os.path.getsize(wal_path)
                 n = (wal_size - self.WAL_HEADER_SZ) // self.WAL_FRAME_SZ
+                if from_frame < n:
+                    wal.seek(self.WAL_HEADER_SZ + from_frame * self.WAL_FRAME_SZ)
                 for i in range(from_frame, n):
-                    wal.seek(self.WAL_HEADER_SZ + i * self.WAL_FRAME_SZ)
                     hdr = wal.read(24)
                     page = wal.read(PAGE_SZ)
-                    if len(page) < PAGE_SZ:
+                    if len(hdr) < 24 or len(page) < PAGE_SZ:
                         break
                     pgno = struct.unpack(">I", hdr[:4])[0]
                     last = i + 1
@@ -1638,44 +1711,69 @@ class WeChatDB:
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         chunk_pages = 256
         chunk_size = PAGE_SZ * chunk_pages
+        raw_key = key[:32] if len(key) == 48 else key
+        aes_alg = algorithms.AES(raw_key)
 
         def decrypt_chunk(first_pgno: int, data: bytes) -> bytes:
-            out = bytearray()
-            for offset in range(0, len(data), PAGE_SZ):
+            page_count = (len(data) + PAGE_SZ - 1) // PAGE_SZ
+            out = bytearray(page_count * PAGE_SZ)
+            for idx in range(page_count):
+                offset = idx * PAGE_SZ
                 page = data[offset:offset + PAGE_SZ]
                 if len(page) < PAGE_SZ:
                     page += b"\x00" * (PAGE_SZ - len(page))
-                out.extend(_decrypt_page(key, page, first_pgno + offset // PAGE_SZ))
+                out[offset:offset + PAGE_SZ] = _decrypt_page(
+                    key, page, first_pgno + idx, aes_alg=aes_alg,
+                )
             return bytes(out)
 
-        workers = min(8, max(2, os.cpu_count() or 2))
-        pending = deque()
-        with open(src, "rb") as fin, open(dst, "wb") as fout, \
-                ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wxdb-decrypt") as pool:
-            pgno = 1
-            while True:
-                data = fin.read(chunk_size)
-                if not data:
-                    break
-                pending.append(pool.submit(decrypt_chunk, pgno, data))
-                pgno += (len(data) + PAGE_SZ - 1) // PAGE_SZ
-                if len(pending) >= workers * 2:
-                    fout.write(pending.popleft().result())
-            while pending:
-                fout.write(pending.popleft().result())
+        try:
+            src_size = os.path.getsize(src)
+        except OSError:
+            src_size = 0
+        tmp_dst = f"{dst}.decrypt.{os.getpid()}.tmp"
+        try:
+            if src_size <= _SMALL_DECRYPT_THRESHOLD:
+                with open(src, "rb") as fin, open(tmp_dst, "wb") as fout:
+                    pgno = 1
+                    while True:
+                        data = fin.read(chunk_size)
+                        if not data:
+                            break
+                        fout.write(decrypt_chunk(pgno, data))
+                        pgno += (len(data) + PAGE_SZ - 1) // PAGE_SZ
+            else:
+                workers = min(8, max(2, os.cpu_count() or 2))
+                pending = deque()
+                with open(src, "rb") as fin, open(tmp_dst, "wb") as fout, \
+                        ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wxdb-decrypt") as pool:
+                    pgno = 1
+                    while True:
+                        data = fin.read(chunk_size)
+                        if not data:
+                            break
+                        pending.append(pool.submit(decrypt_chunk, pgno, data))
+                        pgno += (len(data) + PAGE_SZ - 1) // PAGE_SZ
+                        if len(pending) >= workers * 2:
+                            fout.write(pending.popleft().result())
+                    while pending:
+                        fout.write(pending.popleft().result())
+            os.replace(tmp_dst, dst)
+        except Exception:
+            try:
+                os.remove(tmp_dst)
+            except OSError:
+                pass
+            raise
 
     def _message_dbs(self) -> List[str]:
         """返回当前所有消息分片库。微信运行中可能新建分片（如 message_5.db），
         因此每次动态重扫磁盘并补齐新库密钥，而不是用 __init__ 时的静态缓存。
         """
         self._refresh_db_files()
-        pattern = re.compile(
-            r"^message[\\/](?:message(?:_\d+)?|msg_\d+)\.db$",
-            re.IGNORECASE,
-        )
         return sorted(
             rel for rel, _path, _ in self._db_files
-            if pattern.match(rel.replace(os.sep, "/"))
+            if _MSG_DB_RE.match(rel.replace(os.sep, "/"))
         )
 
     def _refresh_db_files(self) -> None:
@@ -1697,7 +1795,7 @@ class WeChatDB:
         prev = sorted(
             os.path.basename(path)
             for rel, path, _ in self._db_files
-            if re.match(r"^message[\\/].*\.db$", rel.replace(os.sep, "/"))
+            if _ANY_MSG_DB_RE.match(rel.replace(os.sep, "/"))
         )
         if cur == prev:
             return
@@ -1835,6 +1933,32 @@ class WeChatDB:
                         conn.close()
         return None
 
+    def _find_msg_tables_batch(
+        self, users: List[str], conns: List[sqlite3.Connection],
+    ) -> Dict[str, List[Tuple[sqlite3.Connection, str]]]:
+        """Locate message tables for many chats with one sqlite_master query per shard."""
+        table_to_users: Dict[str, List[str]] = {}
+        for user in users:
+            target = "Msg_" + _md5_hex(user.encode())
+            table_to_users.setdefault(target, []).append(user)
+        found: Dict[str, List[Tuple[sqlite3.Connection, str]]] = {user: [] for user in users}
+        targets = list(table_to_users.keys())
+        if not targets:
+            return found
+        for conn in conns:
+            for start in range(0, len(targets), 500):
+                chunk = targets[start:start + 500]
+                placeholders = ",".join("?" * len(chunk))
+                rows = conn.execute(
+                    f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall()
+                for row in rows:
+                    tname = row[0]
+                    for user in table_to_users.get(tname, ()):
+                        found[user].append((conn, tname))
+        return found
+
     def _run_multi_msg_query(self, users, build):
         """Open message shards once and query several chats from one snapshot."""
         user_list = list(dict.fromkeys(str(user) for user in users if user))
@@ -1845,10 +1969,7 @@ class WeChatDB:
             try:
                 for rel in self._message_dbs():
                     conns.append(self._open(rel))
-                tables_by_user = {
-                    user: self._find_msg_tables(user, conns)
-                    for user in user_list
-                }
+                tables_by_user = self._find_msg_tables_batch(user_list, conns)
                 return build(tables_by_user)
             except sqlite3.DatabaseError as exc:
                 if attempt or not _is_malformed(exc):
@@ -1897,9 +2018,10 @@ class WeChatDB:
         rows = []
         for conn, table in tables:
             try:
-                projection = self._message_projection(conn, table)
-                table_sql_ext = self._message_sql_fragment(conn, table, sql_ext)
-                table_order_ext = self._message_sql_fragment(conn, table, order_ext)
+                columns = self._table_columns(conn, table)
+                projection = self._message_projection(conn, table, columns=columns)
+                table_sql_ext = self._message_sql_fragment(conn, table, sql_ext, columns=columns)
+                table_order_ext = self._message_sql_fragment(conn, table, order_ext, columns=columns)
                 rows += conn.execute(
                     "SELECT %s FROM %s %s %s%s" % (
                         projection, table, table_sql_ext, table_order_ext, limit_sql),
@@ -1965,8 +2087,9 @@ class WeChatDB:
         def range_rows(tables):
             rows = []
             for conn, table in tables:
-                projection = self._message_projection(conn, table)
-                table_where = self._message_sql_fragment(conn, table, where)
+                columns = self._table_columns(conn, table)
+                projection = self._message_projection(conn, table, columns=columns)
+                table_where = self._message_sql_fragment(conn, table, where, columns=columns)
                 expected_index = table + "_SORTSEQ"
                 index_names = {
                     str(item[1]) for item in conn.execute(
@@ -2453,14 +2576,17 @@ class WeChatDB:
         return {row[1] for row in conn.execute(f"PRAGMA table_info({quoted})").fetchall()}
 
     @classmethod
-    def _message_projection(cls, conn: sqlite3.Connection, table: str) -> str:
+    def _message_projection(
+        cls, conn: sqlite3.Connection, table: str, *, columns: Optional[set] = None,
+    ) -> str:
         """Build a projection that tolerates optional message columns.
 
         Some WeChat 4.x builds omit media-only columns from older shards. Text
         reads only require the six core columns; projecting NULL/0 for optional
         fields prevents one such shard from making the whole chat unreadable.
         """
-        columns = cls._table_columns(conn, table)
+        if columns is None:
+            columns = cls._table_columns(conn, table)
         required = (
             "local_id", "local_type", "real_sender_id", "create_time",
             "message_content", "sort_seq",
@@ -2488,9 +2614,13 @@ class WeChatDB:
     @classmethod
     def _message_sql_fragment(
         cls, conn: sqlite3.Connection, table: str, fragment: str,
+        *, columns: Optional[set] = None,
     ) -> str:
         """Translate canonical message fields to a build's actual spelling."""
-        columns = cls._table_columns(conn, table)
+        if not fragment:
+            return ""
+        if columns is None:
+            columns = cls._table_columns(conn, table)
         translated = str(fragment)
         for canonical in (
             "packed_info_data", "compress_content", "message_content",
@@ -2586,14 +2716,22 @@ class WeChatDB:
                 member_room_col = self._pick_column(member_columns, "room_id", "roomid")
                 member_id_col = self._pick_column(member_columns, "member_id", "memberid")
                 if room_by_id and member_table and member_room_col and member_id_col:
-                    placeholders = ",".join("?" * len(room_by_id))
-                    members = conn.execute(
-                        f"SELECT {self._quote_identifier(member_room_col)} AS room_id, "
-                        f"{self._quote_identifier(member_id_col)} AS member_id "
-                        f"FROM {self._quote_identifier(member_table)} WHERE "
-                        f"{self._quote_identifier(member_room_col)} IN ({placeholders})",
-                        tuple(room_by_id.keys()),
-                    ).fetchall()
+                    room_ids = list(room_by_id.keys())
+                    member_table_q = self._quote_identifier(member_table)
+                    member_room_q = self._quote_identifier(member_room_col)
+                    member_id_q = self._quote_identifier(member_id_col)
+                    for start in range(0, len(room_ids), 500):
+                        chunk = room_ids[start:start + 500]
+                        placeholders = ",".join("?" * len(chunk))
+                        members.extend(
+                            conn.execute(
+                                f"SELECT {member_room_q} AS room_id, "
+                                f"{member_id_q} AS member_id "
+                                f"FROM {member_table_q} WHERE "
+                                f"{member_room_q} IN ({placeholders})",
+                                tuple(chunk),
+                            ).fetchall()
+                        )
                     member_ids = sorted({item["member_id"] for item in members})
                     if member_ids and contact_table and contact_id_col and contact_username_col:
                         nick_expr = (
@@ -2604,16 +2742,22 @@ class WeChatDB:
                             f"{self._quote_identifier(contact_remark_col)} AS remark"
                             if contact_remark_col else "'' AS remark"
                         )
-                        mp = ",".join("?" * len(member_ids))
-                        rows = conn.execute(
-                            f"SELECT {self._quote_identifier(contact_id_col)} AS id, "
-                            f"{self._quote_identifier(contact_username_col)} AS username, "
-                            f"{nick_expr}, {remark_expr} FROM "
-                            f"{self._quote_identifier(contact_table)} WHERE "
-                            f"{self._quote_identifier(contact_id_col)} IN ({mp})",
-                            tuple(member_ids),
-                        ).fetchall()
-                        contact = {row["id"]: row for row in rows}
+                        contact_table_q = self._quote_identifier(contact_table)
+                        contact_id_q = self._quote_identifier(contact_id_col)
+                        contact_user_q = self._quote_identifier(contact_username_col)
+                        for start in range(0, len(member_ids), 500):
+                            chunk = member_ids[start:start + 500]
+                            mp = ",".join("?" * len(chunk))
+                            rows = conn.execute(
+                                f"SELECT {contact_id_q} AS id, "
+                                f"{contact_user_q} AS username, "
+                                f"{nick_expr}, {remark_expr} FROM "
+                                f"{contact_table_q} WHERE "
+                                f"{contact_id_q} IN ({mp})",
+                                tuple(chunk),
+                            ).fetchall()
+                            for row in rows:
+                                contact[row["id"]] = row
             finally:
                 conn.close()
 
@@ -2648,13 +2792,15 @@ class WeChatDB:
                     session_conn.close()
             break
 
+        members_by_room: Dict[object, List[object]] = {}
+        for m in members:
+            members_by_room.setdefault(m["room_id"], []).append(m["member_id"])
+
         groups = []
         for rid, room in room_by_id.items():
             ms = []
-            for m in members:
-                if m["room_id"] != rid:
-                    continue
-                c = contact.get(m["member_id"])
+            for member_id in members_by_room.get(rid, ()):
+                c = contact.get(member_id)
                 if c is None:
                     continue
                 ms.append({
@@ -3609,10 +3755,12 @@ def auto_detect_db_dir() -> Optional[str]:
             if os.path.isdir(fp):
                 continue
             try:
-                raw = open(fp, "r", encoding="utf-8").read(8192)
+                with open(fp, "r", encoding="utf-8") as handle:
+                    raw = handle.read(8192)
             except (UnicodeDecodeError, OSError):
                 try:
-                    raw = open(fp, "r", encoding="gbk").read(8192)
+                    with open(fp, "r", encoding="gbk") as handle:
+                        raw = handle.read(8192)
                 except (UnicodeDecodeError, OSError):
                     continue
             path = _extract_path_from_config(raw)

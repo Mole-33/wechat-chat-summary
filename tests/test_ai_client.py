@@ -174,6 +174,157 @@ class TestCompatibleAIClient(unittest.TestCase):
             self.assertEqual(restored["api_key"], "sk-accidentally-pasted-here")
             self.assertNotIn("sk-accidentally-pasted-here", (root / "settings.json").read_text("utf-8"))
 
+    def test_chat_supports_content_block_list(self):
+        client = CompatibleAIClient({
+            "base_url": "https://api.example/v1", "api_key": "test", "model": "model-a",
+        })
+        payload = {"choices": [{"message": {"content": [{"type": "text", "text": '{"core_summary":"ok"}'}]}}]}
+        with patch.object(client.opener, "open", return_value=_Response(payload)):
+            result = client.chat("system", "user")
+        self.assertEqual(result["content"], '{"core_summary":"ok"}')
+
+    def test_chat_cancellation_aborts_immediately(self):
+        import threading
+        from core.ai_client import APIClientCancelledError
+
+        client = CompatibleAIClient({
+            "base_url": "https://api.example/v1", "api_key": "test", "model": "model-a",
+        })
+        cancel_event = threading.Event()
+        cancel_event.set()
+        with patch.object(client.opener, "open") as opened:
+            with self.assertRaises(APIClientCancelledError):
+                client.chat("system", "user", cancel_event=cancel_event)
+        opened.assert_not_called()
+
+    def test_updater_redirect_handler_rejects_untrusted_host(self):
+        import urllib.request
+        from core.updater import _AllowedHostRedirectHandler
+
+        handler = _AllowedHostRedirectHandler()
+        req = urllib.request.Request("https://github.com/Mole-33/wechat-chat-summary/releases/download/v1.1/a.zip")
+        with self.assertRaisesRegex(ValueError, "白名单"):
+            handler.redirect_request(req, None, 302, "Found", Message(), "https://evil.example/a.zip")
+
+    def test_transient_ssl_eof_is_retried(self):
+        import ssl
+
+        client = CompatibleAIClient({
+            "base_url": "https://api.example/v1", "api_key": "test", "model": "model-a",
+        })
+        with patch.object(
+            client.opener,
+            "open",
+            side_effect=[ssl.SSLEOFError("eof"), _Response({"choices": [{"message": {"content": "ok"}}]})],
+        ) as opened, patch("core.ai_client.time.sleep"):
+            res = client.chat("system", "user")
+        self.assertEqual(res["content"], "ok")
+        self.assertEqual(opened.call_count, 2)
+
+    def test_oversized_response_is_rejected(self):
+        from core.ai_client import MAX_RESPONSE_BYTES
+
+        class _HugeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, size=-1):
+                return b"x" * (MAX_RESPONSE_BYTES + 1 if size < 0 else size)
+
+        client = CompatibleAIClient({
+            "base_url": "https://api.example/v1", "api_key": "test", "model": "model-a",
+        })
+        with patch.object(client.opener, "open", return_value=_HugeResponse()):
+            with self.assertRaisesRegex(APIClientError, "响应内容过大"):
+                client.chat("system", "user")
+
+    def test_settings_store_proxy_strips_embedded_credentials_and_backs_up_corrupt_secrets(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            store = SettingsStore(root / "settings.json", root / "secrets.bin")
+            store.set_proxy("http://alice:s3cr3t@127.0.0.1:7890")
+            raw_settings = (root / "settings.json").read_text("utf-8")
+            self.assertNotIn("s3cr3t", raw_settings)
+            self.assertEqual(store.proxy_config(), {
+                "proxy_url": "http://127.0.0.1:7890",
+                "proxy_username": "alice",
+                "proxy_password": "s3cr3t",
+            })
+
+            # Corrupt secrets.bin should trigger backup and refuse silent overwrite.
+            (root / "secrets.bin").write_bytes(b"corrupted-dpapi-blob")
+            corrupt_store = SettingsStore(root / "settings.json", root / "secrets.bin")
+            self.assertTrue(bool(corrupt_store.secrets_warning))
+            self.assertTrue((root / "secrets.bin.bak").exists())
+
+    def test_updater_verify_manifest_checks_ed25519_signature_and_repository(self):
+        import base64
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from core import updater
+
+        priv = Ed25519PrivateKey.generate()
+        pub_b64 = base64.b64encode(
+            priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        ).decode("ascii")
+        manifest = {
+            "repository": "Mole-33/wechat-chat-summary",
+            "version": "1.2",
+            "asset": {"url": "https://github.com/Mole-33/wechat-chat-summary/releases/download/v1.2/a.zip", "sha256": "0" * 64, "name": "a.zip"},
+        }
+        sig = base64.b64encode(priv.sign(updater._canonical(manifest))).decode("ascii")
+        signed = {**manifest, "signature": sig}
+
+        mgr = updater.UpdateManager()
+        with patch.object(updater, "PUBLIC_KEY_B64", pub_b64):
+            verified = mgr.verify_manifest(signed)
+            self.assertEqual(verified["version"], "1.2")
+
+            tampered = {**signed, "version": "9.9"}
+            with self.assertRaisesRegex(RuntimeError, "签名无效"):
+                mgr.verify_manifest(tampered)
+
+            wrong_repo = {**manifest, "repository": "Other/repo"}
+            wrong_sig = base64.b64encode(priv.sign(updater._canonical(wrong_repo))).decode("ascii")
+            with self.assertRaisesRegex(RuntimeError, "所属仓库不匹配"):
+                mgr.verify_manifest({**wrong_repo, "signature": wrong_sig})
+
+    def test_provider_optional_advanced_parameters_validation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            store = SettingsStore(root / "settings.json", root / "secrets.bin")
+            saved = store.upsert_provider({
+                "kind": "custom",
+                "name": "Local Ollama",
+                "base_url": "http://127.0.0.1:11434/v1",
+                "model": "qwen2.5:14b",
+                "timeout_seconds": 90,
+                "chunk_token_limit": 24000,
+                "max_concurrency": 4,
+                "temperature": 0.3,
+                "json_mode": True,
+                "allow_empty_api_key": True,
+                "bypass_system_proxy": True,
+            })
+            self.assertEqual(saved["timeout_seconds"], 90)
+            self.assertEqual(saved["chunk_token_limit"], 24000)
+            self.assertEqual(saved["max_concurrency"], 4)
+            self.assertEqual(saved["temperature"], 0.3)
+            self.assertTrue(saved["json_mode"])
+            self.assertTrue(saved["allow_empty_api_key"])
+            self.assertTrue(saved["bypass_system_proxy"])
+
+            with self.assertRaisesRegex(ValueError, "温度参数"):
+                store.upsert_provider({
+                    "id": saved["id"],
+                    "kind": "custom",
+                    "base_url": "http://127.0.0.1:11434/v1",
+                    "temperature": 5.0,
+                })
+
 
 if __name__ == "__main__":
     unittest.main()

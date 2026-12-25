@@ -472,6 +472,281 @@ class TestGUIServer(unittest.TestCase):
         self.assertIn("尚未读取微信消息", job["message"])
         self.assertIn("API key 无效", job["errors"]["room@chatroom"])
 
+    def test_cancel_summary_job_marks_active_job_cancelled(self):
+        manager = GUIStateManager.__new__(GUIStateManager)
+        manager.reader = SimpleNamespace(connected=True)
+        manager.groups = {"room@chatroom": {"id": "room@chatroom", "name": "测试群"}}
+        manager.settings = SimpleNamespace(get=lambda _key, default=None: default)
+        manager.summary_jobs = {}
+        manager._client = lambda _provider_id, require_model=False: object()
+
+        with patch("gui.server.threading.Thread") as thread_cls, patch("gui.server.notify"):
+            job_id = manager.start_summary_job(
+                ["room@chatroom"],
+                datetime(2026, 9, 17, 0, 0),
+                datetime(2026, 9, 17, 13, 0),
+                "provider-id",
+            )
+            cancel_resp = manager.cancel_summary_job(job_id)
+            self.assertTrue(cancel_resp["success"])
+            thread_cls.call_args.kwargs["target"]()
+
+        job = manager.summary_jobs[job_id]
+        self.assertEqual(job["status"], "cancelled")
+        self.assertEqual(manager.active_summary_job_id(), "")
+
+    def test_summary_json_identifies_self_by_member_key_with_group_nickname(self):
+        import hashlib
+        from core.models import GroupDailySummary, MemberDailyStat
+        from gui.server import _summary_json
+
+        summary = GroupDailySummary(
+            group_name="测试群",
+            date_str="2026-09-17",
+            total_messages=2,
+            total_members_spoke=2,
+            total_words=10,
+            member_stats=[
+                MemberDailyStat(
+                    nickname="群内马甲",
+                    member_key=hashlib.sha256(b"id:wxid_me").hexdigest(),
+                    message_count=1,
+                    total_words=5,
+                    ratio=0.5,
+                    rank=1,
+                ),
+                MemberDailyStat(
+                    nickname="账号原名",
+                    member_key=hashlib.sha256(b"id:wxid_other").hexdigest(),
+                    message_count=1,
+                    total_words=5,
+                    ratio=0.5,
+                    rank=2,
+                ),
+            ],
+        )
+        rendered = _summary_json(summary, self_nickname="账号原名", self_wxid="wxid_me")
+        self.assertTrue(rendered["leaderboard"][0]["is_self"])
+        self.assertFalse(rendered["leaderboard"][1]["is_self"])
+
+    def test_scheduler_tick_fires_within_grace_window_and_skips_future_backfill(self):
+        manager = GUIStateManager.__new__(GUIStateManager)
+        meta = {}
+        values = {
+            "schedule_enabled": True,
+            "daily_summary_time": "23:30",
+            "active_provider_id": "provider-1",
+            "selected_groups": [
+                {"id": "past@chatroom", "name": "过去群"},
+                {"id": "future@chatroom", "name": "未来群"},
+            ],
+            "first_backfill": {
+                "past@chatroom": "2026-09-17T00:00",
+                "future@chatroom": "2026-09-18T00:00",
+            },
+        }
+        manager.reader = SimpleNamespace(connected=True)
+        manager.settings = SimpleNamespace(get=lambda key, default=None: values.get(key, default))
+        manager.storage = SimpleNamespace(
+            get_meta=lambda key, default=None: meta.get(key, default),
+            set_meta=lambda key, val: meta.__setitem__(key, val),
+        )
+        manager.should_exit = False
+        manager.active_summary_job_id = lambda: ""
+        manager.get_summary_job = lambda _jid: {"status": "completed"}
+        started = []
+        manager.start_summary_job = lambda gids, start, end, pid, automatic=False: (
+            started.append((gids, start, end, pid, automatic)) or "job-1"
+        )
+
+        class FakeDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 9, 17, 23, 34, 0)
+
+        with patch("gui.server.datetime", FakeDateTime), patch("gui.server.threading.Thread") as thread_cls:
+            manager._scheduler_tick()
+            thread_cls.call_args.kwargs["target"]()
+
+        self.assertEqual(meta.get("schedule_last_fired_day"), "2026-09-17")
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0][0], ["past@chatroom"])
+
+
+class TestGUIServerSecurityAndAPI(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        from core.secure_settings import SettingsStore
+        from core.storage import StorageManager
+        from gui.server import create_gui_server
+
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.manager = GUIStateManager.__new__(GUIStateManager)
+        self.manager.settings = SettingsStore(root / "settings.json", root / "secrets.bin")
+        self.manager.storage = StorageManager(root / "stats.db")
+        self.manager.reader = SimpleNamespace(
+            connected=False,
+            accounts=lambda: [],
+            is_wechat_running=lambda: False,
+        )
+        self.manager.account_info = {}
+        self.manager.groups = {}
+        self.manager.live_messages = []
+        self.manager.live_version = 3
+        self.manager.monitor_watermarks = {}
+        self.manager.monitor_failures = {}
+        self.manager.monitor_retry_after = {}
+        self.manager.monitor_error = ""
+        self.manager.is_monitoring = False
+        self.manager.should_exit = False
+        self.manager.startup_state = "idle"
+        self.manager.startup_message = ""
+        self.manager._lock = threading.RLock()
+        self.manager._db_lock = threading.RLock()
+        self.manager._stop_scheduler = threading.Event()
+        self.manager._scheduler_thread = None
+        self.manager.ensure_scheduler_started = lambda: None
+        self.manager.summary_jobs = {}
+        self.manager._summary_cancel_events = {}
+        self.manager._summary_job_lock = threading.RLock()
+        self.manager._current_summary_job_id = ""
+
+        self.token = "test-session-token-123456"
+        self.server = create_gui_server(0, session_token=self.token, state_manager=self.manager)
+        self.port = self.server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def _raw_request(self, method, path, body=None, headers=None):
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            return resp.status, dict(resp.getheaders()), resp.read()
+        finally:
+            conn.close()
+
+    def test_heartbeat_is_public_but_protected_apis_require_session_token(self):
+        status, _, body = self._raw_request("GET", "/api/heartbeat")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["status"], "ok")
+
+        status, _, _ = self._raw_request("GET", "/api/status")
+        self.assertEqual(status, 403)
+
+        status, _, body = self._raw_request(
+            "GET", "/api/status", headers={"X-Session-Token": self.token}
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("connected", json.loads(body))
+
+    def test_token_url_exchanges_for_httponly_samesite_cookie(self):
+        status, headers, _ = self._raw_request("GET", f"/?token={self.token}")
+        self.assertEqual(status, 302)
+        self.assertEqual(headers.get("Location"), "/")
+        cookie = headers.get("Set-Cookie", "")
+        self.assertIn(f"wechat_ai_session={self.token}", cookie)
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Strict", cookie)
+
+        status, _, _ = self._raw_request(
+            "GET", "/api/status", headers={"Cookie": f"wechat_ai_session={self.token}"}
+        )
+        self.assertEqual(status, 200)
+
+    def test_blocks_dns_rebinding_csrf_and_path_traversal(self):
+        status, _, _ = self._raw_request(
+            "GET", "/api/status", headers={"Host": f"evil.example:{self.port}", "X-Session-Token": self.token}
+        )
+        self.assertEqual(status, 403)
+
+        status, _, _ = self._raw_request(
+            "POST",
+            "/api/shutdown",
+            body=b"{}",
+            headers={"Origin": "https://evil.example", "X-Session-Token": self.token},
+        )
+        self.assertEqual(status, 403)
+
+        status, _, _ = self._raw_request(
+            "GET",
+            "/api/status",
+            headers={"Sec-Fetch-Site": "cross-site", "X-Session-Token": self.token},
+        )
+        self.assertEqual(status, 403)
+
+        status, _, _ = self._raw_request("GET", "/../config.py")
+        self.assertEqual(status, 404)
+
+    def test_live_version_unchanged_and_active_provider_and_disconnected_excel(self):
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+        status, _, body = self._raw_request("GET", "/api/messages/live?since_version=3", headers=auth)
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["unchanged"])
+
+        status, _, body = self._raw_request(
+            "POST", "/api/providers/save",
+            body=json.dumps({"kind": "openai", "name": "OpenAI", "api_key": "sk-test", "model": "gpt-4o"}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(status, 200)
+        pid = json.loads(body)["provider"]["id"]
+        self.assertEqual(self.manager.settings.get("active_provider_id"), pid)
+
+        status, _, _ = self._raw_request(
+            "POST", "/api/settings/active-provider",
+            body=json.dumps({"provider_id": "non-existent"}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(status, 400)
+
+        status, _, body = self._raw_request(
+            "POST", "/api/report/excel",
+            body=json.dumps({"group_id": "room@chatroom", "date": "2026-09-17"}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("请先连接微信账号", json.loads(body)["message"])
+
+    def test_summary_jobs_list_returns_sorted_privacy_safe_metadata(self):
+        self.manager.summary_jobs = {
+            "older": {
+                "id": "older", "status": "completed", "progress": 100, "message": "总结完成",
+                "created_at": "2026-09-17T10:00:00", "finished_at": "2026-09-17T10:01:00",
+                "automatic": False, "group_names": ["A群"],
+                "results": {"a@chatroom": {"summary": {"group_name": "A群", "core_summary": "机密正文"}, "markdown": "机密正文"}},
+                "errors": {},
+            },
+            "newer": {
+                "id": "newer", "status": "completed", "progress": 100, "message": "总结完成",
+                "created_at": "2026-09-17T11:00:00", "finished_at": "2026-09-17T11:02:00",
+                "automatic": True, "group_names": ["B群"],
+                "results": {"b@chatroom": {"summary": {"group_name": "B群", "core_summary": "私密内容"}, "markdown": "私密内容"}},
+                "errors": {},
+            },
+        }
+        status, _, body = self._raw_request(
+            "GET", "/api/summary/jobs", headers={"X-Session-Token": self.token}
+        )
+        self.assertEqual(status, 200)
+        raw_text = body.decode("utf-8")
+        self.assertNotIn("机密正文", raw_text)
+        self.assertNotIn("私密内容", raw_text)
+        jobs = json.loads(raw_text)["jobs"]
+        self.assertEqual([j["id"] for j in jobs], ["newer", "older"])
+        self.assertEqual(jobs[0]["group_names"], ["B群"])
+        self.assertTrue(jobs[0]["automatic"])
+
 
 if __name__ == "__main__":
     unittest.main()
