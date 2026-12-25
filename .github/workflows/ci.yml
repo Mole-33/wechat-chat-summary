@@ -17,9 +17,6 @@ permissions:
 jobs:
   test:
     runs-on: windows-latest
-    env:
-      WECHAT_AI_SUMMARY_HOME: ${{ runner.temp }}\wechat-ai-summary-test
-      WECHAT_AI_SUMMARY_NO_BROWSER: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -45,4 +42,7 @@ jobs:
         run: node --check gui/static/app.js
 
       - name: Run unit test suite
+        env:
+          WECHAT_AI_SUMMARY_HOME: ${{ runner.temp }}\wechat-ai-summary-test
+          WECHAT_AI_SUMMARY_NO_BROWSER: "1"
         run: python -m pytest -v
