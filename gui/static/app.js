@@ -137,6 +137,9 @@ async function loadSettings() {
   $("scheduleTime").value = state.settings.daily_summary_time || "23:30";
   $("proxyUrl").value = state.settings.proxy_url || "";
   $("proxyUsername").value = state.settings.proxy_username || "";
+  $("proxyPassword").placeholder = state.settings.proxy_password_saved
+    ? "已安全保存；留空保持不变"
+    : "可选；填写后加密保存";
   const savedBackfill = state.settings.first_backfill || {};
   const firstSelected = (state.settings.selected_groups || []).find((g) => savedBackfill[g.id]);
   if (firstSelected && savedBackfill[firstSelected.id]) {
@@ -440,6 +443,21 @@ async function loadLive(force = false) {
   } catch (_) {}
 }
 
+async function loadAvailableStatsDates(groupId) {
+  const datalist = $("statsDateOptions");
+  if (!datalist) return;
+  datalist.innerHTML = "";
+  if (!groupId) return;
+  try {
+    const data = await api(`/api/stats/dates?group_id=${encodeURIComponent(groupId)}`);
+    (data.dates || []).slice(0, 60).forEach((d) => {
+      const opt = document.createElement("option");
+      opt.value = d;
+      datalist.appendChild(opt);
+    });
+  } catch (_) {}
+}
+
 async function refreshStats() {
   const groupId = $("statsGroup").value;
   const day = $("statsDate").value;
@@ -449,6 +467,7 @@ async function refreshStats() {
   try {
     const s = await api(`/api/stats/today?group_id=${encodeURIComponent(groupId)}&date=${encodeURIComponent(day)}`);
     renderStats(s);
+    loadAvailableStatsDates(groupId);
   } catch (e) {
     toast(e.message, "error");
   } finally {
@@ -458,6 +477,7 @@ async function refreshStats() {
 
 function renderStats(s) {
   state.lastStatsBrief = s.text_brief || "";
+  if ($("btnCopyBrief")) $("btnCopyBrief").disabled = !state.lastStatsBrief;
   $("kpiMessages").textContent = fmt(s.total_messages);
   $("kpiMembers").textContent = fmt(s.total_members);
   $("kpiWords").textContent = fmt(s.total_words);
@@ -545,12 +565,19 @@ function updateProviderAddressVisibility() {
   $("providerBaseUrlFields").classList.toggle("hidden", !custom);
 }
 
+function resetProviderModelList() {
+  const sel = $("providerModelList");
+  if (sel) sel.innerHTML = '<option value="">自动获取后选择</option>';
+}
+
 function loadProviderForm(id) {
+  resetProviderModelList();
   const p = state.providers.find((x) => x.id === id);
   if (!p) {
     $("providerKind").value = "openai";
     applyProviderDefault();
     $("providerApiKey").value = "";
+    $("providerApiKey").placeholder = "在这里填写 API Key；留空保留已保存密钥";
     $("providerModel").value = "";
     return;
   }
@@ -571,6 +598,7 @@ function applyProviderDefault() {
   const [name, url] = providerDefaults[$("providerKind").value] || ["", ""];
   $("providerName").value = name;
   $("providerBaseUrl").value = url;
+  resetProviderModelList();
   updateProviderAddressVisibility();
 }
 
@@ -651,6 +679,7 @@ async function saveProxy() {
       }),
     });
     $("proxyPassword").value = "";
+    await loadSettings();
     toast("代理设置已保存", "success");
   } catch (e) {
     toast(e.message, "error");
@@ -981,7 +1010,7 @@ function bind() {
   $("btnTestProvider").onclick = testProvider;
   $("btnSaveProxy").onclick = saveProxy;
   if ($("btnClearProxyPassword")) $("btnClearProxyPassword").onclick = async () => {
-    try { await api("/api/proxy/save", { method: "POST", body: JSON.stringify({ url: $("proxyUrl").value, username: $("proxyUsername").value, clear_password: true }) }); $("proxyPassword").value = ""; toast("已清空保存的代理密码", "success"); } catch (e) { toast(e.message, "error"); }
+    try { await api("/api/proxy/save", { method: "POST", body: JSON.stringify({ url: $("proxyUrl").value, username: $("proxyUsername").value, clear_password: true }) }); $("proxyPassword").value = ""; await loadSettings(); toast("已清空保存的代理密码", "success"); } catch (e) { toast(e.message, "error"); }
   };
   $("btnUpdate").onclick = async () => {
     const btn = $("btnUpdate");

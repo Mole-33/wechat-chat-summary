@@ -206,6 +206,41 @@ class TestCompatibleAIClient(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "白名单"):
             handler.redirect_request(req, None, 302, "Found", Message(), "https://evil.example/a.zip")
 
+    def test_transient_ssl_eof_is_retried(self):
+        import ssl
+
+        client = CompatibleAIClient({
+            "base_url": "https://api.example/v1", "api_key": "test", "model": "model-a",
+        })
+        with patch.object(
+            client.opener,
+            "open",
+            side_effect=[ssl.SSLEOFError("eof"), _Response({"choices": [{"message": {"content": "ok"}}]})],
+        ) as opened, patch("core.ai_client.time.sleep"):
+            res = client.chat("system", "user")
+        self.assertEqual(res["content"], "ok")
+        self.assertEqual(opened.call_count, 2)
+
+    def test_oversized_response_is_rejected(self):
+        from core.ai_client import MAX_RESPONSE_BYTES
+
+        class _HugeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, size=-1):
+                return b"x" * (MAX_RESPONSE_BYTES + 1 if size < 0 else size)
+
+        client = CompatibleAIClient({
+            "base_url": "https://api.example/v1", "api_key": "test", "model": "model-a",
+        })
+        with patch.object(client.opener, "open", return_value=_HugeResponse()):
+            with self.assertRaisesRegex(APIClientError, "响应内容过大"):
+                client.chat("system", "user")
+
 
 if __name__ == "__main__":
     unittest.main()

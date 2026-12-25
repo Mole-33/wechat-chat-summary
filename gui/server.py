@@ -23,8 +23,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from config import APP_NAME, APP_VERSION, DEFAULT_CONFIG, EXPORTS_DIR, REPORTS_DIR
-from core.ai_client import APIClientError, CompatibleAIClient
+from config import APP_NAME, APP_VERSION, DEFAULT_CONFIG, REPORTS_DIR
+from core.ai_client import APIClientCancelledError, APIClientError, CompatibleAIClient
 from core.notifications import notify
 from core.reporter import ReportGenerator
 from core.secure_settings import SettingsStore
@@ -637,7 +637,13 @@ class GUIStateManager:
                     job["progress"] = 1
                     job["message"] = f"正在检查 {provider_name} API、Key 与网络连接"
                 try:
-                    client.list_models()
+                    if isinstance(client, CompatibleAIClient):
+                        client.list_models(cancel_event=cancel_event)
+                    else:
+                        client.list_models()
+                except (APIClientCancelledError, SummaryCancelledError):
+                    mark_cancelled()
+                    return
                 except Exception as exc:
                     with self._summary_job_lock:
                         for group_id in group_ids:
@@ -867,6 +873,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
 
     def _json(self, data: Any, status: int = 200):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -1196,6 +1203,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     pass
                 return self._json({"success": True, "path": str(path_out)})
             if path == "/api/report/open-folder":
+                REPORTS_DIR.mkdir(parents=True, exist_ok=True)
                 os.startfile(REPORTS_DIR.resolve())
                 return self._json({"success": True})
             if path == "/api/shutdown":

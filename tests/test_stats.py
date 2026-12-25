@@ -203,6 +203,20 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertIn("elapsed_seconds", result)
         self.assertGreaterEqual(result["elapsed_seconds"], 0.0)
 
+    def test_normalize_summary_drops_null_and_blank_items(self):
+        parsed = _parse_json('{"core_summary":"ok","topics":[null, "", {"title":"A","summary":"B"}]}')
+        self.assertEqual(parsed["topics"], [{"title": "A", "summary": "B"}])
+
+    def test_stats_preserves_resolved_nickname_over_unknown_placeholder(self):
+        messages = [
+            ChatMessage(datetime(2026, 9, 17, 9, 0), "测试群", "张三", "第一条", sender_id="wxid_z"),
+            ChatMessage(datetime(2026, 9, 17, 9, 5), "测试群", "未知成员", "第二条", sender_id="wxid_z"),
+        ]
+        summary = self.engine.compute_daily_summary(messages, "测试群", "2026-09-17")
+        self.assertEqual(summary.total_members_spoke, 1)
+        self.assertEqual(summary.member_stats[0].nickname, "张三")
+        self.assertEqual(summary.member_stats[0].message_count, 2)
+
     def test_api_key_is_dpapi_encrypted(self):
         settings = SettingsStore(Path(self.tmp.name) / "settings.json", Path(self.tmp.name) / "secrets.bin")
         profile = settings.upsert_provider({

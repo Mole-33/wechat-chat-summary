@@ -92,7 +92,7 @@
         </article>
 
         <article class="panel glass-card">
-          <div class="panel-header"><h2>📋 全员发言统计排行榜</h2><div class="inline-controls compact"><select id="statsGroup" class="form-control"></select><input id="statsDate" type="date" class="form-control"><button id="btnRefreshStats" class="btn btn-secondary">刷新</button></div></div>
+          <div class="panel-header"><h2>📋 全员发言统计排行榜</h2><div class="inline-controls compact"><select id="statsGroup" class="form-control"></select><input id="statsDate" type="date" list="statsDateOptions" class="form-control"><datalist id="statsDateOptions"></datalist><button id="btnRefreshStats" class="btn btn-secondary">刷新</button></div></div>
           <div class="table-container"><table class="leaderboard-table"><thead><tr><th>排名</th><th>群员昵称</th><th>条数</th><th>占比</th><th>累计字数</th><th>首发时间</th></tr></thead><tbody id="leaderboardBody"><tr><td colspan="6" class="empty-cell">暂无统计数据</td></tr></tbody></table></div>
           <div id="hourlyChart" class="hourly-chart"></div>
           <div class="action-row right"><button id="btnCopyBrief" type="button" class="btn btn-secondary">复制排行榜简报</button><button id="btnExcel" class="btn btn-secondary">导出当天 Excel</button><button id="btnReports" class="btn btn-secondary">打开报表目录</button></div>

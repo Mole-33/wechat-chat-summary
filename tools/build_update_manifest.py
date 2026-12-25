@@ -6,10 +6,17 @@ import argparse
 import base64
 import hashlib
 import json
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from config import GITHUB_REPOSITORY
 
 
 def canonical(payload):
@@ -23,10 +30,12 @@ def main():
     parser.add_argument("--version", required=True)
     parser.add_argument("--adapter-version", required=True)
     parser.add_argument("--private-key", required=True)
+    parser.add_argument("--repository", default=GITHUB_REPOSITORY)
     parser.add_argument("--output", default="update-manifest.json")
     args = parser.parse_args()
     asset = Path(args.asset)
     payload = {
+        "repository": args.repository,
         "version": args.version,
         "adapter_version": args.adapter_version,
         "published_at": datetime.now(timezone.utc).isoformat(),

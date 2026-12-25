@@ -19,6 +19,7 @@ DEFAULT_MAX_WORKERS = 3
 MAX_ALLOWED_WORKERS = 8
 
 _CJK_RE = re.compile(r"[\u3400-\u9fff]+")
+_MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 _THINK_CLOSED_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
 _THINK_UNCLOSED_RE = re.compile(r"<think>.*$", re.S | re.I)
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.S | re.I)
@@ -56,7 +57,7 @@ def estimate_tokens(text: str) -> int:
 
 
 def format_message(message: ChatMessage) -> str:
-    clean = message.content.replace("\x00", "").strip()
+    clean = _MULTI_NEWLINE_RE.sub("\n\n", message.content.replace("\x00", "").strip())
     return f"[{message.timestamp:%Y-%m-%d %H:%M:%S}] {message.sender_nickname}: {clean}"
 
 
@@ -130,8 +131,19 @@ def _normalize_summary_dict(parsed: Dict | None, fallback_text: str = "") -> Dic
     if not isinstance(defaults["core_summary"], str):
         defaults["core_summary"] = str(defaults["core_summary"] or "")
     for key in defaults:
-        if key != "core_summary" and not isinstance(defaults[key], list):
-            defaults[key] = []
+        if key != "core_summary":
+            raw_list = defaults[key]
+            if not isinstance(raw_list, list):
+                defaults[key] = []
+            else:
+                cleaned_items = []
+                for item in raw_list:
+                    if item is None:
+                        continue
+                    if isinstance(item, str) and not item.strip():
+                        continue
+                    cleaned_items.append(item)
+                defaults[key] = cleaned_items
     return defaults
 
 

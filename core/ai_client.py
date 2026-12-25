@@ -9,6 +9,7 @@ import ipaddress
 import json
 import random
 import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -30,7 +31,17 @@ class APIClientCancelledError(APIClientError):
 TRANSIENT_HTTP_CODES = {429, 502, 503, 504}
 REDIRECT_HTTP_CODES = {301, 302, 303, 307, 308}
 MAX_RETRY_AFTER_SECONDS = 30.0
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "deepseek-reasoner")
+_TRANSIENT_STREAM_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.IncompleteRead,
+    http.client.BadStatusLine,
+    ConnectionResetError,
+    ConnectionAbortedError,
+    BrokenPipeError,
+    ssl.SSLEOFError,
+)
 
 
 def _error_message(payload) -> str:
@@ -228,8 +239,16 @@ class CompatibleAIClient:
             request = urllib.request.Request(url, data=body, method=method, headers=headers)
             try:
                 with self.opener.open(request, timeout=request_timeout) as response:
-                    raw = response.read().decode("utf-8", errors="replace")
+                    try:
+                        raw_bytes = response.read(MAX_RESPONSE_BYTES + 1)
+                    except TypeError:
+                        raw_bytes = response.read()
+                    if len(raw_bytes) > MAX_RESPONSE_BYTES:
+                        raise APIClientError("AI 平台响应内容过大，已中止读取")
+                    raw = raw_bytes.decode("utf-8", errors="replace")
                 return json.loads(raw)
+            except APIClientError:
+                raise
             except urllib.error.HTTPError as exc:
                 if exc.code in TRANSIENT_HTTP_CODES and attempt + 1 < attempts:
                     retry_after = _parse_retry_after((exc.headers or {}).get("Retry-After") or "")
@@ -244,16 +263,18 @@ class CompatibleAIClient:
                     self._sleep_backoff(delay, cancel_event)
                     continue
                 self._raise_http_error(exc)
-            except (http.client.RemoteDisconnected, ConnectionResetError) as exc:
+            except _TRANSIENT_STREAM_ERRORS as exc:
                 if attempt + 1 < attempts:
                     self._sleep_backoff(0.75 * (2 ** attempt), cancel_event)
                     continue
                 self._raise_network_error(exc, request_timeout)
             except (urllib.error.URLError, socket.timeout, TimeoutError) as exc:
                 reason = getattr(exc, "reason", None)
-                if isinstance(reason, (http.client.RemoteDisconnected, ConnectionResetError)) and attempt + 1 < attempts:
+                if isinstance(reason, _TRANSIENT_STREAM_ERRORS) and attempt + 1 < attempts:
                     self._sleep_backoff(0.75 * (2 ** attempt), cancel_event)
                     continue
+                self._raise_network_error(exc, request_timeout)
+            except (http.client.HTTPException, OSError) as exc:
                 self._raise_network_error(exc, request_timeout)
             except json.JSONDecodeError:
                 raise APIClientError("平台返回了无法解析的响应") from None
@@ -310,9 +331,11 @@ class CompatibleAIClient:
             ) from None
         raise APIClientError(f"无法连接 AI 平台：{reason}") from None
 
-    def list_models(self) -> List[str]:
+    def list_models(self, *, cancel_event: Optional[threading.Event] = None) -> List[str]:
         url = _endpoint(str(self.profile.get("base_url") or ""), "models")
-        payload = self._request("GET", url, timeout=min(self.timeout, 30), max_attempts=2)
+        payload = self._request(
+            "GET", url, timeout=min(self.timeout, 30), max_attempts=2, cancel_event=cancel_event,
+        )
         if isinstance(payload, dict):
             data = payload.get("data", payload.get("models", []))
         elif isinstance(payload, list):

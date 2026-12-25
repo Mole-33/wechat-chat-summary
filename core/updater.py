@@ -151,9 +151,12 @@ class UpdateManager:
         )
         with self._open_url(request, timeout=20) as response:
             try:
-                return json.loads(response.read().decode("utf-8"))
+                parsed = json.loads(response.read().decode("utf-8"))
             except json.JSONDecodeError:
                 raise RuntimeError("更新服务器返回了无法解析的 JSON 数据") from None
+        if not isinstance(parsed, dict):
+            raise RuntimeError("更新服务器返回的 JSON 结构无效")
+        return parsed
 
     def verify_manifest(self, manifest: Dict) -> Dict:
         signature = manifest.get("signature", "")
