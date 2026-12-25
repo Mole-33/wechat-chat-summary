@@ -10,6 +10,7 @@ const state = {
   jobPollFailures: 0,
   liveVersion: -1,
   liveMessages: [],
+  lastStatsBrief: "",
   status: {},
   startupNotice: "",
   monitorNotice: "",
@@ -456,6 +457,7 @@ async function refreshStats() {
 }
 
 function renderStats(s) {
+  state.lastStatsBrief = s.text_brief || "";
   $("kpiMessages").textContent = fmt(s.total_messages);
   $("kpiMembers").textContent = fmt(s.total_members);
   $("kpiWords").textContent = fmt(s.total_words);
@@ -839,11 +841,13 @@ function renderSummaryResults(job) {
     const s = item.summary || {};
     const usageText =
       s.usage && Number(s.usage.total_tokens) > 0 ? ` · 消耗 ${fmt(s.usage.total_tokens)} Tokens` : "";
+    const elapsedText =
+      typeof s.elapsed_seconds === "number" && s.elapsed_seconds > 0 ? ` · 耗时 ${s.elapsed_seconds}s` : "";
     const card = document.createElement("article");
     card.className = "summary-card";
     card.innerHTML = `<header><div><h3>${escapeHtml(s.group_name)}</h3><p>${escapeHtml(s.start)} 至 ${escapeHtml(
       s.end
-    )} · ${fmt(s.message_count)} 条${escapeHtml(usageText)}</p></div><div class="summary-tools"><button class="btn btn-secondary copy-summary">复制</button><a class="btn btn-secondary" href="/api/summary/download?id=${encodeURIComponent(
+    )} · ${fmt(s.message_count)} 条${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button class="btn btn-secondary copy-summary">复制</button><a class="btn btn-secondary" href="/api/summary/download?id=${encodeURIComponent(
       job.id
     )}&group_id=${encodeURIComponent(gid)}&format=md">Markdown</a><a class="btn btn-secondary" href="/api/summary/download?id=${encodeURIComponent(
       job.id
@@ -993,6 +997,15 @@ function bind() {
       toast(e.message, "error");
     } finally {
       btn.disabled = false;
+    }
+  };
+  if ($("btnCopyBrief")) $("btnCopyBrief").onclick = async () => {
+    if (!state.lastStatsBrief) return toast("暂无可复制的排行榜简报，请先刷新统计", "error");
+    try {
+      await copyText(state.lastStatsBrief);
+      toast("排行榜文字简报已复制，可直接粘贴到微信群", "success");
+    } catch (e) {
+      toast(e.message || "复制失败", "error");
     }
   };
   $("btnExcel").onclick = async () => {

@@ -878,6 +878,20 @@ class RangeQueryTests(unittest.TestCase):
         self.assertEqual(groups[0]["member_count"], 1100)
         self.assertEqual(len(groups[0]["members"]), 1100)
 
+    def test_read_db_page1_cache_reads_each_database_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = os.path.join(tmp, "a.db")
+            p2 = os.path.join(tmp, "short.db")
+            with open(p1, "wb") as handle:
+                handle.write(b"\x11" * PAGE_SZ)
+            with open(p2, "wb") as handle:
+                handle.write(b"too-short")
+            db = WeChatDB.__new__(WeChatDB)
+            db._db_files = [("a.db", p1, PAGE_SZ), ("short.db", p2, 9)]
+            cache = db._read_db_page1_cache()
+        self.assertEqual(list(cache.keys()), ["a.db"])
+        self.assertEqual(len(cache["a.db"]), PAGE_SZ)
+
 
 if __name__ == "__main__":
     unittest.main()

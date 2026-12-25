@@ -187,6 +187,22 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertEqual(len(sanitized), MAX_EXCEL_CELL_CHARS)
         self.assertTrue(sanitized.endswith("…"))
 
+    def test_summarize_skips_blank_messages_and_records_elapsed_seconds(self):
+        class Client:
+            def chat(self, _system, _user):
+                return {"content": '{"core_summary":"有效总结"}', "usage": {"total_tokens": 12}}
+
+        messages = [
+            ChatMessage(datetime(2026, 9, 17, 9, 0), "测试群", "张三", "   \x00  "),
+            ChatMessage(datetime(2026, 9, 17, 9, 1), "测试群", "李四", "今天下午三点开会"),
+        ]
+        result = summarize_messages(
+            Client(), "测试群", messages[0].timestamp, messages[-1].timestamp, messages,
+        )
+        self.assertEqual(result["message_count"], 1)
+        self.assertIn("elapsed_seconds", result)
+        self.assertGreaterEqual(result["elapsed_seconds"], 0.0)
+
     def test_api_key_is_dpapi_encrypted(self):
         settings = SettingsStore(Path(self.tmp.name) / "settings.json", Path(self.tmp.name) / "secrets.bin")
         profile = settings.upsert_provider({

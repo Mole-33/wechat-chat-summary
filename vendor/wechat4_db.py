@@ -1038,16 +1038,18 @@ class WeChatDB:
                 return None
 
             needles = self._find_bytes(h, read, CONFIG_CIPHER_NAME)
+            needle_set = set(needles)
             pairs = [
                 struct.pack("<Q", addr) + struct.pack("<Q", len(CONFIG_CIPHER_NAME))
                 for addr in needles
             ]
+            pair_hits = self._find_bytes_multi(h, read, pairs)
             for pair in pairs:
-                for qaddr in self._find_bytes(h, read, pair):
+                for qaddr in pair_hits.get(pair, ()):
                     node = read(qaddr - 0x10, 0x50)
                     if not node or len(node) < 0x40:
                         continue
-                    if struct.unpack_from("<Q", node, 0x10)[0] not in needles:
+                    if struct.unpack_from("<Q", node, 0x10)[0] not in needle_set:
                         continue
                     if struct.unpack_from("<Q", node, 0x18)[0] != len(CONFIG_CIPHER_NAME):
                         continue
@@ -1099,17 +1101,28 @@ class WeChatDB:
                 continue
         return out
 
+    def _read_db_page1_cache(self) -> Dict[str, bytes]:
+        """Read page 1 of every discovered database once per key-matching pass."""
+        pages: Dict[str, bytes] = {}
+        for rel, path, _ in self._db_files:
+            try:
+                with open(path, "rb") as f:
+                    page1 = f.read(PAGE_SZ)
+                if len(page1) >= PAGE_SZ:
+                    pages[rel] = page1
+            except OSError:
+                continue
+        return pages
+
     def _keys_from_candidates(self, cands) -> Dict[str, bytes]:
         """把候选材料对**当前 self._db_files** 逐个 HMAC 校验，返回可用密钥。"""
         keys: Dict[str, bytes] = {}
+        page1_cache = self._read_db_page1_cache()
         for cand, salt in cands:
-            for rel, path, _ in self._db_files:
+            if len(keys) >= len(page1_cache):
+                break
+            for rel, page1 in page1_cache.items():
                 if rel in keys:
-                    continue
-                try:
-                    with open(path, "rb") as f:
-                        page1 = f.read(PAGE_SZ)
-                except OSError:
                     continue
                 if _verify_enc_key(cand, page1, salt=salt):
                     keys[rel] = cand + (salt or b"")
@@ -1176,6 +1189,20 @@ class WeChatDB:
         return True
 
     def _find_weixin_pids(self) -> List[int]:
+        try:
+            import psutil
+
+            pids = [
+                int(proc.info["pid"])
+                for proc in psutil.process_iter(["pid", "name"])
+                if (proc.info.get("name") or "").lower() == "weixin.exe"
+                and proc.info.get("pid")
+            ]
+            if pids:
+                return pids
+        except Exception:
+            pass
+
         import subprocess
 
         try:
@@ -1208,18 +1235,27 @@ class WeChatDB:
                     return buf.raw[: br.value]
                 return None
 
+            page1_cache = self._read_db_page1_cache()
+            if not page1_cache:
+                return {}
             needles = self._find_bytes(h, read, CONFIG_CIPHER_NAME)
+            needle_set = set(needles)
             pairs = [
                 struct.pack("<Q", addr) + struct.pack("<Q", len(CONFIG_CIPHER_NAME))
                 for addr in needles
             ]
+            pair_hits = self._find_bytes_multi(h, read, pairs)
             keys: Dict[str, bytes] = {}
             for pair in pairs:
-                for qaddr in self._find_bytes(h, read, pair):
+                if len(keys) >= len(page1_cache):
+                    break
+                for qaddr in pair_hits.get(pair, ()):
+                    if len(keys) >= len(page1_cache):
+                        break
                     node = read(qaddr - 0x10, 0x50)
                     if not node or len(node) < 0x40:
                         continue
-                    if struct.unpack_from("<Q", node, 0x10)[0] not in needles:
+                    if struct.unpack_from("<Q", node, 0x10)[0] not in needle_set:
                         continue
                     if struct.unpack_from("<Q", node, 0x18)[0] != len(CONFIG_CIPHER_NAME):
                         continue
@@ -1262,11 +1298,9 @@ class WeChatDB:
                             if explicit:
                                 salt_choices.append(explicit)
                             for salt_opt in salt_choices:
-                                for rel, path, _ in self._db_files:
+                                for rel, page1 in page1_cache.items():
                                     if rel in keys:
                                         continue
-                                    with open(path, "rb") as f:
-                                        page1 = f.read(PAGE_SZ)
                                     if _verify_enc_key(cand, page1, salt=salt_opt):
                                         # 显式 salt 通过 → 存 key+salt（明文头模式）；
                                         # 文件头 salt 通过 → 存裸 key
@@ -1285,9 +1319,14 @@ class WeChatDB:
         )
 
     @staticmethod
-    def _find_bytes(h, read, needle: bytes) -> List[int]:
-        def scan(private_only: bool) -> List[int]:
-            hits = []
+    def _find_bytes_multi(h, read, needles: List[bytes]) -> Dict[bytes, List[int]]:
+        """Scan process memory once and collect hit addresses for all needles."""
+        unique = list(dict.fromkeys(n for n in needles if n))
+        if not unique:
+            return {}
+
+        def scan(private_only: bool) -> Dict[bytes, List[int]]:
+            hits: Dict[bytes, List[int]] = {n: [] for n in unique}
             addr = 0
             while True:
                 mbi = _MBI()
@@ -1306,19 +1345,28 @@ class WeChatDB:
                     buf = read(mbi.BaseAddress or 0, mbi.RegionSize)
                     if buf:
                         base = mbi.BaseAddress or 0
-                        pos = 0
-                        while True:
-                            pos = buf.find(needle, pos)
-                            if pos < 0:
-                                break
-                            hits.append(base + pos)
-                            pos += 1
+                        for needle in unique:
+                            pos = 0
+                            bucket = hits[needle]
+                            while True:
+                                pos = buf.find(needle, pos)
+                                if pos < 0:
+                                    break
+                                bucket.append(base + pos)
+                                pos += 1
                 addr = (mbi.BaseAddress or 0) + mbi.RegionSize
             return hits
 
+        private_hits = scan(private_only=True)
+        if any(private_hits.values()):
+            return private_hits
+        return scan(private_only=False)
+
+    @classmethod
+    def _find_bytes(cls, h, read, needle: bytes) -> List[int]:
         # Config.Cipher 对象及引用位于进程私有堆。优先跳过庞大的 DLL 映像和
         # 数据库映射；极少数版本若私有区未命中，再回退原来的全区域扫描。
-        return scan(private_only=True) or scan(private_only=False)
+        return cls._find_bytes_multi(h, read, [needle]).get(needle, [])
 
     def _stable_key_dirs(self) -> List[str]:
         """稳定密钥副本目录（不随 TEMP 清理而丢失）。
@@ -1602,11 +1650,12 @@ class WeChatDB:
                 wal_salt = wal_hdr[16:24]
                 wal_size = os.path.getsize(wal_path)
                 n = (wal_size - self.WAL_HEADER_SZ) // self.WAL_FRAME_SZ
+                if from_frame < n:
+                    wal.seek(self.WAL_HEADER_SZ + from_frame * self.WAL_FRAME_SZ)
                 for i in range(from_frame, n):
-                    wal.seek(self.WAL_HEADER_SZ + i * self.WAL_FRAME_SZ)
                     hdr = wal.read(24)
                     page = wal.read(PAGE_SZ)
-                    if len(page) < PAGE_SZ:
+                    if len(hdr) < 24 or len(page) < PAGE_SZ:
                         break
                     pgno = struct.unpack(">I", hdr[:4])[0]
                     last = i + 1
@@ -3650,10 +3699,12 @@ def auto_detect_db_dir() -> Optional[str]:
             if os.path.isdir(fp):
                 continue
             try:
-                raw = open(fp, "r", encoding="utf-8").read(8192)
+                with open(fp, "r", encoding="utf-8") as handle:
+                    raw = handle.read(8192)
             except (UnicodeDecodeError, OSError):
                 try:
-                    raw = open(fp, "r", encoding="gbk").read(8192)
+                    with open(fp, "r", encoding="gbk") as handle:
+                        raw = handle.read(8192)
                 except (UnicodeDecodeError, OSError):
                     continue
             path = _extract_path_from_config(raw)

@@ -554,12 +554,20 @@ class GUIStateManager:
                 "group_name": group["name"], "date": day, "total_messages": 0,
                 "total_members": 0, "total_words": 0, "peak_hour": None,
                 "peak_hour_count": 0, "leaderboard": [], "hourly_distribution": [0] * 24,
+                "text_brief": "",
             }
-        return _summary_json(
+        payload = _summary_json(
             summary,
             self.account_info.get("nickname", ""),
             self.account_info.get("wxid", ""),
         )
+        reporter = getattr(self, "reporter", None)
+        payload["text_brief"] = (
+            reporter.generate_text_brief(summary)
+            if reporter is not None and summary.total_messages > 0
+            else ""
+        )
+        return payload
 
     def _client(self, provider_id: str, require_model: bool = False) -> CompatibleAIClient:
         profile = self.settings.provider_with_secret(provider_id)
@@ -684,8 +692,9 @@ class GUIStateManager:
                         group_base = completed / len(group_ids)
                         call_ratio = max(0, min(call_index / max(total_calls, 1), 1))
                         group_part = (0.25 + call_ratio * 0.70) / len(group_ids)
+                        pct = round((group_base + group_part) * 100)
                         with self._summary_job_lock:
-                            job["progress"] = round((group_base + group_part) * 100)
+                            job["progress"] = max(job["progress"], pct)
                             job["message"] = f"【{group['name']}】{text}（{group_number}/{group_total} 群）"
 
                     result = summarize_messages(
@@ -999,6 +1008,9 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 group_id = query.get("group_id", [""])[0]
                 day = query.get("date", [date.today().isoformat()])[0]
                 return self._json(manager.refresh_stats(group_id, day))
+            if path == "/api/stats/dates":
+                group_id = query.get("group_id", [""])[0]
+                return self._json({"dates": manager.storage.get_available_dates(group_id) if group_id else []})
             if path == "/api/summary/job":
                 job_id = query.get("id", [""])[0]
                 job = manager.get_summary_job(job_id)
@@ -1169,6 +1181,10 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 start, end = datetime.combine(target, dt_time.min), datetime.combine(target, dt_time.max)
                 with manager._db_lock:
                     messages = manager.reader.read_range(group_id, group["name"], start, end)
+                messages = [
+                    m for m in messages
+                    if not manager.engine.is_system_message(m.content, m.msg_type)
+                ]
                 if not messages:
                     raise ValueError("该日期没有文字消息")
                 summary = manager.engine.compute_daily_summary(messages, group["name"], day)

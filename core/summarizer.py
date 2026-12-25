@@ -6,6 +6,7 @@ import concurrent.futures
 import json
 import re
 import threading
+import time
 from datetime import datetime
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -90,6 +91,8 @@ def chunk_messages(messages: Iterable[ChatMessage], limit: int = CHUNK_TOKEN_LIM
     current: List[str] = []
     current_tokens = 0
     for message in messages:
+        if not (message.content or "").replace("\x00", "").strip():
+            continue
         for line in _split_oversized_line(format_message(message), safe_limit):
             cost = estimate_tokens(line) + 2
             if current and current_tokens + cost > safe_limit:
@@ -287,11 +290,13 @@ def summarize_messages(
     max_workers: Optional[int] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> Dict:
-    if not messages:
+    non_empty = [m for m in (messages or []) if (m.content or "").replace("\x00", "").strip()]
+    if not non_empty:
         raise ValueError("所选时间范围内没有文字消息")
     if cancel_event is not None and cancel_event.is_set():
         raise SummaryCancelledError("总结任务已取消")
 
+    started_at = time.monotonic()
     profile = getattr(client, "profile", {}) or {}
     effective_chunk_limit = _resolve_int_setting(
         chunk_token_limit, profile, "chunk_token_limit", CHUNK_TOKEN_LIMIT, low=1_000, high=200_000
@@ -303,7 +308,7 @@ def summarize_messages(
         max_workers, profile, "max_concurrency", DEFAULT_MAX_WORKERS, low=1, high=MAX_ALLOWED_WORKERS
     )
 
-    chunks = chunk_messages(messages, limit=effective_chunk_limit)
+    chunks = chunk_messages(non_empty, limit=effective_chunk_limit)
     total_chunks = len(chunks)
     total_calls = total_chunks + (1 if total_chunks > 1 else 0)
     completed_calls = 0
@@ -435,8 +440,9 @@ def summarize_messages(
     result["group_name"] = group_name
     result["start"] = start.isoformat(sep=" ", timespec="seconds")
     result["end"] = end.isoformat(sep=" ", timespec="seconds")
-    result["message_count"] = len(messages)
+    result["message_count"] = len(non_empty)
     result["chunk_count"] = total_chunks
+    result["elapsed_seconds"] = round(max(0.0, time.monotonic() - started_at), 1)
     result["usage"] = usage_totals
     return result
 
