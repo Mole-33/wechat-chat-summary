@@ -49,6 +49,7 @@ ALLOWED_UPDATE_HOSTS = (
     "codeload.github.com",
 )
 MAX_UPDATE_BYTES = 500 * 1024 * 1024
+MAX_JSON_BYTES = 2 * 1024 * 1024
 
 
 def _canonical(payload: Dict) -> bytes:
@@ -60,7 +61,9 @@ def _version_tuple(value: str):
     for item in str(value or "0").lstrip("vV").split("."):
         digits = "".join(ch for ch in item if ch.isdigit())
         parts.append(int(digits or 0))
-    return tuple(parts)
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts) or (0,)
 
 
 def _is_allowed_update_url(url: str) -> bool:
@@ -130,11 +133,16 @@ class UpdateManager:
         try:
             return opener.open(request, timeout=timeout)
         except urllib.error.HTTPError as exc:
-            if exc.code == 403:
+            code = exc.code
+            try:
+                exc.close()
+            except Exception:
+                pass
+            if code == 403:
                 raise RuntimeError("GitHub API 请求频率受限（HTTP 403），请稍后再试或配置代理") from None
-            if exc.code == 404:
+            if code == 404:
                 raise RuntimeError("未找到可用的更新发布信息（HTTP 404）") from None
-            raise RuntimeError(f"更新服务器返回 HTTP {exc.code}") from None
+            raise RuntimeError(f"更新服务器返回 HTTP {code}") from None
         except (urllib.error.URLError, socket.timeout, TimeoutError) as exc:
             reason = getattr(exc, "reason", exc)
             raise RuntimeError(f"无法连接 GitHub 更新服务器：{reason}；如网络受限请先在设置中配置代理") from None
@@ -151,7 +159,13 @@ class UpdateManager:
         )
         with self._open_url(request, timeout=20) as response:
             try:
-                parsed = json.loads(response.read().decode("utf-8"))
+                raw_bytes = response.read(MAX_JSON_BYTES + 1)
+            except TypeError:
+                raw_bytes = response.read()
+            if len(raw_bytes) > MAX_JSON_BYTES:
+                raise RuntimeError("更新元数据体积异常，已中止解析")
+            try:
+                parsed = json.loads(raw_bytes.decode("utf-8"))
             except json.JSONDecodeError:
                 raise RuntimeError("更新服务器返回了无法解析的 JSON 数据") from None
         if not isinstance(parsed, dict):
@@ -202,7 +216,20 @@ class UpdateManager:
         target_dir = DATA_DIR / "updates"
         target_dir.mkdir(parents=True, exist_ok=True)
         target = target_dir / name
-        part_path = target.with_suffix(target.suffix + ".part")
+        if target.exists() and target.is_file():
+            try:
+                existing_digest = hashlib.sha256()
+                with open(target, "rb") as existing_file:
+                    while True:
+                        block = existing_file.read(1024 * 1024)
+                        if not block:
+                            break
+                        existing_digest.update(block)
+                if existing_digest.hexdigest().lower() == expected.lower():
+                    return target
+            except OSError:
+                pass
+        part_path = target.with_suffix(f"{target.suffix}.{os.getpid()}.part")
 
         request = urllib.request.Request(url, headers={"User-Agent": f"WeChat-AI-Summary/{APP_VERSION}"})
         digest = hashlib.sha256()

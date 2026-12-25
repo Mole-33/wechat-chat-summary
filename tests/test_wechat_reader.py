@@ -925,6 +925,31 @@ class RangeQueryTests(unittest.TestCase):
         self.assertEqual(_zstd_decompress(zstd, blob1), "第一条压缩消息")
         self.assertEqual(_zstd_decompress(zstd, blob2), "第二条压缩消息")
 
+    def test_unknown_non_digit_sender_nickname_is_cached_in_members_map(self):
+        class FakeDB:
+            wxid = "wxid_self"
+
+            def __init__(self):
+                self.lookup_calls = 0
+
+            def get_group_members(self, _group_id):
+                return []
+
+            def get_nickname(self, username):
+                self.lookup_calls += 1
+                return f"昵称_{username}"
+
+        reader = WeChat4Reader()
+        reader.db = FakeDB()
+        members = {}
+        for seq in range(1, 5):
+            msg = reader._convert("room@chatroom", "群", {
+                "local_id": seq, "sort_seq": seq, "type": "文本", "sender_id": "wxid_guest",
+                "sender_username": "wxid_guest", "create_time": 1789574400 + seq, "content": f"hi {seq}",
+            }, members=members)
+            self.assertEqual(msg.sender_nickname, "昵称_wxid_guest")
+        self.assertEqual(reader.db.lookup_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

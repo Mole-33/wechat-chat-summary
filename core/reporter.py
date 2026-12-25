@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
@@ -135,6 +136,7 @@ class ReportGenerator:
         output_path: Optional[Path] = None,
     ) -> Path:
         """导出专业格式的 Excel 工作簿，含公式注入防护、非法字符清洗与列宽上限"""
+        auto_named = output_path is None
         if output_path is None:
             safe_group = "".join(c for c in summary.group_name if c.isalnum() or c in ("_", "-")).strip("_-")
             safe_group = safe_group[:48] or "未命名群聊"
@@ -233,6 +235,9 @@ class ReportGenerator:
                 c.font = regular_font
                 c.border = thin_border
 
+        if ws1.max_row >= header_row:
+            ws1.auto_filter.ref = f"A{header_row}:G{ws1.max_row}"
+
         # Sheet 2: 24小时时段分布
         ws2 = wb.create_sheet(title="24小时时段分布")
         ws2.views.sheetView[0].showGridLines = True
@@ -295,6 +300,7 @@ class ReportGenerator:
                     c = ws3.cell(row=curr_row, column=col_idx)
                     c.font = regular_font
                     c.border = thin_border
+            ws3.auto_filter.ref = f"A1:F{ws3.max_row}"
 
         # 自动调整各列宽度（跳过合并单元格、达到上限即提前终止以加速大表导出）
         for ws in wb.worksheets:
@@ -319,5 +325,14 @@ class ReportGenerator:
                             break
                 ws.column_dimensions[col_letter].width = min(max(max_len + 3, MIN_COL_WIDTH), MAX_COL_WIDTH)
 
-        wb.save(output_path)
-        return output_path
+        try:
+            wb.save(output_path)
+            return output_path
+        except PermissionError:
+            if not auto_named:
+                raise
+            # Excel on Windows locks open workbooks; fall back to a timestamped copy.
+            stamp = datetime.now().strftime("%H%M%S")
+            fallback = output_path.with_stem(f"{output_path.stem}_{stamp}")
+            wb.save(fallback)
+            return fallback

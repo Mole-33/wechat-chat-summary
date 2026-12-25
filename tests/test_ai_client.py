@@ -325,6 +325,33 @@ class TestCompatibleAIClient(unittest.TestCase):
                     "temperature": 5.0,
                 })
 
+    def test_updater_version_normalization_and_cached_stage_reuse(self):
+        import hashlib
+        from core import updater
+
+        self.assertEqual(updater._version_tuple("v1.1.0"), updater._version_tuple("1.1"))
+        self.assertFalse(updater._version_tuple("1.1.0") > updater._version_tuple("1.1"))
+        self.assertTrue(updater._version_tuple("1.2.0") > updater._version_tuple("1.1"))
+
+        with tempfile.TemporaryDirectory() as folder:
+            updates_dir = Path(folder) / "updates"
+            updates_dir.mkdir(parents=True, exist_ok=True)
+            payload = b"PK\x05\x06" + b"\x00" * 18
+            target = updates_dir / "WeChatAISummary-v1.2.zip"
+            target.write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+
+            mgr = updater.UpdateManager()
+            with patch.object(updater, "DATA_DIR", Path(folder)), patch.object(
+                mgr, "_open_url", side_effect=AssertionError("命中已校验本地包时不应重复下载")
+            ):
+                staged = mgr.stage({
+                    "name": target.name,
+                    "url": "https://github.com/Mole-33/wechat-chat-summary/releases/download/v1.2/WeChatAISummary-v1.2.zip",
+                    "sha256": digest,
+                })
+            self.assertEqual(staged, target)
+
 
 if __name__ == "__main__":
     unittest.main()

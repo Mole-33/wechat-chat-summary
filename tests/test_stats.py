@@ -217,6 +217,40 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertEqual(summary.member_stats[0].nickname, "张三")
         self.assertEqual(summary.member_stats[0].message_count, 2)
 
+    def test_extended_wechat_system_notices_are_filtered(self):
+        notices = [
+            '你撤回了一条消息 重新编辑',
+            '"张三"修改了群公告',
+            '"张三"将群主转让给了"李四"',
+            '你已成为新群主',
+            '以下为新消息',
+        ]
+        for text in notices:
+            self.assertTrue(self.engine.is_system_message(text), f"应识别为系统提示: {text}")
+        self.assertFalse(self.engine.is_system_message("我刚才说把群公告发一下看看"))
+
+    def test_excel_export_falls_back_to_timestamped_filename_when_locked(self):
+        from unittest.mock import patch
+        import openpyxl
+        from core.reporter import ReportGenerator
+
+        summary = self.engine.compute_daily_summary(self.messages(), "测试群", "2026-09-17")
+        reporter = ReportGenerator(output_dir=Path(self.tmp.name))
+        original_save = openpyxl.Workbook.save
+        calls = []
+
+        def flaky_save(wb_self, filename):
+            calls.append(Path(filename))
+            if len(calls) == 1:
+                raise PermissionError("file locked by Excel")
+            return original_save(wb_self, filename)
+
+        with patch.object(openpyxl.Workbook, "save", flaky_save):
+            out = reporter.export_to_excel(summary, self.messages())
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(out.exists())
+        self.assertNotEqual(calls[0], out)
+
     def test_api_key_is_dpapi_encrypted(self):
         settings = SettingsStore(Path(self.tmp.name) / "settings.json", Path(self.tmp.name) / "secrets.bin")
         profile = settings.upsert_provider({

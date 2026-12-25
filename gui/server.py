@@ -30,7 +30,12 @@ from core.reporter import ReportGenerator
 from core.secure_settings import SettingsStore
 from core.stats_engine import StatsEngine
 from core.storage import StorageManager
-from core.summarizer import SummaryCancelledError, summarize_messages, summary_to_markdown
+from core.summarizer import (
+    SummaryCancelledError,
+    _strip_reasoning_blocks,
+    summarize_messages,
+    summary_to_markdown,
+)
 from core.updater import UpdateManager
 from listeners.wechat4_reader import WeChat4Reader
 
@@ -419,6 +424,11 @@ class GUIStateManager:
         for saved in self.settings.get("selected_groups", []):
             if saved.get("id") == group_id:
                 return saved
+        storage = getattr(self, "storage", None)
+        if storage is not None:
+            for stored in storage.get_all_groups():
+                if stored.get("group_id") == group_id:
+                    return {"id": stored["group_id"], "name": stored["group_name"]}
         raise ValueError("未找到所选群聊，请重新连接微信并选择群聊")
 
     def start_monitoring(self) -> Dict[str, Any]:
@@ -1158,7 +1168,8 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 client = manager._client(str(payload.get("id") or ""))
                 if client.profile.get("model"):
                     response = client.chat("你是连接测试助手。", "只回复：连接成功")
-                    return self._json({"success": True, "message": response["content"][:100]})
+                    cleaned = _strip_reasoning_blocks(str(response.get("content") or "")) or "连接成功"
+                    return self._json({"success": True, "message": cleaned[:100]})
                 models = client.list_models()
                 return self._json({"success": True, "message": f"连接成功，可用模型 {len(models)} 个"})
             if path == "/api/proxy/save":

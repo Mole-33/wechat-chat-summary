@@ -149,6 +149,7 @@ async function loadSettings() {
     toast(state.settings.secrets_warning, "error");
   }
   renderProviders();
+  refreshGroupSelects();
 }
 
 async function syncGroupsFromServer() {
@@ -364,11 +365,17 @@ function selectedGroups() {
   return state.groups.filter((g) => state.selected.has(g.id)).map((g) => ({ id: g.id, name: g.name }));
 }
 
+function statsGroupOptions() {
+  const connected = selectedGroups();
+  if (connected.length) return connected;
+  return (state.settings.selected_groups || []).filter((g) => g && g.id);
+}
+
 function refreshGroupSelects() {
   const select = $("statsGroup");
   const old = select.value;
   select.innerHTML = "";
-  selectedGroups().forEach((g) => select.add(new Option(g.name, g.id)));
+  statsGroupOptions().forEach((g) => select.add(new Option(g.name || g.id, g.id)));
   if ([...select.options].some((o) => o.value === old)) select.value = old;
 }
 
@@ -502,6 +509,7 @@ function renderStats(s) {
     const rank = Number(m.rank) || 0;
     const ratio = Math.max(0, Math.min(Number(m.ratio) || 0, 100));
     const tr = document.createElement("tr");
+    tr.title = `平均 ${m.avg_words ?? 0} 字/条 · 末条 ${m.last_time || "--"}`;
     const selfTag = m.is_self ? '<span class="self-tag">我</span>' : "";
     tr.innerHTML = `<td><span class="rank ${rank <= 3 ? "top" : ""}">${rank}</span></td><td><strong>${escapeHtml(
       m.nickname
@@ -634,6 +642,9 @@ async function saveProvider(silent = false) {
   const isCustom = kind === "custom";
   const baseUrl = isCustom ? $("providerBaseUrl").value.trim() : providerDefaults[kind]?.[1] || "";
   const apiKey = $("providerApiKey").value.trim();
+  if (isCustom && !baseUrl) {
+    throw new Error("自定义兼容接口必须填写 API 地址");
+  }
   if (isCustom && baseUrl && !/^https?:\/\//i.test(baseUrl)) {
     throw new Error("自定义 API 地址必须以 http:// 或 https:// 开头");
   }
@@ -802,6 +813,7 @@ async function runSummary() {
   const start = $("summaryStart").value;
   const end = $("summaryEnd").value;
   if (!start || !end) return toast("请选择开始和结束时间", "error");
+  if (new Date(end) <= new Date(start)) return toast("结束时间必须晚于开始时间", "error");
 
   const btn = $("btnRunSummary");
   setSummaryRunningUI(true);
@@ -957,13 +969,14 @@ function renderSummaryResults(job) {
     const s = item.summary || {};
     const usageText =
       s.usage && Number(s.usage.total_tokens) > 0 ? ` · 消耗 ${fmt(s.usage.total_tokens)} Tokens` : "";
+    const chunkText = Number(s.chunk_count) > 1 ? ` · 分 ${fmt(s.chunk_count)} 段` : "";
     const elapsedText =
       typeof s.elapsed_seconds === "number" && s.elapsed_seconds > 0 ? ` · 耗时 ${s.elapsed_seconds}s` : "";
     const card = document.createElement("article");
     card.className = "summary-card";
     card.innerHTML = `<header><div><h3>${escapeHtml(s.group_name)}</h3><p>${escapeHtml(s.start)} 至 ${escapeHtml(
       s.end
-    )} · ${fmt(s.message_count)} 条${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button class="btn btn-secondary copy-summary">复制</button><a class="btn btn-secondary" href="/api/summary/download?id=${encodeURIComponent(
+    )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button class="btn btn-secondary copy-summary">复制</button><a class="btn btn-secondary" href="/api/summary/download?id=${encodeURIComponent(
       job.id
     )}&group_id=${encodeURIComponent(gid)}&format=md">Markdown</a><a class="btn btn-secondary" href="/api/summary/download?id=${encodeURIComponent(
       job.id
@@ -1082,6 +1095,18 @@ function bind() {
   window.addEventListener("resize", positionGroupDropdown);
   window.addEventListener("scroll", positionGroupDropdown, { passive: true });
   $("btnSettings").onclick = () => $("settingsDialog").showModal();
+  if ($("btnCloseSettings")) $("btnCloseSettings").onclick = () => $("settingsDialog").close();
+  if ($("settingsForm")) $("settingsForm").addEventListener("submit", (e) => e.preventDefault());
+  ["summaryStart", "summaryEnd", "summaryProvider"].forEach((id) => {
+    const el = $(id);
+    if (el) {
+      el.addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !$("btnRunSummary").disabled) {
+          runSummary();
+        }
+      });
+    }
+  });
   $("providerProfile").onchange = (e) => loadProviderForm(e.target.value);
   $("providerKind").onchange = applyProviderDefault;
   $("providerModelList").onchange = (e) => {
@@ -1159,12 +1184,15 @@ async function init() {
   $("summaryEnd").value = inputTime(now);
   $("firstBackfill").value = inputTime(start);
   $("statsDate").value = inputTime(now).slice(0, 10);
+  if ($("btnCopyBrief")) $("btnCopyBrief").disabled = true;
   await loadSettings();
   await loadAccounts();
   await refreshStatus();
   await loadSummaryHistory();
   if (state.status.connected) {
     await syncGroupsFromServer();
+  } else if ($("statsGroup").value) {
+    await refreshStats();
   }
   state.timers.push(setInterval(refreshStatus, 5000));
   state.timers.push(setInterval(loadLive, 2000));

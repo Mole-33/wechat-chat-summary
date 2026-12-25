@@ -37,6 +37,22 @@ class StorageManager:
             conn.close()
 
     @contextlib.contextmanager
+    def _read_snapshot(self):
+        """Hold one consistent WAL read snapshot across multi-table SELECT queries."""
+        conn = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+            conn.execute("BEGIN")
+            yield conn
+        finally:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.DatabaseError:
+                pass
+            conn.close()
+
+    @contextlib.contextmanager
     def _write_transaction(self):
         """Acquire a write lock upfront with BEGIN IMMEDIATE to avoid WAL upgrade SQLITE_BUSY."""
         conn = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
@@ -102,6 +118,8 @@ class StorageManager:
                 );
                 CREATE INDEX IF NOT EXISTS idx_daily_group_stats_group_date
                     ON daily_group_stats(group_id, date_str DESC);
+                CREATE INDEX IF NOT EXISTS idx_daily_member_stats_group_date_rank
+                    ON daily_member_stats(group_id, date_str, rank_no);
                 """
             )
             columns = {
@@ -189,7 +207,7 @@ class StorageManager:
             )
 
     def get_daily_summary(self, group_id: str, date_str: str) -> Optional[GroupDailySummary]:
-        with self._get_connection() as conn:
+        with self._read_snapshot() as conn:
             group = conn.execute(
                 "SELECT * FROM daily_group_stats WHERE group_id=? AND date_str=?",
                 (group_id, date_str),

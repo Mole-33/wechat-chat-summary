@@ -550,11 +550,16 @@ class WeChat4Reader:
             if not sender:
                 # 纯数字 sender_id 是 message_resource 的内部 rowid，不是微信号；
                 # 映射缺失时避免为每条消息重复打开 contact.db 做无效查询。
-                sender = (
-                    db.get_nickname(sender_id)
-                    if sender_id and not sender_id.isdigit() else "未知成员"
-                )
-        sender = self._clean_name(sender) or "未知成员"
+                if sender_id and not sender_id.isdigit():
+                    resolved = self._clean_name(db.get_nickname(sender_id)) or sender_id
+                    members[sender_id] = resolved
+                    sender = resolved
+                else:
+                    sender = "未知成员"
+        if not sender:
+            sender = "未知成员"
+        elif "\x00" in sender or "  " in sender:
+            sender = self._clean_name(sender) or "未知成员"
         return ChatMessage(
             id=int(row.get("sort_seq") or row.get("local_id") or 0),
             timestamp=datetime.fromtimestamp(int(row.get("create_time") or 0)),
