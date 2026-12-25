@@ -1042,8 +1042,9 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 date_part = f"_{start_part}_{end_part}" if start_part and end_part else ""
                 ext = "txt" if fmt == "txt" else "md"
                 safe = f"{group_part}{date_part}_总结.{ext}" if summary_meta.get("group_name") else f"群聊总结.{ext}"
+                mime = "text/plain; charset=utf-8" if ext == "txt" else "text/markdown; charset=utf-8"
                 self.send_response(200)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Type", mime)
                 self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{urllib.parse.quote(safe)}")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")

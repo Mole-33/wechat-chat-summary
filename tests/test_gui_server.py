@@ -573,5 +573,147 @@ class TestGUIServer(unittest.TestCase):
         self.assertEqual(started[0][0], ["past@chatroom"])
 
 
+class TestGUIServerSecurityAndAPI(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        from core.secure_settings import SettingsStore
+        from core.storage import StorageManager
+        from gui.server import create_gui_server
+
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.manager = GUIStateManager.__new__(GUIStateManager)
+        self.manager.settings = SettingsStore(root / "settings.json", root / "secrets.bin")
+        self.manager.storage = StorageManager(root / "stats.db")
+        self.manager.reader = SimpleNamespace(connected=False, accounts=lambda: [])
+        self.manager.account_info = {}
+        self.manager.groups = {}
+        self.manager.live_messages = []
+        self.manager.live_version = 3
+        self.manager.monitor_watermarks = {}
+        self.manager.monitor_failures = {}
+        self.manager.monitor_retry_after = {}
+        self.manager.monitor_error = ""
+        self.manager.is_monitoring = False
+        self.manager.should_exit = False
+        self.manager.startup_state = "idle"
+        self.manager.startup_message = ""
+        self.manager._lock = threading.RLock()
+        self.manager._db_lock = threading.RLock()
+        self.manager._stop_scheduler = threading.Event()
+        self.manager._scheduler_thread = None
+        self.manager.ensure_scheduler_started = lambda: None
+        self.manager.summary_jobs = {}
+        self.manager._summary_cancel_events = {}
+        self.manager._summary_job_lock = threading.RLock()
+        self.manager._current_summary_job_id = ""
+
+        self.token = "test-session-token-123456"
+        self.server = create_gui_server(0, session_token=self.token, state_manager=self.manager)
+        self.port = self.server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def _raw_request(self, method, path, body=None, headers=None):
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            return resp.status, dict(resp.getheaders()), resp.read()
+        finally:
+            conn.close()
+
+    def test_heartbeat_is_public_but_protected_apis_require_session_token(self):
+        status, _, body = self._raw_request("GET", "/api/heartbeat")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["status"], "ok")
+
+        status, _, _ = self._raw_request("GET", "/api/status")
+        self.assertEqual(status, 403)
+
+        status, _, body = self._raw_request(
+            "GET", "/api/status", headers={"X-Session-Token": self.token}
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("connected", json.loads(body))
+
+    def test_token_url_exchanges_for_httponly_samesite_cookie(self):
+        status, headers, _ = self._raw_request("GET", f"/?token={self.token}")
+        self.assertEqual(status, 302)
+        self.assertEqual(headers.get("Location"), "/")
+        cookie = headers.get("Set-Cookie", "")
+        self.assertIn(f"wechat_ai_session={self.token}", cookie)
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Strict", cookie)
+
+        status, _, _ = self._raw_request(
+            "GET", "/api/status", headers={"Cookie": f"wechat_ai_session={self.token}"}
+        )
+        self.assertEqual(status, 200)
+
+    def test_blocks_dns_rebinding_csrf_and_path_traversal(self):
+        status, _, _ = self._raw_request(
+            "GET", "/api/status", headers={"Host": f"evil.example:{self.port}", "X-Session-Token": self.token}
+        )
+        self.assertEqual(status, 403)
+
+        status, _, _ = self._raw_request(
+            "POST",
+            "/api/shutdown",
+            body=b"{}",
+            headers={"Origin": "https://evil.example", "X-Session-Token": self.token},
+        )
+        self.assertEqual(status, 403)
+
+        status, _, _ = self._raw_request(
+            "GET",
+            "/api/status",
+            headers={"Sec-Fetch-Site": "cross-site", "X-Session-Token": self.token},
+        )
+        self.assertEqual(status, 403)
+
+        status, _, _ = self._raw_request("GET", "/../config.py")
+        self.assertEqual(status, 404)
+
+    def test_live_version_unchanged_and_active_provider_and_disconnected_excel(self):
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+        status, _, body = self._raw_request("GET", "/api/messages/live?since_version=3", headers=auth)
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["unchanged"])
+
+        status, _, body = self._raw_request(
+            "POST", "/api/providers/save",
+            body=json.dumps({"kind": "openai", "name": "OpenAI", "api_key": "sk-test", "model": "gpt-4o"}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(status, 200)
+        pid = json.loads(body)["provider"]["id"]
+        self.assertEqual(self.manager.settings.get("active_provider_id"), pid)
+
+        status, _, _ = self._raw_request(
+            "POST", "/api/settings/active-provider",
+            body=json.dumps({"provider_id": "non-existent"}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(status, 400)
+
+        status, _, body = self._raw_request(
+            "POST", "/api/report/excel",
+            body=json.dumps({"group_id": "room@chatroom", "date": "2026-09-17"}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("请先连接微信账号", json.loads(body)["message"])
+
+
 if __name__ == "__main__":
     unittest.main()

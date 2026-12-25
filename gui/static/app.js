@@ -214,6 +214,14 @@ async function refreshStatus() {
     if (!monitorError) state.monitorNotice = "";
     if (connected && !state.groups.length && !state.groupsLoading) {
       syncGroupsFromServer();
+    } else if (!connected && state.groups.length) {
+      state.groups = [];
+      state.liveMessages = [];
+      state.liveVersion = -1;
+      $("liveCount").textContent = "0";
+      toggleGroupDropdown(false);
+      renderGroups();
+      renderLiveFeed();
     }
     const resumableJob = state.status.active_summary_job_id || state.status.latest_summary_job_id;
     if (resumableJob && !state.jobId && resumableJob !== state.lastJobId) resumeActiveJob(resumableJob);
@@ -257,6 +265,7 @@ async function disconnectWechat() {
     state.groups = [];
     state.liveMessages = [];
     state.liveVersion = -1;
+    $("liveCount").textContent = "0";
     toggleGroupDropdown(false);
     renderGroups();
     renderLiveFeed();

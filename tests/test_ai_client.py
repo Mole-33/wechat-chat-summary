@@ -241,6 +241,57 @@ class TestCompatibleAIClient(unittest.TestCase):
             with self.assertRaisesRegex(APIClientError, "响应内容过大"):
                 client.chat("system", "user")
 
+    def test_settings_store_proxy_strips_embedded_credentials_and_backs_up_corrupt_secrets(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            store = SettingsStore(root / "settings.json", root / "secrets.bin")
+            store.set_proxy("http://alice:s3cr3t@127.0.0.1:7890")
+            raw_settings = (root / "settings.json").read_text("utf-8")
+            self.assertNotIn("s3cr3t", raw_settings)
+            self.assertEqual(store.proxy_config(), {
+                "proxy_url": "http://127.0.0.1:7890",
+                "proxy_username": "alice",
+                "proxy_password": "s3cr3t",
+            })
+
+            # Corrupt secrets.bin should trigger backup and refuse silent overwrite.
+            (root / "secrets.bin").write_bytes(b"corrupted-dpapi-blob")
+            corrupt_store = SettingsStore(root / "settings.json", root / "secrets.bin")
+            self.assertTrue(bool(corrupt_store.secrets_warning))
+            self.assertTrue((root / "secrets.bin.bak").exists())
+
+    def test_updater_verify_manifest_checks_ed25519_signature_and_repository(self):
+        import base64
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from core import updater
+
+        priv = Ed25519PrivateKey.generate()
+        pub_b64 = base64.b64encode(
+            priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        ).decode("ascii")
+        manifest = {
+            "repository": "Mole-33/wechat-chat-summary",
+            "version": "1.2",
+            "asset": {"url": "https://github.com/Mole-33/wechat-chat-summary/releases/download/v1.2/a.zip", "sha256": "0" * 64, "name": "a.zip"},
+        }
+        sig = base64.b64encode(priv.sign(updater._canonical(manifest))).decode("ascii")
+        signed = {**manifest, "signature": sig}
+
+        mgr = updater.UpdateManager()
+        with patch.object(updater, "PUBLIC_KEY_B64", pub_b64):
+            verified = mgr.verify_manifest(signed)
+            self.assertEqual(verified["version"], "1.2")
+
+            tampered = {**signed, "version": "9.9"}
+            with self.assertRaisesRegex(RuntimeError, "签名无效"):
+                mgr.verify_manifest(tampered)
+
+            wrong_repo = {**manifest, "repository": "Other/repo"}
+            wrong_sig = base64.b64encode(priv.sign(updater._canonical(wrong_repo))).decode("ascii")
+            with self.assertRaisesRegex(RuntimeError, "所属仓库不匹配"):
+                mgr.verify_manifest({**wrong_repo, "signature": wrong_sig})
+
 
 if __name__ == "__main__":
     unittest.main()
