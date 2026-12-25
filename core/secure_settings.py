@@ -315,6 +315,21 @@ class SettingsStore:
             self._settings[key] = value
             self._save_settings()
 
+    def update(self, values: Dict[str, Any]) -> None:
+        """Atomically persist multiple non-secret settings in a single write."""
+        with self._lock:
+            self._settings.update(values)
+            self._save_settings()
+
+    def proxy_config(self) -> Dict[str, str]:
+        """Thread-safe snapshot of proxy settings including the DPAPI-decrypted password."""
+        with self._lock:
+            return {
+                "proxy_url": str(self._settings.get("proxy_url") or ""),
+                "proxy_username": str(self._settings.get("proxy_username") or ""),
+                "proxy_password": str(self._secrets.get("proxy_password") or ""),
+            }
+
     def public_settings(self) -> Dict[str, Any]:
         with self._lock:
             return {
@@ -370,13 +385,18 @@ class SettingsStore:
 
             providers = list(self._settings.get("providers", []))
             existing_profile = next((item for item in providers if item.get("id") == profile_id), {})
+            raw_timeout = payload.get("timeout_seconds", existing_profile.get("timeout_seconds", 180))
+            try:
+                parsed_timeout = int(raw_timeout) if raw_timeout not in (None, "") else 180
+            except (TypeError, ValueError):
+                parsed_timeout = int(existing_profile.get("timeout_seconds", 180) or 180)
             profile: Dict[str, Any] = {
                 "id": profile_id,
                 "kind": kind,
                 "name": str(payload.get("name") or default["name"]).strip(),
                 "base_url": str(submitted_base_url or default["base_url"]).strip().rstrip("/"),
                 "model": str(payload.get("model") or "").strip(),
-                "timeout_seconds": max(10, min(int(payload.get("timeout_seconds", existing_profile.get("timeout_seconds", 180))), 600)),
+                "timeout_seconds": max(10, min(parsed_timeout, 600)),
             }
             for opt_key in _OPTIONAL_PROVIDER_KEYS:
                 if opt_key in payload:

@@ -16,16 +16,19 @@ from core.models import ChatMessage, GroupDailySummary
 
 MAX_COL_WIDTH = 60
 MIN_COL_WIDTH = 12
+MAX_EXCEL_CELL_CHARS = 32_767
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
 def _sanitize_excel_text(value: object, *, allow_dash_placeholder: bool = False) -> str:
-    """Remove illegal XML control characters and neutralize Excel formula injection."""
+    """Remove illegal XML control characters, neutralize Excel formulas, and enforce cell char limit."""
     text = ILLEGAL_CHARACTERS_RE.sub("", "" if value is None else str(value))
     if allow_dash_placeholder and text == "-":
         return text
     if text and text[0] in _FORMULA_PREFIXES:
-        return "'" + text
+        text = "'" + text
+    if len(text) > MAX_EXCEL_CELL_CHARS:
+        text = text[: MAX_EXCEL_CELL_CHARS - 1] + "…"
     return text
 
 
@@ -194,7 +197,8 @@ class ReportGenerator:
 
         headers1 = ["名次", "群员昵称", "发言条数", "条数占比", "总发言字数", "首条发言时间", "最后发言时间"]
         ws1.append(headers1)
-        header_row = 6
+        header_row = ws1.max_row
+        ws1.freeze_panes = f"A{header_row + 1}"
         for col_idx in range(1, len(headers1) + 1):
             cell = ws1.cell(row=header_row, column=col_idx)
             cell.font = header_font
@@ -232,6 +236,7 @@ class ReportGenerator:
         # Sheet 2: 24小时时段分布
         ws2 = wb.create_sheet(title="24小时时段分布")
         ws2.views.sheetView[0].showGridLines = True
+        ws2.freeze_panes = "A2"
         headers2 = ["时段", "消息条数", "全天占比"]
         ws2.append(headers2)
         for col_idx in range(1, len(headers2) + 1):
@@ -260,6 +265,7 @@ class ReportGenerator:
         if messages:
             ws3 = wb.create_sheet(title="全天消息明细")
             ws3.views.sheetView[0].showGridLines = True
+            ws3.freeze_panes = "A2"
             headers3 = ["序号", "发送时间", "群员昵称", "消息类型", "消息内容", "字数"]
             ws3.append(headers3)
             for col_idx in range(1, len(headers3) + 1):
@@ -290,7 +296,7 @@ class ReportGenerator:
                     c.font = regular_font
                     c.border = thin_border
 
-        # 自动调整各列宽度（跳过合并单元格并限制最大宽度）
+        # 自动调整各列宽度（跳过合并单元格、达到上限即提前终止以加速大表导出）
         for ws in wb.worksheets:
             merged_coords = {
                 coord for rng in ws.merged_cells.ranges for coord in rng.cells
@@ -303,10 +309,14 @@ class ReportGenerator:
                     if (cell.row, cell.column) in merged_coords:
                         continue
                     val_str = str(cell.value or "")
-                    first_line = val_str.splitlines()[0] if val_str else ""
+                    if not val_str:
+                        continue
+                    first_line = val_str.splitlines()[0]
                     w = sum(2 if ord(ch) > 127 else 1 for ch in first_line[:MAX_COL_WIDTH])
                     if w > max_len:
                         max_len = w
+                        if max_len >= MAX_COL_WIDTH:
+                            break
                 ws.column_dimensions[col_letter].width = min(max(max_len + 3, MIN_COL_WIDTH), MAX_COL_WIDTH)
 
         wb.save(output_path)

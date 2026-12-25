@@ -472,6 +472,106 @@ class TestGUIServer(unittest.TestCase):
         self.assertIn("尚未读取微信消息", job["message"])
         self.assertIn("API key 无效", job["errors"]["room@chatroom"])
 
+    def test_cancel_summary_job_marks_active_job_cancelled(self):
+        manager = GUIStateManager.__new__(GUIStateManager)
+        manager.reader = SimpleNamespace(connected=True)
+        manager.groups = {"room@chatroom": {"id": "room@chatroom", "name": "测试群"}}
+        manager.settings = SimpleNamespace(get=lambda _key, default=None: default)
+        manager.summary_jobs = {}
+        manager._client = lambda _provider_id, require_model=False: object()
+
+        with patch("gui.server.threading.Thread") as thread_cls, patch("gui.server.notify"):
+            job_id = manager.start_summary_job(
+                ["room@chatroom"],
+                datetime(2026, 9, 17, 0, 0),
+                datetime(2026, 9, 17, 13, 0),
+                "provider-id",
+            )
+            cancel_resp = manager.cancel_summary_job(job_id)
+            self.assertTrue(cancel_resp["success"])
+            thread_cls.call_args.kwargs["target"]()
+
+        job = manager.summary_jobs[job_id]
+        self.assertEqual(job["status"], "cancelled")
+        self.assertEqual(manager.active_summary_job_id(), "")
+
+    def test_summary_json_identifies_self_by_member_key_with_group_nickname(self):
+        import hashlib
+        from core.models import GroupDailySummary, MemberDailyStat
+        from gui.server import _summary_json
+
+        summary = GroupDailySummary(
+            group_name="测试群",
+            date_str="2026-09-17",
+            total_messages=2,
+            total_members_spoke=2,
+            total_words=10,
+            member_stats=[
+                MemberDailyStat(
+                    nickname="群内马甲",
+                    member_key=hashlib.sha256(b"id:wxid_me").hexdigest(),
+                    message_count=1,
+                    total_words=5,
+                    ratio=0.5,
+                    rank=1,
+                ),
+                MemberDailyStat(
+                    nickname="账号原名",
+                    member_key=hashlib.sha256(b"id:wxid_other").hexdigest(),
+                    message_count=1,
+                    total_words=5,
+                    ratio=0.5,
+                    rank=2,
+                ),
+            ],
+        )
+        rendered = _summary_json(summary, self_nickname="账号原名", self_wxid="wxid_me")
+        self.assertTrue(rendered["leaderboard"][0]["is_self"])
+        self.assertFalse(rendered["leaderboard"][1]["is_self"])
+
+    def test_scheduler_tick_fires_within_grace_window_and_skips_future_backfill(self):
+        manager = GUIStateManager.__new__(GUIStateManager)
+        meta = {}
+        values = {
+            "schedule_enabled": True,
+            "daily_summary_time": "23:30",
+            "active_provider_id": "provider-1",
+            "selected_groups": [
+                {"id": "past@chatroom", "name": "过去群"},
+                {"id": "future@chatroom", "name": "未来群"},
+            ],
+            "first_backfill": {
+                "past@chatroom": "2026-09-17T00:00",
+                "future@chatroom": "2026-09-18T00:00",
+            },
+        }
+        manager.reader = SimpleNamespace(connected=True)
+        manager.settings = SimpleNamespace(get=lambda key, default=None: values.get(key, default))
+        manager.storage = SimpleNamespace(
+            get_meta=lambda key, default=None: meta.get(key, default),
+            set_meta=lambda key, val: meta.__setitem__(key, val),
+        )
+        manager.should_exit = False
+        manager.active_summary_job_id = lambda: ""
+        manager.get_summary_job = lambda _jid: {"status": "completed"}
+        started = []
+        manager.start_summary_job = lambda gids, start, end, pid, automatic=False: (
+            started.append((gids, start, end, pid, automatic)) or "job-1"
+        )
+
+        class FakeDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 9, 17, 23, 34, 0)
+
+        with patch("gui.server.datetime", FakeDateTime), patch("gui.server.threading.Thread") as thread_cls:
+            manager._scheduler_tick()
+            thread_cls.call_args.kwargs["target"]()
+
+        self.assertEqual(meta.get("schedule_last_fired_day"), "2026-09-17")
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0][0], ["past@chatroom"])
+
 
 if __name__ == "__main__":
     unittest.main()

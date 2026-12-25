@@ -2,11 +2,14 @@ const $ = (id) => document.getElementById(id);
 const state = {
   settings: {},
   groups: [],
+  groupsLoading: false,
   selected: new Set(),
   providers: [],
   jobId: "",
   lastJobId: "",
   jobPollFailures: 0,
+  liveVersion: -1,
+  liveMessages: [],
   status: {},
   startupNotice: "",
   monitorNotice: "",
@@ -133,10 +136,34 @@ async function loadSettings() {
   $("scheduleTime").value = state.settings.daily_summary_time || "23:30";
   $("proxyUrl").value = state.settings.proxy_url || "";
   $("proxyUsername").value = state.settings.proxy_username || "";
+  const savedBackfill = state.settings.first_backfill || {};
+  const firstSelected = (state.settings.selected_groups || []).find((g) => savedBackfill[g.id]);
+  if (firstSelected && savedBackfill[firstSelected.id]) {
+    $("firstBackfill").value = savedBackfill[firstSelected.id].slice(0, 16);
+  }
   if (state.settings.secrets_warning) {
     toast(state.settings.secrets_warning, "error");
   }
   renderProviders();
+}
+
+async function syncGroupsFromServer() {
+  if (state.groupsLoading) return;
+  state.groupsLoading = true;
+  try {
+    const data = await api("/api/groups");
+    state.groups = data.groups || [];
+    const savedSelected = state.status.selected_groups || state.settings.selected_groups || [];
+    if (!state.selected.size && savedSelected.length) {
+      state.selected = new Set(savedSelected.map((g) => g.id));
+    }
+    renderGroups();
+    if ($("statsGroup").value) await refreshStats();
+    if (state.status.is_monitoring) await loadLive(true);
+  } catch (_) {
+  } finally {
+    state.groupsLoading = false;
+  }
 }
 
 async function refreshStatus() {
@@ -161,6 +188,7 @@ async function refreshStatus() {
       : "未检测到微信";
     $("accountState").className = `badge ${connected ? "badge-green" : "badge-gray"}`;
     $("accountState").textContent = connected ? "已连接" : "未连接";
+    if ($("btnDisconnect")) $("btnDisconnect").classList.toggle("hidden", !connected);
     const monitorError = state.status.monitor_error || "";
     $("monitorBadge").className = `badge ${
       monitorError ? "badge-red" : state.status.is_monitoring ? "badge-green" : "badge-gray"
@@ -180,6 +208,9 @@ async function refreshStatus() {
       toast(monitorError, "error");
     }
     if (!monitorError) state.monitorNotice = "";
+    if (connected && !state.groups.length && !state.groupsLoading) {
+      syncGroupsFromServer();
+    }
     const resumableJob = state.status.active_summary_job_id || state.status.latest_summary_job_id;
     if (resumableJob && !state.jobId && resumableJob !== state.lastJobId) resumeActiveJob(resumableJob);
   } catch (_) {}
@@ -194,8 +225,10 @@ async function connectWechat() {
   try {
     const data = await api("/api/wechat/connect", { method: "POST", body: JSON.stringify({ account }) });
     state.groups = data.groups || [];
+    state.liveVersion = -1;
     renderGroups();
     await refreshStatus();
+    if ($("statsGroup").value) await refreshStats();
     toast(`已连接 ${data.account.nickname || data.account.wxid || data.account.account || "当前账号"}`, "success");
   } catch (e) {
     toast(e.message, "error");
@@ -209,6 +242,26 @@ async function connectWechat() {
   } finally {
     btn.disabled = false;
     btn.textContent = "授权并连接本地数据库";
+  }
+}
+
+async function disconnectWechat() {
+  const btn = $("btnDisconnect");
+  if (btn) btn.disabled = true;
+  try {
+    await api("/api/wechat/disconnect", { method: "POST", body: "{}" });
+    state.groups = [];
+    state.liveMessages = [];
+    state.liveVersion = -1;
+    toggleGroupDropdown(false);
+    renderGroups();
+    renderLiveFeed();
+    await refreshStatus();
+    toast("已断开微信连接并清理临时解密副本", "success");
+  } catch (e) {
+    toast(e.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -254,7 +307,7 @@ function positionGroupDropdown() {
   const dropUp = below < 260 && above > below;
   const available = dropUp ? above : below;
   select.classList.toggle("drop-up", dropUp);
-  panel.style.setProperty("--group-picker-height", `${Math.max(96, Math.min(210, available - 68))}px`);
+  panel.style.setProperty("--group-picker-height", `${Math.max(96, Math.min(210, available - 106))}px`);
 }
 
 function toggleGroupDropdown(force) {
@@ -278,15 +331,20 @@ function toggleGroupDropdown(force) {
 }
 
 function updateGroupCount() {
+  const chosen = selectedGroups();
   $("groupCount").textContent = `${state.selected.size} 个`;
   const button = $("groupToggle");
   const text = $("groupToggleText");
   button.disabled = !state.groups.length;
-  text.textContent = !state.groups.length
-    ? "请先连接微信"
-    : state.selected.size
-    ? `已选择 ${state.selected.size} 个群聊`
-    : "点击选择群聊";
+  if (!state.groups.length) {
+    text.textContent = "请先连接微信";
+  } else if (!state.selected.size) {
+    text.textContent = "点击选择群聊";
+  } else if (chosen.length && chosen.length <= 2) {
+    text.textContent = chosen.map((g) => g.name).join("、");
+  } else {
+    text.textContent = `已选择 ${state.selected.size} 个群聊`;
+  }
 }
 
 function selectedGroups() {
@@ -312,6 +370,7 @@ async function saveGroups() {
     refreshGroupSelects();
     toggleGroupDropdown(false);
     toast("群聊选择已保存", "success");
+    if ($("statsGroup").value) await refreshStats();
   } catch (e) {
     toast(e.message, "error");
   } finally {
@@ -332,28 +391,51 @@ async function toggleMonitor() {
   }
 }
 
+function renderLiveFeed() {
+  const list = state.liveMessages || [];
+  const q = ($("liveFilter")?.value || "").trim().toLowerCase();
+  const filtered = q
+    ? list.filter((m) =>
+        `${m.sender || ""} ${m.group || ""} ${m.content || ""}`.toLowerCase().includes(q)
+      )
+    : list;
+  $("liveBadge").textContent = q ? `${filtered.length}/${list.length} 条` : `${list.length} 条`;
+  const box = $("liveFeed");
+  box.innerHTML = "";
+  if (!filtered.length) {
+    box.innerHTML = `<div class="empty-state compact">${q ? "没有匹配的实时消息" : "暂无新文字消息"}</div>`;
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  filtered.forEach((m) => {
+    const el = document.createElement("div");
+    el.className = `live-item${m.is_self ? " is-self" : ""}`;
+    el.innerHTML = `<header><strong>${escapeHtml(m.sender)} · ${escapeHtml(m.group)}</strong><time>${escapeHtml(
+      m.time
+    )}</time></header><p>${escapeHtml(m.content)}</p>`;
+    frag.appendChild(el);
+  });
+  box.appendChild(frag);
+}
+
 async function loadLive(force = false) {
   if (state.sessionExpired || document.visibilityState === "hidden") return;
   if (!force && !state.status.is_monitoring) return;
   try {
-    const data = await api("/api/messages/live");
-    const list = data.messages || [];
-    $("liveCount").textContent = fmt(list.length);
-    $("liveBadge").textContent = `${list.length} 条`;
-    const box = $("liveFeed");
-    box.innerHTML = "";
-    if (!list.length) {
-      box.innerHTML = '<div class="empty-state compact">暂无新文字消息</div>';
+    const query = !force && state.liveVersion >= 0 ? `?since_version=${state.liveVersion}` : "";
+    const data = await api(`/api/messages/live${query}`);
+    if (typeof data.version === "number") state.liveVersion = data.version;
+    if (data.unchanged) {
+      if (typeof data.count === "number") {
+        $("liveCount").textContent = fmt(data.count);
+      }
       return;
     }
-    list.forEach((m) => {
-      const el = document.createElement("div");
-      el.className = "live-item";
-      el.innerHTML = `<header><strong>${escapeHtml(m.sender)} · ${escapeHtml(m.group)}</strong><time>${escapeHtml(
-        m.time
-      )}</time></header><p>${escapeHtml(m.content)}</p>`;
-      box.appendChild(el);
-    });
+    const list = data.messages || [];
+    state.liveMessages = list;
+    const totalCount = typeof data.count === "number" ? data.count : list.length;
+    $("liveCount").textContent = fmt(totalCount);
+    renderLiveFeed();
   } catch (_) {}
 }
 
@@ -389,9 +471,10 @@ function renderStats(s) {
     const rank = Number(m.rank) || 0;
     const ratio = Math.max(0, Math.min(Number(m.ratio) || 0, 100));
     const tr = document.createElement("tr");
+    const selfTag = m.is_self ? '<span class="self-tag">我</span>' : "";
     tr.innerHTML = `<td><span class="rank ${rank <= 3 ? "top" : ""}">${rank}</span></td><td><strong>${escapeHtml(
       m.nickname
-    )}</strong></td><td>${fmt(m.count)}</td><td><div class="ratio-wrap"><span class="ratio-line"><i style="width:${ratio}%"></i></span>${ratio}%</div></td><td>${fmt(
+    )}</strong>${selfTag}</td><td>${fmt(m.count)}</td><td><div class="ratio-wrap"><span class="ratio-line"><i style="width:${ratio}%"></i></span>${ratio}%</div></td><td>${fmt(
       m.words
     )}</td><td>${escapeHtml(m.first_time || "--")}</td>`;
     body.appendChild(tr);
@@ -421,6 +504,8 @@ function renderStats(s) {
 function renderProviders() {
   const summary = $("summaryProvider");
   const profiles = $("providerProfile");
+  const prevSummaryValue = summary.value;
+  const prevProfileValue = profiles.value;
   summary.innerHTML = '<option value="">请选择平台</option>';
   profiles.innerHTML = '<option value="">新建配置</option>';
   state.providers.forEach((p) => {
@@ -437,8 +522,15 @@ function renderProviders() {
     summary.add(new Option(label, p.id));
     profiles.add(new Option(label, p.id));
   });
-  const active = state.settings.active_provider_id || "";
-  summary.value = active;
+  const providerIds = new Set(state.providers.map((p) => p.id));
+  const preferred =
+    (prevSummaryValue && providerIds.has(prevSummaryValue) && prevSummaryValue) ||
+    (state.settings.active_provider_id && providerIds.has(state.settings.active_provider_id) && state.settings.active_provider_id) ||
+    (state.providers.length === 1 ? state.providers[0].id : "");
+  summary.value = preferred;
+  if (prevProfileValue && providerIds.has(prevProfileValue)) {
+    profiles.value = prevProfileValue;
+  }
   const kinds = $("providerKind");
   if (!kinds.options.length) {
     Object.entries(providerDefaults).forEach(([id, v]) => kinds.add(new Option(v[0], id)));
@@ -565,10 +657,56 @@ async function saveProxy() {
   }
 }
 
+function setSummaryRunningUI(running) {
+  $("btnRunSummary").disabled = running;
+  const cancelBtn = $("btnCancelSummary");
+  if (cancelBtn) {
+    cancelBtn.classList.toggle("hidden", !running);
+    cancelBtn.disabled = false;
+  }
+}
+
+function applySummaryPreset(preset) {
+  const now = new Date();
+  let start = new Date(now);
+  let end = new Date(now);
+  if (preset === "today") {
+    start.setHours(0, 0, 0, 0);
+  } else if (preset === "yesterday") {
+    start.setDate(start.getDate() - 1);
+    start.setHours(0, 0, 0, 0);
+    end = new Date(start);
+    end.setHours(23, 59, 0, 0);
+  } else if (preset === "last24h") {
+    start = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+  } else if (preset === "last7d") {
+    start = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+    start.setHours(0, 0, 0, 0);
+  }
+  $("summaryStart").value = inputTime(start);
+  $("summaryEnd").value = inputTime(end);
+}
+
+async function cancelSummary() {
+  if (!state.jobId) return;
+  const btn = $("btnCancelSummary");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("/api/summary/cancel", {
+      method: "POST",
+      body: JSON.stringify({ id: state.jobId }),
+    });
+    toast(res.message || "已请求取消总结", "success");
+  } catch (e) {
+    toast(e.message, "error");
+    if (btn) btn.disabled = false;
+  }
+}
+
 function resumeActiveJob(jobId) {
   state.jobId = jobId;
   state.jobPollFailures = 0;
-  $("btnRunSummary").disabled = true;
+  setSummaryRunningUI(true);
   $("btnRunSummary").textContent = "总结进行中";
   $("jobProgress").classList.remove("hidden");
   $("summaryStatus").textContent = "正在恢复";
@@ -601,7 +739,7 @@ async function runSummary() {
   if (!start || !end) return toast("请选择开始和结束时间", "error");
 
   const btn = $("btnRunSummary");
-  btn.disabled = true;
+  setSummaryRunningUI(true);
   btn.textContent = "正在启动…";
   $("jobProgress").classList.remove("hidden");
   $("progressText").textContent = "正在创建总结任务";
@@ -621,7 +759,7 @@ async function runSummary() {
   } catch (e) {
     $("summaryStatus").textContent = "启动失败";
     $("progressText").textContent = e.message;
-    btn.disabled = false;
+    setSummaryRunningUI(false);
     btn.textContent = "立即开始总结";
     toast(e.message, "error");
   }
@@ -637,13 +775,17 @@ async function pollJob() {
     $("progressText").textContent = job.message;
     $("progressPercent").textContent = `${job.progress}%`;
     $("progressBar").style.width = `${job.progress}%`;
-    const labels = { queued: "准备中", running: "总结中", completed: "已完成", failed: "失败" };
+    const labels = { queued: "准备中", running: "总结中", completed: "已完成", failed: "失败", cancelled: "已取消" };
     $("summaryStatus").textContent = labels[job.status] || "处理中";
-    if (["completed", "failed"].includes(job.status)) {
-      renderSummaryResults(job);
+    if (["completed", "failed", "cancelled"].includes(job.status)) {
+      if (job.status === "cancelled" && !Object.keys(job.results || {}).length) {
+        $("summaryResults").innerHTML = '<div class="empty-state"><span>⏹</span><p>总结任务已取消</p></div>';
+      } else {
+        renderSummaryResults(job);
+      }
       state.lastJobId = jobId;
       state.jobId = "";
-      $("btnRunSummary").disabled = false;
+      setSummaryRunningUI(false);
       $("btnRunSummary").textContent = "再次开始总结";
       return;
     }
@@ -659,7 +801,7 @@ async function pollJob() {
     state.jobId = "";
     $("summaryStatus").textContent = "查询失败";
     toast(e.message, "error");
-    $("btnRunSummary").disabled = false;
+    setSummaryRunningUI(false);
     $("btnRunSummary").textContent = "重新开始总结";
   }
 }
@@ -769,12 +911,37 @@ async function saveSchedule() {
 function bind() {
   $("btnReloadAccounts").onclick = loadAccounts;
   $("btnConnect").onclick = connectWechat;
+  if ($("btnDisconnect")) $("btnDisconnect").onclick = disconnectWechat;
+  if ($("liveFilter")) $("liveFilter").oninput = debounce(renderLiveFeed, 120);
   $("groupToggle").onclick = () => toggleGroupDropdown();
   $("groupSearch").oninput = debounce(renderGroups, 120);
+  if ($("btnSelectAllGroups")) $("btnSelectAllGroups").onclick = () => {
+    const q = $("groupSearch").value.trim().toLowerCase();
+    state.groups.filter((g) => g.name.toLowerCase().includes(q)).forEach((g) => state.selected.add(g.id));
+    renderGroups();
+  };
+  if ($("btnClearGroups")) $("btnClearGroups").onclick = () => {
+    state.selected.clear();
+    renderGroups();
+  };
   $("btnSaveGroups").onclick = saveGroups;
   $("btnMonitor").onclick = toggleMonitor;
   $("btnRefreshStats").onclick = refreshStats;
+  $("statsGroup").onchange = refreshStats;
+  $("statsDate").onchange = refreshStats;
+  $("summaryProvider").onchange = (e) => {
+    const providerId = e.target.value;
+    state.settings.active_provider_id = providerId;
+    api("/api/settings/active-provider", {
+      method: "POST",
+      body: JSON.stringify({ provider_id: providerId }),
+    }).catch(() => {});
+  };
+  document.querySelectorAll("[data-preset]").forEach((btn) => {
+    btn.onclick = () => applySummaryPreset(btn.dataset.preset);
+  });
   $("btnRunSummary").onclick = runSummary;
+  if ($("btnCancelSummary")) $("btnCancelSummary").onclick = cancelSummary;
   $("btnSaveSchedule").onclick = saveSchedule;
   document.addEventListener("click", (event) => {
     if (!$("groupSelect").contains(event.target)) toggleGroupDropdown(false);
@@ -866,9 +1033,7 @@ async function init() {
   await loadAccounts();
   await refreshStatus();
   if (state.status.connected) {
-    const data = await api("/api/groups");
-    state.groups = data.groups || [];
-    renderGroups();
+    await syncGroupsFromServer();
   }
   state.timers.push(setInterval(refreshStatus, 5000));
   state.timers.push(setInterval(loadLive, 2000));

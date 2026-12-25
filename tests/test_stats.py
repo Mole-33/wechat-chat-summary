@@ -146,6 +146,47 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertEqual(result["core_summary"], "正确结果")
         self.assertEqual(result["topics"], [])
 
+    def test_json_parser_tolerates_trailing_commentary(self):
+        from core.summarizer import _try_parse_json
+
+        parsed, ok = _try_parse_json('{"core_summary":"带尾注结果","topics":[]}\n\n注：以上为总结。')
+        self.assertTrue(ok)
+        self.assertEqual(parsed["core_summary"], "带尾注结果")
+
+    def test_oversized_single_message_is_split_within_limit(self):
+        huge = ChatMessage(datetime(2026, 9, 17, 9, 0), "测试群", "张三", "这是一段非常长的中文内容" * 120)
+        chunks = chunk_messages([huge], limit=300)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertLessEqual(estimate_tokens(chunk), 300)
+
+    def test_summarize_messages_can_be_cancelled(self):
+        import threading
+        from core.summarizer import SummaryCancelledError
+
+        class Client:
+            def chat(self, _system, _user):
+                raise AssertionError("已取消任务不应调用模型")
+
+        cancel_event = threading.Event()
+        cancel_event.set()
+        messages = self.messages()[:1]
+        with self.assertRaises(SummaryCancelledError):
+            summarize_messages(
+                Client(), "测试群", messages[0].timestamp, messages[0].timestamp,
+                messages, cancel_event=cancel_event,
+            )
+
+    def test_excel_sanitizer_guards_formulas_and_cell_length_limit(self):
+        from core.reporter import MAX_EXCEL_CELL_CHARS, _sanitize_excel_text
+
+        self.assertEqual(_sanitize_excel_text("=CMD()"), "'=CMD()")
+        self.assertEqual(_sanitize_excel_text("-", allow_dash_placeholder=True), "-")
+        huge = "A" * (MAX_EXCEL_CELL_CHARS + 500)
+        sanitized = _sanitize_excel_text(huge)
+        self.assertEqual(len(sanitized), MAX_EXCEL_CELL_CHARS)
+        self.assertTrue(sanitized.endswith("…"))
+
     def test_api_key_is_dpapi_encrypted(self):
         settings = SettingsStore(Path(self.tmp.name) / "settings.json", Path(self.tmp.name) / "secrets.bin")
         profile = settings.upsert_provider({

@@ -821,6 +821,63 @@ class RangeQueryTests(unittest.TestCase):
         })
         self.assertEqual(message.sender_nickname, "未知成员")
 
+    def test_self_info_is_cached_across_multiple_outgoing_messages(self):
+        class FakeDB:
+            wxid = "wxid_self"
+
+            def __init__(self):
+                self.self_info_calls = 0
+
+            def get_group_members(self, _group_id):
+                return []
+
+            def get_self_info(self):
+                self.self_info_calls += 1
+                return {"username": "wxid_self", "nick_name": "缓存昵称"}
+
+        reader = WeChat4Reader()
+        reader.db = FakeDB()
+        for seq in range(1, 6):
+            msg = reader._convert("room@chatroom", "群", {
+                "local_id": seq, "sort_seq": seq, "type": "文本", "sender_id": 3,
+                "sender_username": "", "create_time": 1789574400 + seq, "content": f"消息{seq}",
+            })
+            self.assertEqual(msg.sender_nickname, "缓存昵称")
+        self.assertEqual(reader.db.self_info_calls, 1)
+
+    def test_get_groups_chunks_large_member_sets_without_sql_limit_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "contact.db")
+            conn = sqlite3.connect(path)
+            conn.executescript(
+                "CREATE TABLE chat_room(id INTEGER, username TEXT, owner TEXT, ext_buffer BLOB);"
+                "CREATE TABLE chatroom_member(room_id INTEGER, member_id INTEGER);"
+                "CREATE TABLE contact(id INTEGER, username TEXT, nick_name TEXT, remark TEXT);"
+            )
+            conn.execute("INSERT INTO chat_room VALUES(1, 'big@chatroom', 'wxid_1', NULL)")
+            conn.execute("INSERT INTO contact VALUES(10000, 'big@chatroom', '大群', '')")
+            contacts = [(i, f"wxid_{i}", f"成员{i}", "") for i in range(1, 1101)]
+            links = [(1, i) for i in range(1, 1101)]
+            conn.executemany("INSERT INTO contact VALUES(?,?,?,?)", contacts)
+            conn.executemany("INSERT INTO chatroom_member VALUES(?,?)", links)
+            conn.commit()
+            conn.close()
+
+            db = WeChatDB.__new__(WeChatDB)
+            db._db_files = []
+
+            def contact_conn():
+                current = sqlite3.connect(path)
+                current.row_factory = sqlite3.Row
+                return current
+
+            db._contact_conn = contact_conn
+            groups = db.get_groups()
+
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["member_count"], 1100)
+        self.assertEqual(len(groups[0]["members"]), 1100)
+
 
 if __name__ == "__main__":
     unittest.main()

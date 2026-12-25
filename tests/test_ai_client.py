@@ -174,6 +174,38 @@ class TestCompatibleAIClient(unittest.TestCase):
             self.assertEqual(restored["api_key"], "sk-accidentally-pasted-here")
             self.assertNotIn("sk-accidentally-pasted-here", (root / "settings.json").read_text("utf-8"))
 
+    def test_chat_supports_content_block_list(self):
+        client = CompatibleAIClient({
+            "base_url": "https://api.example/v1", "api_key": "test", "model": "model-a",
+        })
+        payload = {"choices": [{"message": {"content": [{"type": "text", "text": '{"core_summary":"ok"}'}]}}]}
+        with patch.object(client.opener, "open", return_value=_Response(payload)):
+            result = client.chat("system", "user")
+        self.assertEqual(result["content"], '{"core_summary":"ok"}')
+
+    def test_chat_cancellation_aborts_immediately(self):
+        import threading
+        from core.ai_client import APIClientCancelledError
+
+        client = CompatibleAIClient({
+            "base_url": "https://api.example/v1", "api_key": "test", "model": "model-a",
+        })
+        cancel_event = threading.Event()
+        cancel_event.set()
+        with patch.object(client.opener, "open") as opened:
+            with self.assertRaises(APIClientCancelledError):
+                client.chat("system", "user", cancel_event=cancel_event)
+        opened.assert_not_called()
+
+    def test_updater_redirect_handler_rejects_untrusted_host(self):
+        import urllib.request
+        from core.updater import _AllowedHostRedirectHandler
+
+        handler = _AllowedHostRedirectHandler()
+        req = urllib.request.Request("https://github.com/Mole-33/wechat-chat-summary/releases/download/v1.1/a.zip")
+        with self.assertRaisesRegex(ValueError, "白名单"):
+            handler.redirect_request(req, None, 302, "Found", Message(), "https://evil.example/a.zip")
+
 
 if __name__ == "__main__":
     unittest.main()

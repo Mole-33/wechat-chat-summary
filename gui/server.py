@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import hashlib
 import hmac
 import json
 import logging
@@ -16,7 +17,7 @@ import threading
 import time
 import urllib.parse
 import uuid
-from datetime import date, datetime, time as dt_time
+from datetime import date, datetime, time as dt_time, timedelta
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -29,7 +30,7 @@ from core.reporter import ReportGenerator
 from core.secure_settings import SettingsStore
 from core.stats_engine import StatsEngine
 from core.storage import StorageManager
-from core.summarizer import summarize_messages, summary_to_markdown
+from core.summarizer import SummaryCancelledError, summarize_messages, summary_to_markdown
 from core.updater import UpdateManager
 from listeners.wechat4_reader import WeChat4Reader
 
@@ -107,9 +108,14 @@ def _is_allowed_loopback_origin(origin: str, server_port: int) -> bool:
     return port == server_port
 
 
-def _summary_json(summary, self_nickname: str = "") -> Dict[str, Any]:
+def _summary_json(summary, self_nickname: str = "", self_wxid: str = "") -> Dict[str, Any]:
     if summary is None:
         return {}
+    self_member_key = (
+        hashlib.sha256(f"id:{self_wxid.strip()}".encode("utf-8")).hexdigest()
+        if str(self_wxid or "").strip()
+        else ""
+    )
     leaderboard = [
         {
             "rank": item.rank,
@@ -120,7 +126,10 @@ def _summary_json(summary, self_nickname: str = "") -> Dict[str, Any]:
             "avg_words": item.avg_words_per_msg,
             "first_time": item.first_msg_time or "",
             "last_time": item.last_msg_time or "",
-            "is_self": bool(self_nickname and item.nickname == self_nickname),
+            "is_self": bool(
+                (self_member_key and item.member_key == self_member_key)
+                or (not self_member_key and self_nickname and item.nickname == self_nickname)
+            ),
         }
         for item in summary.member_stats
     ]
@@ -147,6 +156,7 @@ class GUIStateManager:
         self.account_info: Dict[str, Any] = {}
         self.groups: Dict[str, Dict[str, Any]] = {}
         self.live_messages: List[Dict[str, Any]] = []
+        self.live_version = 0
         self.monitor_watermarks: Dict[str, int] = {}
         self.monitor_failures: Dict[str, int] = {}
         self.monitor_retry_after: Dict[str, float] = {}
@@ -158,13 +168,15 @@ class GUIStateManager:
         self._startup_restore_started = False
         self._startup_restore_thread: Optional[threading.Thread] = None
         self._stop_monitor = threading.Event()
+        self._stop_scheduler = threading.Event()
         self._monitor_thread: Optional[threading.Thread] = None
         self._lock = threading.RLock()
         self._db_lock = threading.RLock()
         self.summary_jobs: Dict[str, Dict[str, Any]] = {}
+        self._summary_cancel_events: Dict[str, threading.Event] = {}
         self._summary_job_lock = threading.RLock()
         self._current_summary_job_id = ""
-        self.updater = UpdateManager(proxy_provider=lambda: {"proxy_url": self.settings.get("proxy_url", ""), "proxy_username": self.settings.get("proxy_username", ""), "proxy_password": getattr(self.settings, "_secrets", {}).get("proxy_password", "")})
+        self.updater = UpdateManager(proxy_provider=self.settings.proxy_config)
         self._scheduler_thread: Optional[threading.Thread] = None
         if start_scheduler:
             self.ensure_scheduler_started()
@@ -200,6 +212,8 @@ class GUIStateManager:
     def _ensure_summary_job_state(self) -> None:
         if not hasattr(self, "summary_jobs"):
             self.summary_jobs = {}
+        if not hasattr(self, "_summary_cancel_events"):
+            self._summary_cancel_events = {}
         if not hasattr(self, "_summary_job_lock"):
             self._summary_job_lock = threading.RLock()
         if not hasattr(self, "_current_summary_job_id"):
@@ -249,7 +263,23 @@ class GUIStateManager:
             or self.summary_jobs[job_id].get("created_at") or "",
         )
         while len(self.summary_jobs) >= keep and finished:
-            self.summary_jobs.pop(finished.pop(0), None)
+            removed_id = finished.pop(0)
+            self.summary_jobs.pop(removed_id, None)
+            self._summary_cancel_events.pop(removed_id, None)
+
+    def cancel_summary_job(self, job_id: str = "") -> Dict[str, Any]:
+        """Request cooperative cancellation of the active or specified summary job."""
+        self._ensure_summary_job_state()
+        with self._summary_job_lock:
+            target_id = str(job_id or "").strip() or self._current_summary_job_id
+            job = self.summary_jobs.get(target_id) if target_id else None
+            if not job or job.get("status") not in {"queued", "running"}:
+                return {"success": False, "message": "当前没有正在运行的总结任务"}
+            event = self._summary_cancel_events.get(target_id)
+            if event is not None:
+                event.set()
+            job["message"] = "正在取消总结任务…"
+            return {"success": True, "job_id": target_id, "message": "已发送取消请求"}
 
     def restore_saved_session_async(self) -> bool:
         """Reconnect the saved account and resume live reads once per launch."""
@@ -327,6 +357,7 @@ class GUIStateManager:
         self.groups = {}
         with self._lock:
             self.live_messages.clear()
+            self.live_version = getattr(self, "live_version", 0) + 1
 
     def select_groups(self, groups: List[Dict[str, str]]) -> None:
         clean = []
@@ -441,6 +472,7 @@ class GUIStateManager:
                     key=lambda item: item.get("timestamp", ""), reverse=True,
                 )
                 del self.live_messages[500:]
+                self.live_version = getattr(self, "live_version", 0) + 1
 
     def _monitor_loop(self, stop_event: Optional[threading.Event] = None) -> None:
         event = stop_event or self._stop_monitor
@@ -523,7 +555,11 @@ class GUIStateManager:
                 "total_members": 0, "total_words": 0, "peak_hour": None,
                 "peak_hour_count": 0, "leaderboard": [], "hourly_distribution": [0] * 24,
             }
-        return _summary_json(summary, self.account_info.get("nickname", ""))
+        return _summary_json(
+            summary,
+            self.account_info.get("nickname", ""),
+            self.account_info.get("wxid", ""),
+        )
 
     def _client(self, provider_id: str, require_model: bool = False) -> CompatibleAIClient:
         profile = self.settings.provider_with_secret(provider_id)
@@ -555,6 +591,7 @@ class GUIStateManager:
             raise ValueError("已有总结任务正在运行，请等待当前任务完成")
         client = self._client(provider_id, require_model=True)
         job_id = uuid.uuid4().hex
+        cancel_event = threading.Event()
         with self._summary_job_lock:
             if self.active_summary_job_id():
                 raise ValueError("已有总结任务正在运行，请等待当前任务完成")
@@ -565,12 +602,26 @@ class GUIStateManager:
                 "created_at": datetime.now().isoformat(timespec="seconds"),
                 "automatic": automatic,
             }
+            self._summary_cancel_events[job_id] = cancel_event
             self._current_summary_job_id = job_id
+
+        def is_cancelled() -> bool:
+            return cancel_event.is_set() or bool(getattr(self, "should_exit", False))
+
+        def mark_cancelled() -> None:
+            with self._summary_job_lock:
+                job = self.summary_jobs[job_id]
+                job["status"] = "cancelled"
+                job["message"] = "总结任务已取消"
+                job["finished_at"] = datetime.now().isoformat(timespec="seconds")
 
         def worker_body():
             job = self.summary_jobs[job_id]
             with self._summary_job_lock:
                 job["status"] = "running"
+            if is_cancelled():
+                mark_cancelled()
+                return
             provider_kind = getattr(client, "profile", {}).get("kind")
             if provider_kind in {"siliconflow", "minimax"}:
                 provider_name = "MiniMax" if provider_kind == "minimax" else "硅基流动"
@@ -591,6 +642,9 @@ class GUIStateManager:
                     return
             completed = 0
             for group_id in group_ids:
+                if is_cancelled():
+                    mark_cancelled()
+                    return
                 messages = []
                 try:
                     group = self._group(group_id)
@@ -601,6 +655,8 @@ class GUIStateManager:
                         job["message"] = f"正在读取【{group['name']}】聊天记录（{group_number}/{group_total} 群）"
 
                     def read_progress(percent, text):
+                        if is_cancelled():
+                            raise SummaryCancelledError("总结任务已取消")
                         group_base = completed / group_total
                         read_part = max(0, min(percent / 100, 1)) * 0.25 / group_total
                         with self._summary_job_lock:
@@ -611,6 +667,15 @@ class GUIStateManager:
                         messages = self.reader.read_range(
                             group_id, group["name"], start, end, progress=read_progress,
                         )
+                    engine = getattr(self, "engine", None)
+                    if engine is not None:
+                        messages = [
+                            m for m in messages
+                            if not engine.is_system_message(m.content, m.msg_type)
+                        ]
+                    if is_cancelled():
+                        mark_cancelled()
+                        return
                     with self._summary_job_lock:
                         job["progress"] = round((completed + 0.25) / group_total * 100)
                         job["message"] = f"【{group['name']}】已读取 {len(messages)} 条，准备调用 AI"
@@ -623,7 +688,10 @@ class GUIStateManager:
                             job["progress"] = round((group_base + group_part) * 100)
                             job["message"] = f"【{group['name']}】{text}（{group_number}/{group_total} 群）"
 
-                    result = summarize_messages(client, group["name"], start, end, messages, progress)
+                    result = summarize_messages(
+                        client, group["name"], start, end, messages, progress,
+                        cancel_event=cancel_event,
+                    )
                     with self._summary_job_lock:
                         job["results"][group_id] = {
                             "summary": result,
@@ -631,7 +699,13 @@ class GUIStateManager:
                         }
                     if automatic:
                         self.storage.set_meta(f"last_summary_success:{group_id}", end.isoformat())
+                except SummaryCancelledError:
+                    mark_cancelled()
+                    return
                 except Exception as exc:
+                    if is_cancelled():
+                        mark_cancelled()
+                        return
                     with self._summary_job_lock:
                         job["errors"][group_id] = str(exc)
                 finally:
@@ -667,13 +741,19 @@ class GUIStateManager:
                 with self._summary_job_lock:
                     if self._current_summary_job_id == job_id:
                         self._current_summary_job_id = ""
+                    self._summary_cancel_events.pop(job_id, None)
 
         threading.Thread(target=worker, daemon=True).start()
         return job_id
 
     def _scheduler_loop(self) -> None:
+        stop_event = getattr(self, "_stop_scheduler", None)
         while not self.should_exit:
-            time.sleep(15)
+            if stop_event is not None:
+                if stop_event.wait(15):
+                    break
+            else:
+                time.sleep(15)
             try:
                 self._scheduler_tick()
             except Exception:
@@ -683,7 +763,15 @@ class GUIStateManager:
         if not self.settings.get("schedule_enabled", False) or not self.reader.connected:
             return
         now = datetime.now()
-        if now.strftime("%H:%M") != self.settings.get("daily_summary_time", "23:30"):
+        schedule_time_str = str(self.settings.get("daily_summary_time", "23:30") or "23:30")
+        try:
+            sched_clock = datetime.strptime(schedule_time_str, "%H:%M").time()
+        except ValueError:
+            return
+        scheduled_dt = datetime.combine(now.date(), sched_clock)
+        # Allow a 10-minute grace window after the scheduled minute so brief sleep
+        # or event-loop jitter does not silently drop the entire day's summary.
+        if not (scheduled_dt <= now <= scheduled_dt + timedelta(minutes=10)):
             return
         marker = self.storage.get_meta("schedule_last_fired_day", "")
         if marker == now.strftime("%Y-%m-%d"):
@@ -697,7 +785,10 @@ class GUIStateManager:
             raw = self.storage.get_meta(f"last_summary_success:{group_id}") or first_backfill.get(group_id)
             if not raw:
                 continue
-            runnable.append((group_id, _parse_datetime(raw, "首次回溯时间")))
+            start_dt = _parse_datetime(raw, "首次回溯时间")
+            if start_dt >= now:
+                continue
+            runnable.append((group_id, start_dt))
         if not runnable or not provider_id:
             return
         self.storage.set_meta("schedule_last_fired_day", now.strftime("%Y-%m-%d"))
@@ -725,13 +816,21 @@ class GUIStateManager:
 
     def cleanup(self) -> None:
         self.should_exit = True
+        stop_scheduler = getattr(self, "_stop_scheduler", None)
+        if stop_scheduler is not None:
+            stop_scheduler.set()
         self.stop_monitoring()
+        self._ensure_summary_job_state()
+        with self._summary_job_lock:
+            for event in self._summary_cancel_events.values():
+                event.set()
+            self._summary_cancel_events.clear()
+            self.summary_jobs.clear()
+            self._current_summary_job_id = ""
         self.disconnect()
         with self._lock:
             self.live_messages.clear()
-        with self._summary_job_lock:
-            self.summary_jobs.clear()
-            self._current_summary_job_id = ""
+            self.live_version = getattr(self, "live_version", 0) + 1
 
 
 state = GUIStateManager(start_scheduler=False)
@@ -837,8 +936,12 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
         return parsed if isinstance(parsed, dict) else {}
 
     def _error(self, exc: Exception):
-        LOGGER.exception("本地接口处理失败：%s", self.path)
-        code = 400 if isinstance(exc, (ValueError, APIClientError)) else 500
+        if isinstance(exc, (ValueError, APIClientError)):
+            LOGGER.warning("本地接口请求被拒绝（%s）：%s", self.path, exc)
+            code = 400
+        else:
+            LOGGER.exception("本地接口处理失败：%s", self.path)
+            code = 500
         self._json({"success": False, "message": str(exc)}, code)
 
     def do_GET(self):
@@ -878,8 +981,20 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/settings":
                 return self._json(manager.settings.public_settings())
             if path == "/api/messages/live":
+                since_raw = query.get("since_version", [""])[0]
                 with manager._lock:
-                    return self._json({"messages": list(manager.live_messages[:200])})
+                    version = getattr(manager, "live_version", 0)
+                    if since_raw.isdigit() and int(since_raw) == version:
+                        return self._json({
+                            "unchanged": True,
+                            "version": version,
+                            "count": len(manager.live_messages),
+                        })
+                    return self._json({
+                        "messages": list(manager.live_messages[:200]),
+                        "version": version,
+                        "count": len(manager.live_messages),
+                    })
             if path == "/api/stats/today":
                 group_id = query.get("group_id", [""])[0]
                 day = query.get("date", [date.today().isoformat()])[0]
@@ -922,8 +1037,16 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             if file_path.exists() and file_path.is_file() and STATIC_DIR in file_path.parents:
                 content = file_path.read_bytes()
                 mime = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
+                content_type = (
+                    f"{mime}; charset=utf-8"
+                    if mime.startswith("text/") or mime in {
+                        "application/javascript", "application/x-javascript",
+                        "application/json", "image/svg+xml",
+                    }
+                    else mime
+                )
                 self.send_response(200)
-                self.send_header("Content-Type", f"{mime}; charset=utf-8")
+                self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(content)))
                 self.send_header("Cache-Control", "no-cache")
                 self._send_security_headers()
@@ -965,7 +1088,10 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/monitor/stop":
                 return self._json(manager.stop_monitoring())
             if path == "/api/providers/save":
-                return self._json({"success": True, "provider": manager.settings.upsert_provider(payload)})
+                provider = manager.settings.upsert_provider(payload)
+                if not manager.settings.get("active_provider_id"):
+                    manager.settings.set("active_provider_id", provider["id"])
+                return self._json({"success": True, "provider": provider})
             if path == "/api/providers/delete":
                 manager.settings.delete_provider(str(payload.get("id") or ""))
                 return self._json({"success": True})
@@ -999,20 +1125,43 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 end = _parse_datetime(payload.get("end"), "结束时间")
                 if end <= start:
                     raise ValueError("结束时间必须晚于开始时间")
+                provider_id = str(payload.get("provider_id") or "")
                 job_id = manager.start_summary_job(
                     payload.get("group_ids") or [], start, end,
-                    str(payload.get("provider_id") or ""), automatic=False,
+                    provider_id, automatic=False,
                 )
+                if provider_id and manager.settings.get("active_provider_id") != provider_id:
+                    known = {item.get("id") for item in manager.settings.list_providers()}
+                    if provider_id in known:
+                        manager.settings.set("active_provider_id", provider_id)
                 return self._json({"success": True, "job_id": job_id})
+            if path == "/api/summary/cancel":
+                return self._json(manager.cancel_summary_job(str(payload.get("id") or "")))
+            if path == "/api/settings/active-provider":
+                provider_id = str(payload.get("provider_id") or "").strip()
+                if provider_id:
+                    known = {item.get("id") for item in manager.settings.list_providers()}
+                    if provider_id not in known:
+                        raise ValueError("未找到指定的 AI 平台配置")
+                manager.settings.set("active_provider_id", provider_id)
+                return self._json({"success": True, "active_provider_id": provider_id})
             if path == "/api/settings/schedule":
                 value = str(payload.get("time") or "23:30")
                 datetime.strptime(value, "%H:%M")
-                manager.settings.set("daily_summary_time", value)
-                manager.settings.set("schedule_enabled", bool(payload.get("enabled")))
-                manager.settings.set("active_provider_id", str(payload.get("provider_id") or ""))
-                manager.settings.set("first_backfill", payload.get("first_backfill") or {})
+                merged_backfill = dict(manager.settings.get("first_backfill", {}) or {})
+                submitted_backfill = payload.get("first_backfill") or {}
+                if isinstance(submitted_backfill, dict):
+                    merged_backfill.update(submitted_backfill)
+                manager.settings.update({
+                    "daily_summary_time": value,
+                    "schedule_enabled": bool(payload.get("enabled")),
+                    "active_provider_id": str(payload.get("provider_id") or ""),
+                    "first_backfill": merged_backfill,
+                })
                 return self._json({"success": True})
             if path == "/api/report/excel":
+                if not manager.reader.connected:
+                    raise ValueError("请先连接微信账号")
                 group_id = str(payload.get("group_id") or "")
                 day = str(payload.get("date") or date.today().isoformat())
                 group = manager._group(group_id)
@@ -1041,6 +1190,13 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             self._error(exc)
 
 
+class _LocalHTTPServer(ThreadingHTTPServer):
+    """Local HTTP server whose worker threads never block graceful process exit."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 def create_gui_server(
     port: int = 18989,
     *,
@@ -1050,7 +1206,7 @@ def create_gui_server(
     """Create a configured local-only dashboard HTTP server."""
     manager = state_manager if state_manager is not None else state
     manager.ensure_scheduler_started()
-    server = ThreadingHTTPServer(("127.0.0.1", port), AppHTTPRequestHandler)
+    server = _LocalHTTPServer(("127.0.0.1", port), AppHTTPRequestHandler)
     server.state_manager = manager
     server.session_token = str(session_token or "")
     return server

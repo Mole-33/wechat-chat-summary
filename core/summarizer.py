@@ -9,13 +9,23 @@ import threading
 from datetime import datetime
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
-from core.ai_client import CompatibleAIClient
+from core.ai_client import APIClientCancelledError, CompatibleAIClient
 from core.models import ChatMessage
 
 
 CHUNK_TOKEN_LIMIT = 12_000
 DEFAULT_MAX_WORKERS = 3
 MAX_ALLOWED_WORKERS = 8
+
+_CJK_RE = re.compile(r"[\u3400-\u9fff]+")
+_THINK_CLOSED_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
+_THINK_UNCLOSED_RE = re.compile(r"<think>.*$", re.S | re.I)
+_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.S | re.I)
+
+
+class SummaryCancelledError(RuntimeError):
+    """Raised when a running summary job is cancelled by the user or app exit."""
+    pass
 
 
 SYSTEM_PROMPT = """你是严谨的微信群聊分析助手。只根据提供的消息总结，不得补充不存在的事实。
@@ -37,14 +47,41 @@ SCHEMA_INSTRUCTION = """返回以下固定结构：
 
 
 def estimate_tokens(text: str) -> int:
-    chinese = len(re.findall(r"[\u3400-\u9fff]", text))
-    other = max(0, len(text) - chinese)
-    return max(1, int(chinese * 1.15 + other / 3.8))
+    if not text:
+        return 1
+    non_cjk = len(_CJK_RE.sub("", text))
+    chinese = len(text) - non_cjk
+    return max(1, int(chinese * 1.15 + non_cjk / 3.8))
 
 
 def format_message(message: ChatMessage) -> str:
     clean = message.content.replace("\x00", "").strip()
     return f"[{message.timestamp:%Y-%m-%d %H:%M:%S}] {message.sender_nickname}: {clean}"
+
+
+def _split_oversized_line(line: str, safe_limit: int) -> List[str]:
+    """Split a single abnormally long message so it never exceeds safe_limit."""
+    if safe_limit < 200 or estimate_tokens(line) + 2 <= safe_limit:
+        return [line]
+    # Keep header prefix on continuation pieces so sender/time context is preserved.
+    sep_idx = line.find(": ")
+    prefix = line[: sep_idx + 2] if 0 < sep_idx < 120 else ""
+    body = line[len(prefix):] if prefix else line
+    prefix_tokens = estimate_tokens(prefix) + 4 if prefix else 4
+    budget = max(64, safe_limit - prefix_tokens)
+    # Conservative char slice (~0.85 chars per token for CJK) refined by token estimate.
+    parts: List[str] = []
+    pos = 0
+    total_len = len(body)
+    while pos < total_len:
+        step = max(64, int(budget * 1.5))
+        piece = body[pos : pos + step]
+        while len(piece) > 32 and estimate_tokens(piece) > budget:
+            step = max(32, int(step * 0.75))
+            piece = body[pos : pos + step]
+        parts.append(f"{prefix}{piece}" if prefix else piece)
+        pos += len(piece)
+    return parts
 
 
 def chunk_messages(messages: Iterable[ChatMessage], limit: int = CHUNK_TOKEN_LIMIT) -> List[str]:
@@ -53,13 +90,13 @@ def chunk_messages(messages: Iterable[ChatMessage], limit: int = CHUNK_TOKEN_LIM
     current: List[str] = []
     current_tokens = 0
     for message in messages:
-        line = format_message(message)
-        cost = estimate_tokens(line) + 2
-        if current and current_tokens + cost > safe_limit:
-            chunks.append("\n".join(current))
-            current, current_tokens = [], 0
-        current.append(line)
-        current_tokens += cost
+        for line in _split_oversized_line(format_message(message), safe_limit):
+            cost = estimate_tokens(line) + 2
+            if current and current_tokens + cost > safe_limit:
+                chunks.append("\n".join(current))
+                current, current_tokens = [], 0
+            current.append(line)
+            current_tokens += cost
     if current:
         chunks.append("\n".join(current))
     return chunks
@@ -68,8 +105,8 @@ def chunk_messages(messages: Iterable[ChatMessage], limit: int = CHUNK_TOKEN_LIM
 def _strip_reasoning_blocks(content: str) -> str:
     text = (content or "").strip()
     # Discard closed <think>...</think> blocks and any truncated trailing <think> block.
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S | re.I).strip()
-    text = re.sub(r"<think>.*$", "", text, flags=re.S | re.I).strip()
+    text = _THINK_CLOSED_RE.sub("", text).strip()
+    text = _THINK_UNCLOSED_RE.sub("", text).strip()
     return text
 
 
@@ -98,20 +135,33 @@ def _normalize_summary_dict(parsed: Dict | None, fallback_text: str = "") -> Dic
 def _try_parse_json(content: str) -> Tuple[Dict, bool]:
     cleaned = _strip_reasoning_blocks(content)
     text = cleaned
-    fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S)
+    fenced = _FENCED_JSON_RE.search(text)
     if fenced:
-        text = fenced.group(1)
-    if not text.startswith("{"):
-        match = re.search(r"\{.*\}", text, re.S)
-        if match:
-            text = match.group(0)
+        text = fenced.group(1).strip()
     try:
         parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return _normalize_summary_dict(parsed), True
     except json.JSONDecodeError:
-        return _normalize_summary_dict(None, fallback_text=cleaned), False
-    if not isinstance(parsed, dict):
-        return _normalize_summary_dict(None, fallback_text=cleaned), False
-    return _normalize_summary_dict(parsed), True
+        pass
+
+    # Tolerate leading/trailing prose or notes around a valid JSON object without
+    # spending an extra repair API call.
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        idx = text.find("{", pos)
+        if idx < 0:
+            break
+        try:
+            candidate, _end = decoder.raw_decode(text, idx)
+            if isinstance(candidate, dict):
+                return _normalize_summary_dict(candidate), True
+        except json.JSONDecodeError:
+            pass
+        pos = idx + 1
+
+    return _normalize_summary_dict(None, fallback_text=cleaned), False
 
 
 def _parse_json(content: str) -> Dict:
@@ -131,19 +181,38 @@ def _accumulate_usage(target: Dict[str, int], usage: Dict | None) -> None:
     target["total_tokens"] += max(0, total_tokens)
 
 
+def _invoke_chat(
+    client: CompatibleAIClient,
+    system_prompt: str,
+    user_prompt: str,
+    cancel_event: Optional[threading.Event] = None,
+) -> Dict:
+    if cancel_event is not None and cancel_event.is_set():
+        raise SummaryCancelledError("总结任务已取消")
+    try:
+        if cancel_event is not None and isinstance(client, CompatibleAIClient):
+            return client.chat(system_prompt, user_prompt, cancel_event=cancel_event)
+        return client.chat(system_prompt, user_prompt)
+    except APIClientCancelledError as exc:
+        raise SummaryCancelledError("总结任务已取消") from exc
+
+
 def _call_and_parse(
     client: CompatibleAIClient,
     user_prompt: str,
     usage_totals: Dict[str, int],
     usage_lock: threading.Lock,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Dict:
-    response = client.chat(SYSTEM_PROMPT, user_prompt)
+    response = _invoke_chat(client, SYSTEM_PROMPT, user_prompt, cancel_event=cancel_event)
     with usage_lock:
         _accumulate_usage(usage_totals, response.get("usage"))
     content = str(response.get("content") or "")
     parsed, ok = _try_parse_json(content)
     if ok:
         return parsed
+    if cancel_event is not None and cancel_event.is_set():
+        raise SummaryCancelledError("总结任务已取消")
     cleaned = _strip_reasoning_blocks(content)
     if not cleaned:
         return parsed
@@ -152,7 +221,7 @@ def _call_and_parse(
         "不得新增事实，不要包含解释或 Markdown 代码围栏。\n"
         f"{SCHEMA_INSTRUCTION}\n\n待修复内容：\n{cleaned}"
     )
-    repair_resp = client.chat(SYSTEM_PROMPT, repair_prompt)
+    repair_resp = _invoke_chat(client, SYSTEM_PROMPT, repair_prompt, cancel_event=cancel_event)
     with usage_lock:
         _accumulate_usage(usage_totals, repair_resp.get("usage"))
     repaired, _ = _try_parse_json(str(repair_resp.get("content") or ""))
@@ -216,9 +285,12 @@ def summarize_messages(
     chunk_token_limit: Optional[int] = None,
     merge_token_limit: Optional[int] = None,
     max_workers: Optional[int] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Dict:
     if not messages:
         raise ValueError("所选时间范围内没有文字消息")
+    if cancel_event is not None and cancel_event.is_set():
+        raise SummaryCancelledError("总结任务已取消")
 
     profile = getattr(client, "profile", {}) or {}
     effective_chunk_limit = _resolve_int_setting(
@@ -240,19 +312,24 @@ def summarize_messages(
     usage_lock = threading.Lock()
     usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "api_calls": 0}
 
+    def check_cancelled() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise SummaryCancelledError("总结任务已取消")
+
     def emit_progress(step: int, total: int, text: str) -> None:
         if progress:
             progress(min(step, total), total, text)
 
     def summarize_chunk(index: int, chunk: str) -> Tuple[int, Dict]:
         nonlocal completed_calls
+        check_cancelled()
         with progress_lock:
             emit_progress(completed_calls, total_calls, f"正在调用 AI 总结第 {index}/{total_chunks} 段")
         prompt = (
             f"群聊：{group_name}\n时间范围：{start:%Y-%m-%d %H:%M:%S} 至 {end:%Y-%m-%d %H:%M:%S}\n"
             f"这是第 {index}/{total_chunks} 段消息。\n{SCHEMA_INSTRUCTION}\n\n消息：\n{chunk}"
         )
-        parsed = _call_and_parse(client, prompt, usage_totals, usage_lock)
+        parsed = _call_and_parse(client, prompt, usage_totals, usage_lock, cancel_event=cancel_event)
         with progress_lock:
             completed_calls += 1
             emit_progress(completed_calls, total_calls, f"已完成第 {index}/{total_chunks} 段")
@@ -265,25 +342,28 @@ def summarize_messages(
             partials[slot] = parsed
     else:
         pool_size = min(workers, total_chunks)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=pool_size) as executor:
-            futures = [
-                executor.submit(summarize_chunk, index, chunk)
-                for index, chunk in enumerate(chunks, 1)
-            ]
-            try:
-                for future in concurrent.futures.as_completed(futures):
-                    slot, parsed = future.result()
-                    partials[slot] = parsed
-            except Exception:
-                for pending in futures:
-                    pending.cancel()
-                raise
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=pool_size)
+        futures = [
+            executor.submit(summarize_chunk, index, chunk)
+            for index, chunk in enumerate(chunks, 1)
+        ]
+        try:
+            for future in concurrent.futures.as_completed(futures):
+                check_cancelled()
+                slot, parsed = future.result()
+                partials[slot] = parsed
+        except BaseException:
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            executor.shutdown(wait=True)
 
     current_level: List[Dict] = [item for item in partials if item is not None]
 
     # Hierarchical reduce: keep every merge payload within effective_merge_limit.
     round_num = 0
     while len(current_level) > 1:
+        check_cancelled()
         round_num += 1
         batches = _group_partials_by_token_limit(current_level, effective_merge_limit)
         if round_num == 1:
@@ -299,6 +379,7 @@ def summarize_messages(
             nonlocal completed_calls
             if len(batch) == 1:
                 return batch_index, batch[0]
+            check_cancelled()
             label = (
                 "正在调用 AI 合并分段总结"
                 if is_final_merge
@@ -313,7 +394,7 @@ def summarize_messages(
                 f"{SCHEMA_INSTRUCTION}\n\n分段结果：\n"
                 f"{json.dumps(batch, ensure_ascii=False, separators=(',', ':'))}"
             )
-            merged = _call_and_parse(client, merge_prompt, usage_totals, usage_lock)
+            merged = _call_and_parse(client, merge_prompt, usage_totals, usage_lock, cancel_event=cancel_event)
             done_label = (
                 "分段总结合并完成"
                 if is_final_merge
@@ -332,19 +413,21 @@ def summarize_messages(
                 next_level[slot] = merged
         else:
             pool_size = min(workers, mergeable_count)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=pool_size) as executor:
-                futures = [
-                    executor.submit(merge_batch, idx, batch)
-                    for idx, batch in enumerate(batches)
-                ]
-                try:
-                    for future in concurrent.futures.as_completed(futures):
-                        slot, merged = future.result()
-                        next_level[slot] = merged
-                except Exception:
-                    for pending in futures:
-                        pending.cancel()
-                    raise
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=pool_size)
+            futures = [
+                executor.submit(merge_batch, idx, batch)
+                for idx, batch in enumerate(batches)
+            ]
+            try:
+                for future in concurrent.futures.as_completed(futures):
+                    check_cancelled()
+                    slot, merged = future.result()
+                    next_level[slot] = merged
+            except BaseException:
+                executor.shutdown(wait=False, cancel_futures=True)
+                raise
+            else:
+                executor.shutdown(wait=True)
 
         current_level = [item for item in next_level if item is not None]
 

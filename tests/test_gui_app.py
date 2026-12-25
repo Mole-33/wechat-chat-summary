@@ -43,6 +43,22 @@ class TestLauncher(unittest.TestCase):
             gui_app.open_existing_dashboard("http://127.0.0.1:18989")
         browser_open.assert_called_once_with("http://127.0.0.1:18989", new=2)
 
+    def test_find_existing_instance_skips_http_probe_for_dead_pid(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            record_path = Path(tmp) / "instance.json"
+            record_path.write_text(
+                json.dumps({"pid": 99999999, "port": gui_app.PORT_START, "token": "tok"}),
+                encoding="utf-8",
+            )
+            with patch("gui_app._pid_is_alive", return_value=False), patch("gui_app._probe_instance_port") as probe:
+                found = gui_app.find_existing_instance(scan_ports=False, instance_file=record_path)
+        self.assertEqual(found, "")
+        probe.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

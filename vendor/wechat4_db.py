@@ -1481,14 +1481,21 @@ class WeChatDB:
         src_mtime = os.path.getmtime(src)
         src_size = os.path.getsize(src)
         wal_path = self._wal_path(rel)
-        wal_mtime = os.path.getmtime(wal_path) if wal_path else 0.0
-        wal_size = os.path.getsize(wal_path) if wal_path else 0
+        wal_mtime = 0.0
+        wal_size = 0
         wal_salt = ""
         if wal_path:
             try:
+                wal_stat = os.stat(wal_path)
+                wal_mtime = wal_stat.st_mtime
+                wal_size = wal_stat.st_size
                 with open(wal_path, "rb") as wal_handle:
                     wal_salt = wal_handle.read(24)[16:24].hex()
             except OSError:
+                # 微信 checkpoint 可能在检查间隙删除 WAL，回退为无 WAL 状态。
+                wal_path = None
+                wal_mtime = 0.0
+                wal_size = 0
                 wal_salt = ""
         stamp = dst + ".stamp"
         old = None
@@ -1650,19 +1657,28 @@ class WeChatDB:
 
         workers = min(8, max(2, os.cpu_count() or 2))
         pending = deque()
-        with open(src, "rb") as fin, open(dst, "wb") as fout, \
-                ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wxdb-decrypt") as pool:
-            pgno = 1
-            while True:
-                data = fin.read(chunk_size)
-                if not data:
-                    break
-                pending.append(pool.submit(decrypt_chunk, pgno, data))
-                pgno += (len(data) + PAGE_SZ - 1) // PAGE_SZ
-                if len(pending) >= workers * 2:
+        tmp_dst = f"{dst}.decrypt.{os.getpid()}.tmp"
+        try:
+            with open(src, "rb") as fin, open(tmp_dst, "wb") as fout, \
+                    ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wxdb-decrypt") as pool:
+                pgno = 1
+                while True:
+                    data = fin.read(chunk_size)
+                    if not data:
+                        break
+                    pending.append(pool.submit(decrypt_chunk, pgno, data))
+                    pgno += (len(data) + PAGE_SZ - 1) // PAGE_SZ
+                    if len(pending) >= workers * 2:
+                        fout.write(pending.popleft().result())
+                while pending:
                     fout.write(pending.popleft().result())
-            while pending:
-                fout.write(pending.popleft().result())
+            os.replace(tmp_dst, dst)
+        except Exception:
+            try:
+                os.remove(tmp_dst)
+            except OSError:
+                pass
+            raise
 
     def _message_dbs(self) -> List[str]:
         """返回当前所有消息分片库。微信运行中可能新建分片（如 message_5.db），
@@ -1897,9 +1913,10 @@ class WeChatDB:
         rows = []
         for conn, table in tables:
             try:
-                projection = self._message_projection(conn, table)
-                table_sql_ext = self._message_sql_fragment(conn, table, sql_ext)
-                table_order_ext = self._message_sql_fragment(conn, table, order_ext)
+                columns = self._table_columns(conn, table)
+                projection = self._message_projection(conn, table, columns=columns)
+                table_sql_ext = self._message_sql_fragment(conn, table, sql_ext, columns=columns)
+                table_order_ext = self._message_sql_fragment(conn, table, order_ext, columns=columns)
                 rows += conn.execute(
                     "SELECT %s FROM %s %s %s%s" % (
                         projection, table, table_sql_ext, table_order_ext, limit_sql),
@@ -1965,8 +1982,9 @@ class WeChatDB:
         def range_rows(tables):
             rows = []
             for conn, table in tables:
-                projection = self._message_projection(conn, table)
-                table_where = self._message_sql_fragment(conn, table, where)
+                columns = self._table_columns(conn, table)
+                projection = self._message_projection(conn, table, columns=columns)
+                table_where = self._message_sql_fragment(conn, table, where, columns=columns)
                 expected_index = table + "_SORTSEQ"
                 index_names = {
                     str(item[1]) for item in conn.execute(
@@ -2453,14 +2471,17 @@ class WeChatDB:
         return {row[1] for row in conn.execute(f"PRAGMA table_info({quoted})").fetchall()}
 
     @classmethod
-    def _message_projection(cls, conn: sqlite3.Connection, table: str) -> str:
+    def _message_projection(
+        cls, conn: sqlite3.Connection, table: str, *, columns: Optional[set] = None,
+    ) -> str:
         """Build a projection that tolerates optional message columns.
 
         Some WeChat 4.x builds omit media-only columns from older shards. Text
         reads only require the six core columns; projecting NULL/0 for optional
         fields prevents one such shard from making the whole chat unreadable.
         """
-        columns = cls._table_columns(conn, table)
+        if columns is None:
+            columns = cls._table_columns(conn, table)
         required = (
             "local_id", "local_type", "real_sender_id", "create_time",
             "message_content", "sort_seq",
@@ -2488,9 +2509,13 @@ class WeChatDB:
     @classmethod
     def _message_sql_fragment(
         cls, conn: sqlite3.Connection, table: str, fragment: str,
+        *, columns: Optional[set] = None,
     ) -> str:
         """Translate canonical message fields to a build's actual spelling."""
-        columns = cls._table_columns(conn, table)
+        if not fragment:
+            return ""
+        if columns is None:
+            columns = cls._table_columns(conn, table)
         translated = str(fragment)
         for canonical in (
             "packed_info_data", "compress_content", "message_content",
@@ -2586,14 +2611,22 @@ class WeChatDB:
                 member_room_col = self._pick_column(member_columns, "room_id", "roomid")
                 member_id_col = self._pick_column(member_columns, "member_id", "memberid")
                 if room_by_id and member_table and member_room_col and member_id_col:
-                    placeholders = ",".join("?" * len(room_by_id))
-                    members = conn.execute(
-                        f"SELECT {self._quote_identifier(member_room_col)} AS room_id, "
-                        f"{self._quote_identifier(member_id_col)} AS member_id "
-                        f"FROM {self._quote_identifier(member_table)} WHERE "
-                        f"{self._quote_identifier(member_room_col)} IN ({placeholders})",
-                        tuple(room_by_id.keys()),
-                    ).fetchall()
+                    room_ids = list(room_by_id.keys())
+                    member_table_q = self._quote_identifier(member_table)
+                    member_room_q = self._quote_identifier(member_room_col)
+                    member_id_q = self._quote_identifier(member_id_col)
+                    for start in range(0, len(room_ids), 500):
+                        chunk = room_ids[start:start + 500]
+                        placeholders = ",".join("?" * len(chunk))
+                        members.extend(
+                            conn.execute(
+                                f"SELECT {member_room_q} AS room_id, "
+                                f"{member_id_q} AS member_id "
+                                f"FROM {member_table_q} WHERE "
+                                f"{member_room_q} IN ({placeholders})",
+                                tuple(chunk),
+                            ).fetchall()
+                        )
                     member_ids = sorted({item["member_id"] for item in members})
                     if member_ids and contact_table and contact_id_col and contact_username_col:
                         nick_expr = (
@@ -2604,16 +2637,22 @@ class WeChatDB:
                             f"{self._quote_identifier(contact_remark_col)} AS remark"
                             if contact_remark_col else "'' AS remark"
                         )
-                        mp = ",".join("?" * len(member_ids))
-                        rows = conn.execute(
-                            f"SELECT {self._quote_identifier(contact_id_col)} AS id, "
-                            f"{self._quote_identifier(contact_username_col)} AS username, "
-                            f"{nick_expr}, {remark_expr} FROM "
-                            f"{self._quote_identifier(contact_table)} WHERE "
-                            f"{self._quote_identifier(contact_id_col)} IN ({mp})",
-                            tuple(member_ids),
-                        ).fetchall()
-                        contact = {row["id"]: row for row in rows}
+                        contact_table_q = self._quote_identifier(contact_table)
+                        contact_id_q = self._quote_identifier(contact_id_col)
+                        contact_user_q = self._quote_identifier(contact_username_col)
+                        for start in range(0, len(member_ids), 500):
+                            chunk = member_ids[start:start + 500]
+                            mp = ",".join("?" * len(chunk))
+                            rows = conn.execute(
+                                f"SELECT {contact_id_q} AS id, "
+                                f"{contact_user_q} AS username, "
+                                f"{nick_expr}, {remark_expr} FROM "
+                                f"{contact_table_q} WHERE "
+                                f"{contact_id_q} IN ({mp})",
+                                tuple(chunk),
+                            ).fetchall()
+                            for row in rows:
+                                contact[row["id"]] = row
             finally:
                 conn.close()
 
@@ -2648,13 +2687,15 @@ class WeChatDB:
                     session_conn.close()
             break
 
+        members_by_room: Dict[object, List[object]] = {}
+        for m in members:
+            members_by_room.setdefault(m["room_id"], []).append(m["member_id"])
+
         groups = []
         for rid, room in room_by_id.items():
             ms = []
-            for m in members:
-                if m["room_id"] != rid:
-                    continue
-                c = contact.get(m["member_id"])
+            for member_id in members_by_room.get(rid, ()):
+                c = contact.get(member_id)
                 if c is None:
                     continue
                 ms.append({
