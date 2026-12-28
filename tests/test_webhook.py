@@ -142,6 +142,25 @@ class TestWebhookClient(unittest.TestCase):
             )
             self.assertTrue(res["success"])
 
+    def test_send_webhook_retries_transient_503_and_rejects_redirect(self):
+        import urllib.error
+
+        transient = urllib.error.HTTPError(
+            "https://open.feishu.cn/hook", 503, "Service Unavailable", {}, None
+        )
+        fake_opener = mock.MagicMock()
+        fake_opener.open.side_effect = [transient, _DummyHTTPResp({"code": 0, "msg": "ok"})]
+        with mock.patch("core.webhook._build_opener", return_value=fake_opener), mock.patch("core.webhook.time.sleep"):
+            res = send_webhook("feishu", "https://open.feishu.cn/hook", "重试测试", "正文")
+        self.assertTrue(res["success"])
+        self.assertEqual(fake_opener.open.call_count, 2)
+
+        redir = urllib.error.HTTPError("https://open.feishu.cn/hook", 302, "Found", {}, None)
+        fake_opener.open.side_effect = [redir]
+        with mock.patch("core.webhook._build_opener", return_value=fake_opener):
+            with self.assertRaisesRegex(WebhookError, "重定向"):
+                send_webhook("feishu", "https://open.feishu.cn/hook", "重定向测试", "正文")
+
     def test_webhook_url_and_secret_are_dpapi_encrypted_not_in_settings_json(self):
         dpapi_ctx = contextlib.nullcontext() if sys.platform == "win32" else contextlib.ExitStack()
         with dpapi_ctx as stack, tempfile.TemporaryDirectory() as tmp:

@@ -2096,8 +2096,25 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
 
         _, _, html_bytes = self._raw_request("GET", "/")
         self.assertIn('id="btnCopyDiagnostics"', html_bytes.decode("utf-8"))
+        self.assertIn('id="btnPruneStorage"', html_bytes.decode("utf-8"))
         _, _, js_bytes = self._raw_request("GET", "/app.js")
-        self.assertIn("/api/diagnostics", js_bytes.decode("utf-8"))
+        js_text = js_bytes.decode("utf-8")
+        self.assertIn("/api/diagnostics", js_text)
+        self.assertIn("/api/storage/prune", js_text)
+
+        # Storage prune endpoint trims old stats & disconnect purges in-memory summary caches.
+        self.manager._ensure_summary_job_state()
+        self.manager._chunk_checkpoint_cache["k1"] = {"core_summary": "temp"}
+        self.manager._summary_dedup_cache["f1"] = {"summary": {"core_summary": "temp"}}
+        self.manager.disconnect()
+        self.assertEqual(self.manager._chunk_checkpoint_cache, {})
+        self.assertEqual(self.manager._summary_dedup_cache, {})
+
+        st_p, _, body_p = self._raw_request(
+            "POST", "/api/storage/prune", body=json.dumps({"keep_days": 365}).encode("utf-8"), headers=auth,
+        )
+        self.assertEqual(st_p, 200)
+        self.assertTrue(json.loads(body_p)["success"])
 
 
 if __name__ == "__main__":

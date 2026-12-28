@@ -3854,6 +3854,18 @@ function bind() {
       toast(e.message || "复制诊断摘要失败", "error");
     }
   };
+  if ($("btnPruneStorage")) $("btnPruneStorage").onclick = async () => {
+    if (!confirm("确定清理 365 天前的旧聚合统计缓存并压缩数据库 WAL 吗？")) return;
+    try {
+      const res = await api("/api/storage/prune", {
+        method: "POST",
+        body: JSON.stringify({ keep_days: 365 }),
+      });
+      toast(res.message || "已清理过期缓存", "success");
+    } catch (e) {
+      toast(e.message || "清理失败", "error");
+    }
+  };
   if ($("btnOpenLogs")) $("btnOpenLogs").onclick = () =>
     api("/api/logs/open-folder", { method: "POST", body: "{}" }).catch((e) => toast(e.message, "error"));
   $("btnExit").onclick = async () => {

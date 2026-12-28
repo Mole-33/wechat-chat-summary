@@ -1941,8 +1941,12 @@ def summary_to_html(summary: Dict) -> str:
         f"时间：{esc(summary.get('start', ''))} 至 {esc(summary.get('end', ''))}",
         f"{int(summary.get('message_count') or 0):,} 条文字消息",
     ]
+    if summary.get("model"):
+        meta_parts.append(f"模型：{esc(summary['model'])}")
     if summary.get("template_name"):
         meta_parts.append(f"模板：{esc(summary['template_name'])}")
+    if summary.get("anonymized"):
+        meta_parts.append("🛡 已脱敏分享版")
     if summary.get("keyword"):
         meta_parts.append(f"关键词：{esc(summary['keyword'])}")
     usage = summary.get("usage")

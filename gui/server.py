@@ -653,6 +653,12 @@ class GUIStateManager:
             self.live_messages.clear()
             self.live_version = getattr(self, "live_version", 0) + 1
             self.monitor_error = ""
+        if hasattr(self, "_summary_job_lock") and hasattr(self, "_summary_dedup_cache"):
+            with self._summary_job_lock:
+                self._summary_dedup_cache.clear()
+        if hasattr(self, "_chunk_checkpoint_lock") and hasattr(self, "_chunk_checkpoint_cache"):
+            with self._chunk_checkpoint_lock:
+                self._chunk_checkpoint_cache.clear()
 
     def select_groups(self, groups: List[Dict[str, str]]) -> None:
         clean = []
@@ -3236,6 +3242,24 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("当前系统不支持自动打开目录")
                 os.startfile(LOGS_DIR.resolve())
                 return self._json({"success": True})
+            if path == "/api/storage/prune":
+                try:
+                    keep_days = int(payload.get("keep_days") or 365)
+                except (TypeError, ValueError):
+                    keep_days = 365
+                removed = (
+                    manager.storage.prune_old_stats(keep_days=keep_days)
+                    if hasattr(manager.storage, "prune_old_stats")
+                    else 0
+                )
+                if hasattr(manager.storage, "checkpoint_wal"):
+                    manager.storage.checkpoint_wal("TRUNCATE")
+                return self._json({
+                    "success": True,
+                    "removed_days": removed,
+                    "keep_days": max(7, min(keep_days, 3650)),
+                    "message": f"已清理 {removed} 条过期聚合统计缓存并压缩 WAL 日志",
+                })
             if path == "/api/shutdown":
                 manager.should_exit = True
                 return self._json({"success": True})
