@@ -2322,6 +2322,48 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 pub = manager.settings.public_settings()
                 pub["autostart"] = autostart_status()
                 return self._json(pub)
+            if path == "/api/diagnostics":
+                pub = manager.settings.public_settings()
+                storage = getattr(manager, "storage", None)
+                storage_info = (
+                    storage.get_storage_stats()
+                    if storage is not None and callable(getattr(storage, "get_storage_stats", None))
+                    else {}
+                )
+                manager._ensure_summary_job_state()
+                with manager._summary_job_lock:
+                    jobs_count = len(manager.summary_jobs)
+                    dedup_count = len(manager._summary_dedup_cache)
+                with manager._chunk_checkpoint_lock:
+                    chunk_cache_count = len(manager._chunk_checkpoint_cache)
+                with manager._lock:
+                    groups_loaded = len(manager.groups)
+                    live_buffered = len(manager.live_messages)
+                return self._json({
+                    "app_name": APP_NAME,
+                    "app_version": APP_VERSION,
+                    "python_version": sys.version.split()[0],
+                    "platform": sys.platform,
+                    "frozen": bool(getattr(sys, "frozen", False)),
+                    "wechat_connected": bool(getattr(manager.reader, "connected", False)),
+                    "is_monitoring": bool(getattr(manager, "is_monitoring", False)),
+                    "monitor_error": str(getattr(manager, "monitor_error", "") or ""),
+                    "groups_loaded": groups_loaded,
+                    "selected_groups_count": len(pub.get("selected_groups") or []),
+                    "live_buffered": live_buffered,
+                    "providers_count": len(pub.get("providers") or []),
+                    "custom_templates_count": len(pub.get("custom_templates") or []),
+                    "noise_filters_count": len(pub.get("ignored_senders") or []) + len(pub.get("ignored_keywords") or []),
+                    "mcp_enabled": bool(pub.get("mcp_enabled")),
+                    "webhook_configured": bool(pub.get("webhook_url_saved")),
+                    "schedule_enabled": bool(pub.get("schedule_enabled")),
+                    "schedule_mode": str(pub.get("schedule_mode") or "daily"),
+                    "autostart_enabled": bool(autostart_status().get("enabled")),
+                    "summary_jobs_in_memory": jobs_count,
+                    "chunk_checkpoint_entries": chunk_cache_count,
+                    "dedup_cache_entries": dedup_count,
+                    "storage": storage_info,
+                })
             if path == "/api/settings/export":
                 pub = manager.settings.public_settings()
                 export_payload = {

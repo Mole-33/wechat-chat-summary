@@ -2076,6 +2076,29 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         for needle in ("LIST_PAGE_SIZE", "anonymize=1", "searchOfflineTopicHistory", "renderSearchResultsPage"):
             self.assertIn(needle, js_text)
 
+    def test_diagnostics_endpoint_is_privacy_safe_and_exposes_health_metrics(self):
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+        self.manager.settings.upsert_provider({
+            "kind": "deepseek",
+            "name": "DeepSeek",
+            "model": "deepseek-chat",
+            "api_key": "sk-diag-never-leak-this",
+        })
+        st, _, body = self._raw_request("GET", "/api/diagnostics", headers=auth)
+        self.assertEqual(st, 200)
+        raw = body.decode("utf-8")
+        self.assertNotIn("sk-diag-never-leak-this", raw)
+        diag = json.loads(raw)
+        self.assertIn("app_version", diag)
+        self.assertIn("storage", diag)
+        self.assertTrue(diag["storage"]["integrity_ok"])
+        self.assertEqual(diag["providers_count"], 1)
+
+        _, _, html_bytes = self._raw_request("GET", "/")
+        self.assertIn('id="btnCopyDiagnostics"', html_bytes.decode("utf-8"))
+        _, _, js_bytes = self._raw_request("GET", "/app.js")
+        self.assertIn("/api/diagnostics", js_bytes.decode("utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

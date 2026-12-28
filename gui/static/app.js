@@ -3845,6 +3845,15 @@ function bind() {
   };
   $("btnReports").onclick = () =>
     api("/api/report/open-folder", { method: "POST", body: "{}" }).catch((e) => toast(e.message, "error"));
+  if ($("btnCopyDiagnostics")) $("btnCopyDiagnostics").onclick = async () => {
+    try {
+      const diag = await api("/api/diagnostics");
+      await copyText(JSON.stringify(diag, null, 2));
+      toast("已复制隐私安全诊断摘要（不含密钥与聊天正文）", "success");
+    } catch (e) {
+      toast(e.message || "复制诊断摘要失败", "error");
+    }
+  };
   if ($("btnOpenLogs")) $("btnOpenLogs").onclick = () =>
     api("/api/logs/open-folder", { method: "POST", body: "{}" }).catch((e) => toast(e.message, "error"));
   $("btnExit").onclick = async () => {

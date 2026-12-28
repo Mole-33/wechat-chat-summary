@@ -151,6 +151,45 @@ class StorageManager:
         except sqlite3.DatabaseError:
             return False
 
+    def get_storage_stats(self) -> Dict[str, Any]:
+        """Return privacy-safe SQLite health & aggregate row metrics for diagnostics."""
+        db_bytes = self.db_path.stat().st_size if self.db_path.exists() else 0
+        wal_path = Path(f"{self.db_path}-wal")
+        wal_bytes = wal_path.stat().st_size if wal_path.exists() else 0
+        days_count = 0
+        topic_count = 0
+        integrity_ok = self.check_integrity()
+        if integrity_ok:
+            try:
+                with self._read_snapshot() as conn:
+                    days_count = int(conn.execute("SELECT COUNT(*) FROM daily_group_stats").fetchone()[0] or 0)
+                    topic_count = int(conn.execute("SELECT COUNT(*) FROM daily_topic_index").fetchone()[0] or 0)
+            except sqlite3.DatabaseError:
+                pass
+        return {
+            "db_size_bytes": db_bytes,
+            "wal_size_bytes": wal_bytes,
+            "integrity_ok": integrity_ok,
+            "recovered_from_corruption": bool(self.recovered_from_corruption),
+            "cached_days_count": days_count,
+            "cached_topic_terms_count": topic_count,
+        }
+
+    def prune_old_stats(self, keep_days: int = 365) -> int:
+        """Trim aggregate stats and topic rows older than keep_days to keep long-running DBs compact."""
+        from datetime import date, timedelta
+
+        days = max(7, min(int(keep_days or 365), 3650))
+        cutoff = (date.today() - timedelta(days=days)).isoformat()
+        with self._write_transaction() as conn:
+            deleted = conn.execute(
+                "DELETE FROM daily_group_stats WHERE date_str < ?", (cutoff,)
+            ).rowcount
+            conn.execute("DELETE FROM daily_member_stats WHERE date_str < ?", (cutoff,))
+            conn.execute("DELETE FROM daily_hour_stats WHERE date_str < ?", (cutoff,))
+            conn.execute("DELETE FROM daily_topic_index WHERE date_str < ?", (cutoff,))
+        return int(deleted or 0)
+
     def init_db(self) -> None:
         if self.db_path.exists() and self.db_path.stat().st_size > 0 and not self.check_integrity():
             self._quarantine_corrupted_db()

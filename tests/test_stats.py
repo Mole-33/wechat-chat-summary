@@ -1147,6 +1147,45 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertIn("累计发言总量", brief)
         self.assertNotIn("今日发言总量", brief)
 
+    def test_hot_words_strip_quoted_blocks_and_storage_stats_and_prune(self):
+        from core.stats_engine import extract_hot_words, extract_interactions
+
+        # Quoted text inside [引用 ...] must NOT inflate hot-word counts.
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", "发版流程确认 [引用 李四: 干扰词测试干扰词测试]", sender_id="u1", msg_type="quote"),
+            ChatMessage(datetime(2026, 9, 17, 10, 1), "研发群", "李四", "发版流程收到 [引用 张三: 干扰词测试干扰词测试]", sender_id="u2", msg_type="quote"),
+            ChatMessage(datetime(2026, 9, 17, 10, 2), "研发群", "王五", "@张三你好，确认发版流程", sender_id="u3"),
+        ]
+        words = [w["word"] for w in extract_hot_words(msgs, top_n=10)]
+        self.assertFalse(any("干扰" in w or "引用" in w for w in words))
+
+        # O(1) first-char prefix match resolves @张三你好 -> 张三 cleanly.
+        inter = extract_interactions(msgs, top_n=5)
+        self.assertTrue(any(p["from"] == "王五" and p["to"] == "张三" for p in inter))
+
+        # StorageManager.get_storage_stats & prune_old_stats trim ancient rows cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StorageManager(Path(tmp) / "prune.db")
+            old_summary = self.engine.compute_daily_summary(self.messages(), "研发群", "2020-01-01")
+            fresh_summary = self.engine.compute_daily_summary(self.messages(), "研发群", "2099-01-01")
+            store.replace_daily_summary("g1@chatroom", old_summary)
+            store.replace_daily_summary("g1@chatroom", fresh_summary)
+            store.replace_daily_topics("g1@chatroom", "2020-01-01", [{"word": "旧词", "count": 5}])
+            store.replace_daily_topics("g1@chatroom", "2099-01-01", [{"word": "新词", "count": 5}])
+
+            stats_before = store.get_storage_stats()
+            self.assertTrue(stats_before["integrity_ok"])
+            self.assertEqual(stats_before["cached_days_count"], 2)
+            self.assertEqual(stats_before["cached_topic_terms_count"], 2)
+
+            removed = store.prune_old_stats(keep_days=365)
+            self.assertEqual(removed, 1)
+            stats_after = store.get_storage_stats()
+            self.assertEqual(stats_after["cached_days_count"], 1)
+            self.assertEqual(stats_after["cached_topic_terms_count"], 1)
+            self.assertEqual(store.search_topic_history("旧词"), [])
+            self.assertEqual(len(store.search_topic_history("新词")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

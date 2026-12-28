@@ -30,7 +30,8 @@ _SYSTEM_REGEXES = (
 
 
 _URL_RE = re.compile(r"https?://\S+", re.I)
-_PLACEHOLDER_RE = re.compile(r"\[(?:图片|语音|视频|动画表情|表情|链接|文件|位置|红包|通话|系统消息)[^\]]*\]")
+_PLACEHOLDER_RE = re.compile(r"\[(?:图片|语音|视频|动画表情|表情|链接|文件|位置|红包|通话|系统消息|小程序|群公告|转发聊天记录)[^\]]*\]")
+_QUOTE_BLOCK_RE = re.compile(r"\[引用\s+[^\]]*\]")
 _MENTION_RE = re.compile(r"@[^\s\u2005]{1,32}")
 _QUOTE_TARGET_RE = re.compile(r"\[引用\s+([^:\]]{1,40})(?::|\])")
 _AT_TARGET_RE = re.compile(r"@([^\s\u2005@，,。!！?？:：;；]{1,24})")
@@ -49,6 +50,10 @@ def extract_interactions(messages: List[ChatMessage], top_n: int = 8) -> List[Di
         for m in messages
         if str(m.sender_nickname or "").strip() not in {"", "系统", "未知成员", "未知昵称"}
     }
+    nicks_by_first: Dict[str, List[str]] = defaultdict(list)
+    for nick in sorted(known_nicks, key=len, reverse=True):
+        if len(nick) >= 2:
+            nicks_by_first[nick[0]].append(nick)
     for msg in messages:
         sender = str(msg.sender_nickname or "").strip()
         if not sender or sender in {"系统", "未知成员", "未知昵称"}:
@@ -70,14 +75,11 @@ def extract_interactions(messages: List[ChatMessage], top_n: int = 8) -> List[Di
                 continue
             target = raw_target
             if target not in known_nicks:
-                # Match longest known group member prefix for @NickName followed by punctuation/text.
-                matched_nick = max(
-                    (n for n in known_nicks if raw_target.startswith(n) and len(n) >= 2),
-                    key=len,
-                    default="",
-                )
-                if matched_nick:
-                    target = matched_nick
+                # O(1) first-char bucket lookup (pre-sorted longest-first) instead of O(K) full scan.
+                for cand in nicks_by_first.get(raw_target[0], ()):
+                    if raw_target.startswith(cand):
+                        target = cand
+                        break
             if target != sender and target not in seen_targets:
                 seen_targets.add(target)
                 pair_counts[(sender, target)] += 1
@@ -121,6 +123,7 @@ def extract_hot_words(messages: List[ChatMessage], top_n: int = 12) -> List[Dict
         if not text:
             continue
         cleaned = _URL_RE.sub(" ", text)
+        cleaned = _QUOTE_BLOCK_RE.sub(" ", cleaned)
         cleaned = _PLACEHOLDER_RE.sub(" ", cleaned)
         cleaned = _MENTION_RE.sub(" ", cleaned)
 
