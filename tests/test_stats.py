@@ -546,6 +546,87 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertIn("群聊金句", html_doc)
         self.assertIn("工作协作", html_doc)
 
+    def test_pii_redaction_recent_limit_hot_words_and_ask_group_messages(self):
+        import json
+        from core.stats_engine import extract_hot_words
+        from core.summarizer import ask_group_messages, redact_sensitive_text, summarize_messages
+
+        masked = redact_sensitive_text(
+            "联系我 13812345678，邮箱 alice@example.com，证件 11010119900101123X，端口 8080"
+        )
+        self.assertIn("138****5678", masked)
+        self.assertNotIn("13812345678", masked)
+        self.assertIn("a***@example.com", masked)
+        self.assertNotIn("alice@example.com", masked)
+        self.assertIn("1101**********123X", masked)
+        self.assertIn("8080", masked)
+
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 9, 0), "研发群", "张三", "[图片] 早上好", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 9, 5), "研发群", "李四", "Docker 镜像打包报错，接口联调失败", sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 9, 10), "研发群", "王五", "Docker 缓存清理后接口联调通过了", sender_id="u3"),
+            ChatMessage(datetime(2026, 9, 17, 9, 15), "研发群", "赵六", "有事打我手机 13900001234 确认部署", sender_id="u4"),
+        ]
+        hot = extract_hot_words(msgs, top_n=8)
+        hot_terms = [item["word"] for item in hot]
+        self.assertIn("Docker", hot_terms)
+        self.assertNotIn("图片", hot_terms)
+
+        seen_user_prompts = []
+
+        class StubClient:
+            profile = {}
+
+            def chat(self, _sys, user):
+                seen_user_prompts.append(user)
+                if "用户问题：" in user:
+                    return {
+                        "content": json.dumps({
+                            "answer": "清理 Docker 缓存后接口联调已通过。",
+                            "found": True,
+                            "evidence": [{
+                                "group": "研发群",
+                                "sender": "王五",
+                                "time": "2026-09-17 09:10:00",
+                                "quote": "Docker 缓存清理后接口联调通过了",
+                            }],
+                        }, ensure_ascii=False),
+                        "usage": {"total_tokens": 80},
+                    }
+                return {
+                    "content": json.dumps({"core_summary": "完成联调与部署确认。"}, ensure_ascii=False),
+                    "usage": {"total_tokens": 60},
+                }
+
+        res = summarize_messages(
+            StubClient(),
+            "研发群",
+            datetime(2026, 9, 17, 8, 0),
+            datetime(2026, 9, 17, 12, 0),
+            msgs,
+            recent_limit=2,
+            redact_pii=True,
+        )
+        self.assertEqual(res["message_count"], 2)
+        self.assertTrue(res["redacted_pii"])
+        self.assertIn("139****1234", seen_user_prompts[-1])
+        self.assertNotIn("13900001234", seen_user_prompts[-1])
+
+        qa = ask_group_messages(
+            StubClient(),
+            "研发群",
+            datetime(2026, 9, 17, 8, 0),
+            datetime(2026, 9, 17, 12, 0),
+            msgs,
+            "Docker 联调结果如何？",
+            redact_pii=True,
+        )
+        self.assertTrue(qa["found"])
+        self.assertIn("Docker", qa["answer"])
+        self.assertEqual(len(qa["evidence"]), 1)
+        self.assertEqual(qa["evidence"][0]["sender"], "王五")
+        self.assertNotIn("13900001234", seen_user_prompts[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

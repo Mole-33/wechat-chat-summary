@@ -34,12 +34,13 @@ from core.ai_client import APIClientCancelledError, APIClientError, CompatibleAI
 from core.notifications import notify
 from core.reporter import ReportGenerator
 from core.secure_settings import SettingsStore
-from core.stats_engine import StatsEngine
+from core.stats_engine import StatsEngine, extract_hot_words
 from core.storage import StorageManager
 from core.summarizer import (
     SUMMARY_TEMPLATES,
     SummaryCancelledError,
     _strip_reasoning_blocks,
+    ask_group_messages,
     filter_messages_by_keyword,
     list_summary_templates,
     summarize_messages,
@@ -132,8 +133,27 @@ def _summary_json(summary, self_nickname: str = "", self_wxid: str = "") -> Dict
         if str(self_wxid or "").strip()
         else ""
     )
-    leaderboard = [
-        {
+    members = list(summary.member_stats or [])
+    earliest_time = min((m.first_msg_time for m in members if m.first_msg_time), default="")
+    latest_night_time = max(
+        (m.last_msg_time for m in members if m.last_msg_time and m.last_msg_time >= "22:00:00"),
+        default="",
+    )
+    long_writer_candidates = [m for m in members if m.message_count >= 3 and m.avg_words_per_msg >= 15]
+    top_avg_words = max((m.avg_words_per_msg for m in long_writer_candidates), default=0.0)
+
+    leaderboard = []
+    for item in members:
+        badges: List[str] = []
+        if item.rank == 1 and item.message_count >= 3:
+            badges.append("话痨冠军")
+        if top_avg_words > 0 and item.message_count >= 3 and item.avg_words_per_msg == top_avg_words:
+            badges.append("长文王")
+        if earliest_time and item.first_msg_time == earliest_time and len(members) >= 2:
+            badges.append("早起")
+        if latest_night_time and item.last_msg_time == latest_night_time:
+            badges.append("夜猫子")
+        leaderboard.append({
             "rank": item.rank,
             "nickname": item.nickname,
             "count": item.message_count,
@@ -142,13 +162,12 @@ def _summary_json(summary, self_nickname: str = "", self_wxid: str = "") -> Dict
             "avg_words": item.avg_words_per_msg,
             "first_time": item.first_msg_time or "",
             "last_time": item.last_msg_time or "",
+            "badges": badges,
             "is_self": bool(
                 (self_member_key and item.member_key == self_member_key)
                 or (not self_member_key and self_nickname and item.nickname == self_nickname)
             ),
-        }
-        for item in summary.member_stats
-    ]
+        })
     return {
         "group_name": summary.group_name,
         "date": summary.date_str,
@@ -730,12 +749,20 @@ class GUIStateManager:
         start = datetime.combine(target, dt_time.min)
         end = datetime.combine(target, dt_time.max)
         summary = None
+        hot_words: List[Dict[str, Any]] = []
         with self._db_lock:
             if self.reader.connected:
                 messages = self.reader.read_range(group_id, group["name"], start, end)
-                summary = self.engine.compute_daily_summary(messages, group["name"], day)
-                self.storage.replace_daily_summary(group_id, summary)
-                messages.clear()
+                try:
+                    summary = self.engine.compute_daily_summary(messages, group["name"], day)
+                    self.storage.replace_daily_summary(group_id, summary)
+                    valid_msgs = [
+                        m for m in messages
+                        if not self.engine.is_system_message(m.content, m.msg_type)
+                    ]
+                    hot_words = extract_hot_words(valid_msgs, top_n=12)
+                finally:
+                    messages.clear()
         if summary is None:
             summary = self.storage.get_daily_summary(group_id, day)
         if summary is None:
@@ -743,13 +770,14 @@ class GUIStateManager:
                 "group_name": group["name"], "date": day, "total_messages": 0,
                 "total_members": 0, "total_words": 0, "peak_hour": None,
                 "peak_hour_count": 0, "leaderboard": [], "hourly_distribution": [0] * 24,
-                "text_brief": "",
+                "hot_words": [], "text_brief": "",
             }
         payload = _summary_json(
             summary,
             self.account_info.get("nickname", ""),
             self.account_info.get("wxid", ""),
         )
+        payload["hot_words"] = hot_words
         reporter = getattr(self, "reporter", None)
         payload["text_brief"] = (
             reporter.generate_text_brief(summary)
@@ -859,10 +887,140 @@ class GUIStateManager:
             "results": matched_rows[:cap],
         }
 
+    def ask_messages(
+        self,
+        group_ids: List[str],
+        start: datetime,
+        end: datetime,
+        provider_id: str,
+        question: str,
+        *,
+        redact_pii: bool = False,
+    ) -> Dict[str, Any]:
+        """Interactive Q&A over selected groups in memory with verbatim quotes."""
+        clean_question = str(question or "").replace("\x00", "").strip()
+        if not clean_question:
+            raise ValueError("请输入要提问的内容")
+        if end <= start:
+            raise ValueError("结束时间必须晚于开始时间")
+        group_ids = list(dict.fromkeys(str(gid).strip() for gid in (group_ids or []) if str(gid or "").strip()))
+        if not group_ids:
+            raise ValueError("请至少选择一个群聊")
+        if not self.reader.connected:
+            raise RuntimeError("请先连接微信账号")
+        client = self._client(provider_id, require_model=True)
+        combined = []
+        group_names = []
+        engine = getattr(self, "engine", None)
+        try:
+            for gid in group_ids:
+                group = self._group(gid)
+                group_names.append(group["name"])
+                with self._db_lock:
+                    if not self.reader.connected:
+                        raise RuntimeError("微信数据库已断开，请重新连接")
+                    msgs = self.reader.read_range(gid, group["name"], start, end)
+                if engine is not None:
+                    msgs = [m for m in msgs if not engine.is_system_message(m.content, m.msg_type)]
+                combined.extend(msgs)
+            combined.sort(key=lambda m: (m.timestamp, m.id or 0))
+            scope = "、".join(group_names[:3]) + (f" 等{len(group_names)}群" if len(group_names) > 3 else "")
+            result = ask_group_messages(
+                client, scope, start, end, combined, clean_question, redact_pii=bool(redact_pii),
+            )
+            return {"success": True, **result}
+        finally:
+            combined.clear()
+
+    def export_messages_text(
+        self,
+        group_ids: List[str],
+        start: datetime,
+        end: datetime,
+        *,
+        fmt: str = "md",
+        keyword: str = "",
+    ) -> tuple[str, str, str, str]:
+        """Build an on-demand chat log export in memory without writing to persistent storage."""
+        if end <= start:
+            raise ValueError("结束时间必须晚于开始时间")
+        group_ids = list(dict.fromkeys(str(gid).strip() for gid in (group_ids or []) if str(gid or "").strip()))
+        if not group_ids:
+            raise ValueError("请至少选择一个群聊")
+        if not self.reader.connected:
+            raise RuntimeError("请先连接微信账号")
+        engine = getattr(self, "engine", None)
+        rows = []
+        names = []
+        try:
+            for gid in group_ids:
+                group = self._group(gid)
+                names.append(group["name"])
+                with self._db_lock:
+                    if not self.reader.connected:
+                        raise RuntimeError("微信数据库已断开，请重新连接")
+                    msgs = self.reader.read_range(gid, group["name"], start, end)
+                if engine is not None:
+                    msgs = [m for m in msgs if not engine.is_system_message(m.content, m.msg_type)]
+                if keyword:
+                    msgs = filter_messages_by_keyword(msgs, keyword)
+                rows.extend(msgs)
+            if not rows:
+                raise ValueError("当前条件下没有可导出的文字消息")
+            rows.sort(key=lambda m: (m.timestamp, m.id or 0))
+            title = names[0] if len(names) == 1 else f"{names[0]}等{len(names)}群"
+            safe_part = _sanitize_filename_part(title, "聊天记录")
+            date_tag = f"{start:%Y-%m-%d}_{end:%Y-%m-%d}"
+            fmt_clean = str(fmt or "md").strip().lower()
+            if fmt_clean == "json":
+                payload = {
+                    "groups": names,
+                    "start": start.isoformat(sep=" ", timespec="seconds"),
+                    "end": end.isoformat(sep=" ", timespec="seconds"),
+                    "keyword": keyword,
+                    "count": len(rows),
+                    "messages": [
+                        {
+                            "group": m.group_name,
+                            "time": m.timestamp.isoformat(sep=" ", timespec="seconds"),
+                            "sender": m.sender_nickname,
+                            "content": m.content,
+                        }
+                        for m in rows
+                    ],
+                }
+                return json.dumps(payload, ensure_ascii=False, indent=2) + "\n", "json", "application/json; charset=utf-8", f"{safe_part}_{date_tag}_记录.json"
+            if fmt_clean == "txt":
+                lines = [
+                    f"【{title} 聊天记录】",
+                    f"时间：{start:%Y-%m-%d %H:%M:%S} ~ {end:%Y-%m-%d %H:%M:%S}（共 {len(rows)} 条）",
+                ]
+                if keyword:
+                    lines.append(f"筛选关键词：{keyword}")
+                lines.append("")
+                for m in rows:
+                    prefix = f"[{m.group_name}] " if len(names) > 1 else ""
+                    lines.append(f"[{m.timestamp:%Y-%m-%d %H:%M:%S}] {prefix}{m.sender_nickname}: {m.content}")
+                return "\n".join(lines) + "\n", "txt", "text/plain; charset=utf-8", f"{safe_part}_{date_tag}_记录.txt"
+            lines = [
+                f"# {title} 聊天记录",
+                "",
+                f"> 时间：{start:%Y-%m-%d %H:%M:%S} 至 {end:%Y-%m-%d %H:%M:%S} · 共 {len(rows)} 条"
+                + (f" · 关键词：{keyword}" if keyword else ""),
+                "",
+            ]
+            for m in rows:
+                prefix = f"[{m.group_name}] " if len(names) > 1 else ""
+                lines.append(f"- `{m.timestamp:%Y-%m-%d %H:%M:%S}` **{prefix}{m.sender_nickname}**：{m.content}")
+            return "\n".join(lines) + "\n", "md", "text/markdown; charset=utf-8", f"{safe_part}_{date_tag}_记录.md"
+        finally:
+            rows.clear()
+
     def start_summary_job(
         self, group_ids: List[str], start: datetime, end: datetime,
         provider_id: str, automatic: bool = False,
         *, template_id: str = "", custom_prompt: str = "", keyword: str = "",
+        recent_limit: Optional[int] = None, redact_pii: Optional[bool] = None,
     ) -> str:
         group_ids = list(dict.fromkeys(group_ids))
         if not group_ids:
@@ -890,6 +1048,21 @@ class GUIStateManager:
             )
         ).strip()[:1000]
         clean_keyword = str(keyword or "").replace("\x00", "").strip()[:120]
+        effective_recent_limit = None
+        if recent_limit not in (None, "", 0, "0"):
+            try:
+                effective_recent_limit = max(10, min(int(recent_limit), 50_000))
+            except (TypeError, ValueError):
+                effective_recent_limit = None
+        effective_redact = (
+            bool(redact_pii)
+            if redact_pii is not None
+            else bool(
+                settings.get("redact_pii", False)
+                if settings and callable(getattr(settings, "get", None))
+                else False
+            )
+        )
         resolved_group_names = []
         for gid in group_ids:
             try:
@@ -1022,6 +1195,8 @@ class GUIStateManager:
                         template_id=effective_template,
                         custom_prompt=effective_custom_prompt,
                         keyword=clean_keyword,
+                        recent_limit=effective_recent_limit,
+                        redact_pii=effective_redact,
                     )
                     with self._summary_job_lock:
                         job["results"][group_id] = {
@@ -1368,6 +1543,37 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/stats/dates":
                 group_id = query.get("group_id", [""])[0]
                 return self._json({"dates": manager.storage.get_available_dates(group_id) if group_id else []})
+            if path == "/api/stats/trend":
+                group_id = query.get("group_id", [""])[0]
+                raw_days = query.get("days", ["14"])[0]
+                try:
+                    days = int(raw_days)
+                except ValueError:
+                    days = 14
+                return self._json({"trend": manager.storage.get_group_trend(group_id, days=days) if group_id else []})
+            if path == "/api/messages/export":
+                raw_gids = query.get("group_id", [])
+                group_ids = [g for item in raw_gids for g in item.split(",") if g.strip()]
+                start = _parse_datetime(query.get("start", [""])[0], "开始时间")
+                end = _parse_datetime(query.get("end", [""])[0], "结束时间")
+                fmt = str(query.get("format", ["md"])[0] or "md")
+                keyword = str(query.get("keyword", [""])[0] or "")
+                text, ext, mime, safe = manager.export_messages_text(
+                    group_ids, start, end, fmt=fmt, keyword=keyword,
+                )
+                body = text.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header(
+                    "Content-Disposition",
+                    f'attachment; filename="chatlog.{ext}"; filename*=UTF-8\'\'{urllib.parse.quote(safe)}',
+                )
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self._send_security_headers()
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if path == "/api/summary/bookmarks":
                 return self._json({
                     "bookmarks": manager.get_summary_bookmarks(),
@@ -1552,6 +1758,19 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 except (TypeError, ValueError):
                     limit = 200
                 return self._json(manager.search_messages(group_ids, start, end, keyword, limit=limit))
+            if path == "/api/chat/ask":
+                start = _parse_datetime(payload.get("start"), "开始时间")
+                end = _parse_datetime(payload.get("end"), "结束时间")
+                raw_group_ids = payload.get("group_ids")
+                if raw_group_ids is not None and not isinstance(raw_group_ids, list):
+                    raise ValueError("群聊列表格式无效")
+                group_ids = [str(gid).strip() for gid in (raw_group_ids or []) if str(gid or "").strip()]
+                provider_id = str(payload.get("provider_id") or "")
+                question = str(payload.get("question") or "")
+                redact_pii = bool(payload.get("redact_pii", manager.settings.get("redact_pii", False)))
+                return self._json(
+                    manager.ask_messages(group_ids, start, end, provider_id, question, redact_pii=redact_pii)
+                )
             if path == "/api/summary/run":
                 start = _parse_datetime(payload.get("start"), "开始时间")
                 end = _parse_datetime(payload.get("end"), "结束时间")
@@ -1565,6 +1784,9 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 template_id = str(payload.get("template_id") or "").strip().lower()
                 custom_prompt = str(payload.get("custom_prompt") or "").strip()[:1000]
                 keyword = str(payload.get("keyword") or "").strip()[:120]
+                recent_limit = payload.get("recent_limit")
+                has_redact = "redact_pii" in payload
+                redact_pii = bool(payload.get("redact_pii")) if has_redact else None
                 kwargs: Dict[str, Any] = {"automatic": False}
                 if template_id:
                     kwargs["template_id"] = template_id
@@ -1572,6 +1794,10 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     kwargs["custom_prompt"] = custom_prompt
                 if keyword:
                     kwargs["keyword"] = keyword
+                if recent_limit not in (None, "", 0, "0"):
+                    kwargs["recent_limit"] = recent_limit
+                if redact_pii is not None:
+                    kwargs["redact_pii"] = redact_pii
                 job_id = manager.start_summary_job(
                     group_ids, start, end,
                     provider_id, **kwargs,
@@ -1585,6 +1811,8 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     updates["summary_template"] = template_id
                 if "custom_prompt" in payload and manager.settings.get("custom_prompt", "") != custom_prompt:
                     updates["custom_prompt"] = custom_prompt
+                if has_redact and bool(manager.settings.get("redact_pii", False)) != bool(redact_pii):
+                    updates["redact_pii"] = bool(redact_pii)
                 if updates:
                     manager.settings.update(updates)
                 return self._json({"success": True, "job_id": job_id})

@@ -132,6 +132,7 @@ async function api(path, options = {}) {
     path === "/api/wechat/connect" ||
     path === "/api/monitor/start" ||
     path === "/api/messages/search" ||
+    path === "/api/chat/ask" ||
     path.startsWith("/api/stats/today") ||
     path === "/api/report/excel";
   const effectiveTimeout = typeof timeoutMs === "number" ? timeoutMs : isLongOp ? 180000 : 30000;
@@ -268,6 +269,9 @@ async function loadSettings() {
   }
   if ($("summaryCustomPrompt") && typeof state.settings.custom_prompt === "string") {
     $("summaryCustomPrompt").value = state.settings.custom_prompt;
+  }
+  if ($("summaryRedactPii")) {
+    $("summaryRedactPii").checked = !!state.settings.redact_pii;
   }
   if (state.settings.secrets_warning) {
     toast(state.settings.secrets_warning, "error");
@@ -784,6 +788,7 @@ async function refreshStats() {
     if (seq !== state.statsSeq) return;
     renderStats(s);
     loadAvailableStatsDates(groupId);
+    loadStatsTrend(groupId, day);
   } catch (e) {
     if (seq === state.statsSeq) toast(e.message, "error");
   } finally {
@@ -833,10 +838,14 @@ function renderLeaderboardRows() {
     const tr = document.createElement("tr");
     tr.title = `平均 ${m.avg_words ?? 0} 字/条 · 末条 ${m.last_time || "--"}`;
     const selfTag = m.is_self ? '<span class="self-tag">我</span>' : "";
+    const badgeIcons = { 话痨冠军: "🏆", 长文王: "✍️", 早起: "🌅", 夜猫子: "🌙" };
+    const badgesHtml = (Array.isArray(m.badges) ? m.badges : [])
+      .map((b) => `<span class="member-badge">${badgeIcons[b] || "✨"}${escapeHtml(b)}</span>`)
+      .join("");
     const rankClass = rank >= 1 && rank <= 3 ? `rank top rank-${rank}` : "rank";
     tr.innerHTML = `<td><span class="${rankClass}">${rank}</span></td><td><strong>${escapeHtml(
       m.nickname
-    )}</strong>${selfTag}</td><td>${fmt(m.count)}</td><td><div class="ratio-wrap"><span class="ratio-line"><i style="width:${ratio}%"></i></span>${ratio}%</div></td><td>${fmt(
+    )}</strong>${selfTag}${badgesHtml}</td><td>${fmt(m.count)}</td><td><div class="ratio-wrap"><span class="ratio-line"><i style="width:${ratio}%"></i></span>${ratio}%</div></td><td>${fmt(
       m.words
     )}</td><td>${escapeHtml(m.first_time || "--")}</td>`;
     frag.appendChild(tr);
@@ -863,6 +872,7 @@ function renderStats(s) {
   $("kpiPeakCount").textContent = s.peak_hour_count ? `${s.peak_hour_count} 条` : "";
 
   renderLeaderboardRows();
+  renderHotWords(s.hot_words || []);
 
   const chart = $("hourlyChart");
   chart.innerHTML = "";
@@ -919,6 +929,86 @@ function renderProviders() {
     Object.entries(providerDefaults).forEach(([id, v]) => kinds.add(new Option(v[0], id)));
   }
   if (!state.providers.length) loadProviderForm("");
+}
+
+function renderHotWords(words) {
+  const wrap = $("hotWordsWrap");
+  const row = $("hotWordsRow");
+  if (!wrap || !row) return;
+  row.innerHTML = "";
+  const list = Array.isArray(words) ? words.filter((w) => w && w.word) : [];
+  if (!list.length) {
+    wrap.classList.add("hidden");
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  list.forEach((item) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "hot-word-chip";
+    btn.innerHTML = `<span>${escapeHtml(item.word)}</span><small>${fmt(item.count)}</small>`;
+    btn.title = `点击搜索「${item.word}」`;
+    btn.onclick = () => {
+      switchExploreTab("search");
+      if ($("msgSearchInput")) $("msgSearchInput").value = item.word;
+      const day = $("statsDate")?.value || "";
+      if (day && $("summaryStart") && $("summaryEnd")) {
+        $("summaryStart").value = `${day}T00:00`;
+        $("summaryEnd").value = `${day}T23:59`;
+        setActivePreset("");
+      }
+      $("explorePanel")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      searchLocalMessages();
+    };
+    frag.appendChild(btn);
+  });
+  row.appendChild(frag);
+  wrap.classList.remove("hidden");
+}
+
+async function loadStatsTrend(groupId, activeDay) {
+  const wrap = $("trendWrap");
+  const chart = $("trendChart");
+  const meta = $("trendMeta");
+  if (!wrap || !chart) return;
+  if (!groupId) {
+    wrap.classList.add("hidden");
+    return;
+  }
+  try {
+    const data = await api(`/api/stats/trend?group_id=${encodeURIComponent(groupId)}&days=14`);
+    if ($("statsGroup").value !== groupId) return;
+    const points = Array.isArray(data.trend) ? data.trend : [];
+    if (points.length < 2) {
+      wrap.classList.add("hidden");
+      return;
+    }
+    const maxCount = Math.max(1, ...points.map((p) => Number(p.total_messages) || 0));
+    const totalSum = points.reduce((acc, p) => acc + (Number(p.total_messages) || 0), 0);
+    if (meta) meta.textContent = `近 ${points.length} 天累计 ${fmt(totalSum)} 条`;
+    chart.innerHTML = "";
+    const frag = document.createDocumentFragment();
+    points.forEach((p) => {
+      const cnt = Number(p.total_messages) || 0;
+      const h = Math.max(8, Math.round((cnt / maxCount) * 100));
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = `trend-bar-btn${p.date === activeDay ? " is-active" : ""}`;
+      item.dataset.tip = `${p.date} · ${fmt(cnt)} 条 / ${fmt(p.total_members)} 人`;
+      item.innerHTML = `<span class="trend-bar-track"><i style="height:${h}%"></i></span><small>${escapeHtml(
+        p.date.slice(5)
+      )}</small>`;
+      item.onclick = () => {
+        if ($("statsDate")) $("statsDate").value = p.date;
+        refreshStats();
+      };
+      frag.appendChild(item);
+    });
+    chart.appendChild(frag);
+    wrap.classList.remove("hidden");
+  } catch (_) {
+    wrap.classList.add("hidden");
+  }
 }
 
 function updateProviderAddressVisibility() {
@@ -1242,6 +1332,9 @@ async function runSummary() {
     const templateId = $("summaryTemplate")?.value || "general";
     const customPrompt = ($("summaryCustomPrompt")?.value || "").trim();
     const keyword = ($("summaryKeyword")?.value || "").trim();
+    const recentRaw = ($("summaryRecentLimit")?.value || "").trim();
+    const recentLimit = recentRaw ? Number(recentRaw) : undefined;
+    const redactPii = !!$("summaryRedactPii")?.checked;
     const data = await api("/api/summary/run", {
       method: "POST",
       body: JSON.stringify({
@@ -1252,6 +1345,8 @@ async function runSummary() {
         template_id: templateId,
         custom_prompt: customPrompt,
         keyword,
+        recent_limit: recentLimit,
+        redact_pii: redactPii,
       }),
     });
     state.jobId = data.job_id;
@@ -1486,7 +1581,7 @@ function renderSummaryResults(job) {
     card.className = "summary-card";
     card.innerHTML = `<header><div><h3>${escapeHtml(s.group_name)}${tplBadge}${kwBadge}</h3><p>${escapeHtml(s.start)} 至 ${escapeHtml(
       s.end
-    )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button type="button" class="btn btn-tonal btn-xs copy-wechat" title="无星号纯文本排版，适合直接粘贴发到微信群">复制微信纯文本</button><button type="button" class="btn btn-secondary btn-xs copy-summary">复制 MD</button><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
+    )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button type="button" class="btn btn-tonal btn-xs copy-wechat" title="无星号纯文本排版，适合直接粘贴发到微信群">复制微信纯文本</button><button type="button" class="btn btn-tonal btn-xs copy-poster" title="渲染 2x 高清长图海报并复制到剪贴板，可直接 Ctrl+V 发群">复制长图</button><button type="button" class="btn btn-secondary btn-xs save-poster" title="保存 2x 高清 PNG 长图海报">保存长图</button><button type="button" class="btn btn-secondary btn-xs copy-summary">复制 MD</button><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
     )}&group_id=${encodeURIComponent(gid)}&format=md">MD</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
@@ -1527,6 +1622,8 @@ function renderSummaryResults(job) {
         toast(err.message || "复制失败", "error");
       }
     };
+    card.querySelector(".copy-poster").onclick = () => copySummaryPosterPng(s);
+    card.querySelector(".save-poster").onclick = () => downloadSummaryPosterPng(s);
     card.querySelector(".copy-summary").onclick = async () => {
       try {
         await copyText(item.markdown || "");
@@ -1578,6 +1675,360 @@ function renderSummaryResults(job) {
     box.appendChild(e);
   });
   if (!box.children.length) box.innerHTML = '<div class="empty-state">没有生成可用结果</div>';
+}
+
+function _wrapCanvasText(ctx, text, maxWidth) {
+  const lines = [];
+  for (const para of String(text || "").split(/\r?\n/)) {
+    if (!para) {
+      lines.push("");
+      continue;
+    }
+    let cur = "";
+    for (const ch of para) {
+      const next = cur + ch;
+      if (cur && ctx.measureText(next).width > maxWidth) {
+        lines.push(cur);
+        cur = ch;
+      } else {
+        cur = next;
+      }
+    }
+    if (cur) lines.push(cur);
+  }
+  return lines.length ? lines : [""];
+}
+
+function _roundRectPath(ctx, x, y, w, h, r) {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + w, y, x + w, y + h, radius);
+  ctx.arcTo(x + w, y + h, x, y + h, radius);
+  ctx.arcTo(x, y + h, x, y, radius);
+  ctx.arcTo(x, y, x + w, y, radius);
+  ctx.closePath();
+}
+
+function renderSummaryPosterCanvas(summary) {
+  const isLight = document.documentElement.dataset.theme === "light";
+  const palette = isLight
+    ? {
+        bg: "#f4f7fe",
+        card: "#ffffff",
+        well: "#f0f4ff",
+        line: "#dce5f8",
+        ink: "#151d30",
+        soft: "#3f4d6b",
+        muted: "#6b7999",
+        blue: "#4d6bfe",
+        sky: "#0ea5e9",
+        headerA: "#4d6bfe",
+        headerB: "#2563eb",
+      }
+    : {
+        bg: "#0b0f19",
+        card: "#141a2b",
+        well: "#1b233a",
+        line: "#273352",
+        ink: "#f1f5ff",
+        soft: "#c7d3ee",
+        muted: "#8998bd",
+        blue: "#6d89ff",
+        sky: "#38bdf8",
+        headerA: "#3756f5",
+        headerB: "#1e3a8a",
+      };
+  const W = 860;
+  const PAD = 34;
+  const INNER = W - PAD * 2;
+  const FONT = '"Microsoft YaHei UI","PingFang SC","Segoe UI",sans-serif';
+  const measureCanvas = document.createElement("canvas");
+  const mctx = measureCanvas.getContext("2d");
+
+  const blocks = [];
+  const pushSection = (title, items) => {
+    if (!items.length) return;
+    blocks.push({ kind: "section", title, items });
+  };
+  const topics = (summary.topics || []).map((t) =>
+    typeof t === "object" ? `${t.title || "话题"}：${t.summary || ""}` : String(t)
+  );
+  const decisions = (summary.decisions || []).map((d) => (typeof d === "object" ? d.text || "" : String(d)));
+  const todos = (summary.action_items || []).map((a) =>
+    typeof a === "object"
+      ? `${a.task || ""}（负责人：${a.owner || "未明确"} · 截止：${a.deadline || "未明确"}）`
+      : String(a)
+  );
+  const highlights = (summary.highlights || []).map((h) =>
+    typeof h === "object"
+      ? `“${h.quote || ""}” —— ${h.sender || "群友"}${h.context ? `（${h.context}）` : ""}`
+      : `“${h}”`
+  );
+  const links = (summary.links_files || []).map((l) =>
+    typeof l === "object" ? `[${l.type || "资源"}] ${l.value || ""}` : String(l)
+  );
+  const questions = (summary.open_questions || []).map((q) => (typeof q === "object" ? q.question || "" : String(q)));
+  const active = (summary.active_members || []).map((m) =>
+    typeof m === "object" ? `${m.name || ""}：${m.contribution || ""}` : String(m)
+  );
+
+  pushSection("🔥 主要话题", topics);
+  pushSection("✅ 关键结论", decisions);
+  pushSection("📌 待办事项", todos);
+  pushSection("💬 群聊金句", highlights);
+  pushSection("🔗 重要链接 / 文件", links);
+  pushSection("❓ 未解决问题", questions);
+  pushSection("🌟 活跃成员", active);
+
+  // First pass: measure total height cleanly.
+  mctx.font = `16px ${FONT}`;
+  const heroLines = _wrapCanvasText(mctx, summary.core_summary || "暂无核心摘要", INNER - 64);
+  const heroH = 54 + heroLines.length * 26 + 22;
+
+  let bodyH = 0;
+  blocks.forEach((b) => {
+    mctx.font = `15px ${FONT}`;
+    b.wrapped = b.items.map((txt, idx) => _wrapCanvasText(mctx, `${idx + 1}. ${txt}`, INNER - 56));
+    const linesCount = b.wrapped.reduce((acc, arr) => acc + arr.length, 0);
+    b.height = 46 + linesCount * 24 + b.wrapped.length * 10 + 18;
+    bodyH += b.height + 16;
+  });
+
+  const headerH = 148;
+  const footerH = 52;
+  const totalH = Math.min(12000, PAD + headerH + 18 + heroH + 18 + bodyH + footerH + PAD);
+
+  const scale = 2;
+  const canvas = document.createElement("canvas");
+  canvas.width = W * scale;
+  canvas.height = totalH * scale;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(scale, scale);
+
+  // Canvas background
+  ctx.fillStyle = palette.bg;
+  ctx.fillRect(0, 0, W, totalH);
+
+  let y = PAD;
+  // Header banner
+  const grad = ctx.createLinearGradient(PAD, y, PAD + INNER, y + headerH);
+  grad.addColorStop(0, palette.headerA);
+  grad.addColorStop(1, palette.headerB);
+  _roundRectPath(ctx, PAD, y, INNER, headerH, 22);
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  ctx.fillStyle = "rgba(255,255,255,0.16)";
+  ctx.beginPath();
+  ctx.arc(PAD + INNER - 54, y + 48, 62, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = "#ffffff";
+  ctx.font = `700 26px ${FONT}`;
+  const titleText = `${summary.group_name || "群聊"} · AI 群聊总结`;
+  const titleLines = _wrapCanvasText(ctx, titleText, INNER - 60);
+  ctx.fillText(titleLines[0], PAD + 26, y + 52);
+
+  ctx.fillStyle = "rgba(255,255,255,0.88)";
+  ctx.font = `14px ${FONT}`;
+  ctx.fillText(`🕒 ${summary.start || ""} 至 ${summary.end || ""}`, PAD + 26, y + 88);
+  const subBits = [`📊 共 ${fmt(summary.message_count)} 条文字消息`];
+  if (summary.template_name) subBits.push(`模板：${summary.template_name}`);
+  if (summary.keyword) subBits.push(`关键词：${summary.keyword}`);
+  ctx.fillText(subBits.join("  ·  "), PAD + 26, y + 116);
+
+  y += headerH + 18;
+
+  // Core summary card
+  _roundRectPath(ctx, PAD, y, INNER, heroH, 18);
+  ctx.fillStyle = palette.card;
+  ctx.fill();
+  ctx.strokeStyle = palette.line;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  _roundRectPath(ctx, PAD + 18, y + 46, 4, heroH - 64, 2);
+  ctx.fillStyle = palette.blue;
+  ctx.fill();
+
+  ctx.fillStyle = palette.blue;
+  ctx.font = `700 16px ${FONT}`;
+  ctx.fillText("💡 核心摘要", PAD + 22, y + 32);
+
+  ctx.fillStyle = palette.ink;
+  ctx.font = `16px ${FONT}`;
+  let ty = y + 62;
+  heroLines.forEach((line) => {
+    ctx.fillText(line, PAD + 34, ty);
+    ty += 26;
+  });
+  y += heroH + 18;
+
+  // Section cards
+  blocks.forEach((b) => {
+    _roundRectPath(ctx, PAD, y, INNER, b.height, 18);
+    ctx.fillStyle = palette.card;
+    ctx.fill();
+    ctx.strokeStyle = palette.line;
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    ctx.fillStyle = palette.blue;
+    ctx.font = `700 16px ${FONT}`;
+    ctx.fillText(b.title, PAD + 22, y + 32);
+
+    ctx.fillStyle = palette.soft;
+    ctx.font = `15px ${FONT}`;
+    let sy = y + 60;
+    b.wrapped.forEach((lines) => {
+      lines.forEach((line) => {
+        ctx.fillText(line, PAD + 26, sy);
+        sy += 24;
+      });
+      sy += 10;
+    });
+    y += b.height + 16;
+  });
+
+  // Footer
+  ctx.fillStyle = palette.muted;
+  ctx.font = `12.5px ${FONT}`;
+  ctx.fillText("🐳 微信群聊 AI 总结助手 · 本地只读微信 4.x · 隐私零落盘", PAD + 8, totalH - PAD - 12);
+  return canvas;
+}
+
+function downloadSummaryPosterPng(summary) {
+  try {
+    const canvas = renderSummaryPosterCanvas(summary);
+    const link = document.createElement("a");
+    const safeGroup = String(summary.group_name || "群聊").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 32);
+    const dayPart = String(summary.end || summary.start || "").slice(0, 10) || todayDateStr();
+    link.download = `${safeGroup}_${dayPart}_总结海报.png`;
+    link.href = canvas.toDataURL("image/png");
+    link.click();
+    toast("已保存 2x 高清总结海报长图", "success");
+  } catch (err) {
+    toast(err.message || "生成海报失败", "error");
+  }
+}
+
+async function copySummaryPosterPng(summary) {
+  try {
+    const canvas = renderSummaryPosterCanvas(summary);
+    if (!navigator.clipboard || typeof ClipboardItem === "undefined") {
+      downloadSummaryPosterPng(summary);
+      toast("当前浏览器不支持直接复制图片，已改为下载 PNG 长图", "success");
+      return;
+    }
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    if (!blob) throw new Error("无法生成 PNG 图片");
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+    toast("已复制高清总结长图，可在微信中直接 Ctrl+V 发送", "success");
+  } catch (_) {
+    downloadSummaryPosterPng(summary);
+    toast("剪贴板写入图片受限，已改为自动下载 PNG 长图", "success");
+  }
+}
+
+function switchExploreTab(tab) {
+  const isAsk = tab === "ask";
+  if ($("tabBtnSearch")) {
+    $("tabBtnSearch").classList.toggle("active", !isAsk);
+    $("tabBtnSearch").setAttribute("aria-selected", String(!isAsk));
+  }
+  if ($("tabBtnAsk")) {
+    $("tabBtnAsk").classList.toggle("active", isAsk);
+    $("tabBtnAsk").setAttribute("aria-selected", String(isAsk));
+  }
+  if ($("tabPaneSearch")) $("tabPaneSearch").classList.toggle("hidden", isAsk);
+  if ($("tabPaneAsk")) $("tabPaneAsk").classList.toggle("hidden", !isAsk);
+}
+
+function exportFilteredMessages(fmt) {
+  const groups = selectedGroups();
+  if (!groups.length) return toast("请先连接微信并选择群聊", "error");
+  const start = $("summaryStart").value;
+  const end = $("summaryEnd").value;
+  if (!start || !end) return toast("请先选择时间范围", "error");
+  const keyword = ($("msgSearchInput")?.value || "").trim();
+  const params = new URLSearchParams({
+    group_id: groups.map((g) => g.id).join(","),
+    start,
+    end,
+    format: fmt,
+  });
+  if (keyword) params.set("keyword", keyword);
+  window.location.href = `/api/messages/export?${params.toString()}`;
+}
+
+async function askGroupChat() {
+  const question = ($("askInput")?.value || "").trim();
+  if (!question) return toast("请输入想问的问题", "error");
+  const groups = selectedGroups();
+  if (!groups.length) return toast("请先连接微信并选择群聊", "error");
+  const providerId = $("summaryProvider").value;
+  if (!providerId) return toast("请先在设置中配置 AI 平台", "error");
+  const start = $("summaryStart").value;
+  const end = $("summaryEnd").value;
+  if (!start || !end) return toast("请先选择时间范围", "error");
+
+  const btn = $("btnAskChat");
+  const box = $("askResult");
+  btn.disabled = true;
+  btn.textContent = "思考中…";
+  box.classList.remove("hidden");
+  box.innerHTML = '<div class="empty-state compact">小鲸鱼正在检索相关聊天记录并整理回答…</div>';
+  try {
+    const data = await api("/api/chat/ask", {
+      method: "POST",
+      body: JSON.stringify({
+        group_ids: groups.map((g) => g.id),
+        start,
+        end,
+        provider_id: providerId,
+        question,
+        redact_pii: !!$("summaryRedactPii")?.checked,
+      }),
+    });
+    const evList = Array.isArray(data.evidence) ? data.evidence : [];
+    const evHtml = evList.length
+      ? `<div class="ask-evidence"><h5>原文依据（${evList.length} 条）</h5>${evList
+          .map(
+            (e) =>
+              `<div class="ask-ev-item"><strong>${escapeHtml(e.sender || "未知")}</strong> · <span>${escapeHtml(
+                e.group || ""
+              )} ${escapeHtml(e.time || "")}</span><p>“${escapeHtml(e.quote || "")}”</p></div>`
+          )
+          .join("")}</div>`
+      : "";
+    const metaParts = [`检索 ${fmt(data.scanned_messages)} 条（精选 ${fmt(data.matched_context)} 条上下文）`];
+    if (data.elapsed_seconds) metaParts.push(`耗时 ${data.elapsed_seconds}s`);
+    if (data.usage?.total_tokens) metaParts.push(`${fmt(data.usage.total_tokens)} Tokens`);
+    box.innerHTML = `<div class="ask-card"><header><strong>${
+      data.found ? "💡 AI 回答" : "ℹ️ 未找到直接记录"
+    }</strong><div class="summary-tools"><span class="ask-meta">${escapeHtml(
+      metaParts.join(" · ")
+    )}</span><button type="button" class="btn btn-tonal btn-xs copy-ask-btn">复制问答</button></div></header><p class="ask-answer">${escapeHtml(
+      data.answer || ""
+    )}</p>${evHtml}</div>`;
+    box.querySelector(".copy-ask-btn").onclick = async () => {
+      const evLines = evList.map((e) => `- ${e.sender} (${e.time}): “${e.quote}”`).join("\n");
+      const plain = `Q: ${question}\nA: ${data.answer || ""}` + (evLines ? `\n\n依据：\n${evLines}` : "");
+      try {
+        await copyText(plain);
+        toast("已复制问答与依据", "success");
+      } catch (err) {
+        toast(err.message || "复制失败", "error");
+      }
+    };
+  } catch (e) {
+    box.innerHTML = `<div class="error-note">${escapeHtml(e.message)}</div>`;
+    toast(e.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "向群聊提问";
+  }
 }
 
 function highlightKeywordHtml(text, keyword) {
@@ -1730,6 +2181,7 @@ function bind() {
       if (e.key === "Escape" && $("statsSearch").value) {
         $("statsSearch").value = "";
         renderLeaderboardRows();
+  renderHotWords(s.hot_words || []);
       }
     });
   }
@@ -1743,6 +2195,7 @@ function bind() {
         state.statsSortDir = key === "first_time" ? "asc" : "desc";
       }
       renderLeaderboardRows();
+  renderHotWords(s.hot_words || []);
     };
     th.onclick = toggleSort;
     th.addEventListener("keydown", (e) => {
@@ -1792,6 +2245,25 @@ function bind() {
       runSummary();
     };
   }
+  if ($("tabBtnSearch")) $("tabBtnSearch").onclick = () => switchExploreTab("search");
+  if ($("tabBtnAsk")) $("tabBtnAsk").onclick = () => switchExploreTab("ask");
+  if ($("btnExportMsgsMd")) $("btnExportMsgsMd").onclick = () => exportFilteredMessages("md");
+  if ($("btnExportMsgsTxt")) $("btnExportMsgsTxt").onclick = () => exportFilteredMessages("txt");
+  if ($("btnAskChat")) $("btnAskChat").onclick = askGroupChat;
+  if ($("askInput")) {
+    $("askInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        askGroupChat();
+      }
+    });
+  }
+  document.querySelectorAll(".ask-chip").forEach((chip) => {
+    chip.onclick = () => {
+      if ($("askInput")) $("askInput").value = chip.dataset.ask || chip.textContent;
+      askGroupChat();
+    };
+  });
   $("btnSaveSchedule").onclick = saveSchedule;
   document.addEventListener("click", (event) => {
     if (!$("groupSelect").contains(event.target)) toggleGroupDropdown(false);

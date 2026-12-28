@@ -202,10 +202,12 @@
               </select></label>
             </div>
             <details id="summaryExtraDetails" class="summary-extra">
-              <summary>高级选项（关键词聚焦筛选 · 自定义补充提示词）</summary>
+              <summary>高级选项（关键词聚焦 · 最近 N 条 · 自定义提示词 · 隐私脱敏）</summary>
               <div class="summary-extra-grid">
                 <label>关键词聚焦（可选，空格=且，| =或）<input id="summaryKeyword" class="form-control" placeholder="例如：发版 | 上线，留空则总结全部消息" autocomplete="off"></label>
                 <label>自定义补充指令（可选）<input id="summaryCustomPrompt" class="form-control" placeholder="例如：重点列出报价与时间节点，语气更精炼" autocomplete="off"></label>
+                <label>仅总结最近 N 条（可选，留空不限）<input id="summaryRecentLimit" type="number" min="10" max="50000" step="50" class="form-control" placeholder="例如：200 或 500"></label>
+                <label class="extra-checkbox-label"><input id="summaryRedactPii" type="checkbox"><span>发送云端前自动脱敏（手机号 / 邮箱 / 证件号）</span></label>
               </div>
             </details>
             <div class="action-row summary-action-row">
@@ -278,17 +280,43 @@
           </div>
         </article>
 
-        <article class="panel glass-card search-panel">
+        <article id="explorePanel" class="panel glass-card search-panel">
           <div class="panel-header">
-            <div class="section-heading"><h2>本地群聊关键词搜索</h2><p>在已选群聊与当前总结时段内纯内存检索，零正文落盘</p></div>
-            <span id="msgSearchBadge" class="badge badge-gray">待检索</span>
+            <div class="section-heading">
+              <h2>本地检索 · AI 问问群聊</h2>
+              <p>基于已选群聊与当前总结时段纯内存分析，零正文落盘</p>
+            </div>
+            <div class="mode-tabs" role="tablist" aria-label="探索模式">
+              <button id="tabBtnSearch" type="button" class="mode-tab active" role="tab" aria-selected="true">关键词搜索</button>
+              <button id="tabBtnAsk" type="button" class="mode-tab" role="tab" aria-selected="false">问问群聊</button>
+            </div>
           </div>
-          <div class="inline-controls">
-            <input id="msgSearchInput" class="form-control" placeholder="输入关键词（空格表示同时包含，| 表示任意包含）" aria-label="搜索历史群聊消息" autocomplete="off">
-            <button id="btnMsgSearch" type="button" class="btn btn-primary">搜索消息</button>
-            <button id="btnMsgSearchSummarize" type="button" class="btn btn-tonal hidden" title="将当前搜索词带入 AI 总结">AI 总结此话题</button>
+
+          <div id="tabPaneSearch" class="tab-pane">
+            <div class="inline-controls">
+              <input id="msgSearchInput" class="form-control" placeholder="输入关键词（空格表示同时包含，| 表示任意包含）" aria-label="搜索历史群聊消息" autocomplete="off">
+              <button id="btnMsgSearch" type="button" class="btn btn-primary">搜索消息</button>
+              <button id="btnMsgSearchSummarize" type="button" class="btn btn-tonal hidden" title="将当前搜索词带入 AI 总结">AI 总结此话题</button>
+              <button id="btnExportMsgsMd" type="button" class="btn btn-secondary" title="导出当前时间范围（或筛选结果）为 Markdown">导出 MD</button>
+              <button id="btnExportMsgsTxt" type="button" class="btn btn-secondary" title="导出当前时间范围（或筛选结果）为纯文本">导出 TXT</button>
+              <span id="msgSearchBadge" class="badge badge-gray">待检索</span>
+            </div>
+            <div id="msgSearchResults" class="search-results hidden"></div>
           </div>
-          <div id="msgSearchResults" class="search-results hidden"></div>
+
+          <div id="tabPaneAsk" class="tab-pane hidden">
+            <div class="preset-row ask-presets" aria-label="快捷提问">
+              <button type="button" class="preset-chip ask-chip" data-ask="这段时间大家最终达成了哪些决定或结论？">达成了哪些结论？</button>
+              <button type="button" class="preset-chip ask-chip" data-ask="有哪些需要跟进的待办事项、负责人和截止时间？">有哪些待办与截止？</button>
+              <button type="button" class="preset-chip ask-chip" data-ask="群里分享了哪些重要链接、工具或文档？">分享了哪些资源链接？</button>
+              <button type="button" class="preset-chip ask-chip" data-ask="有哪些还没解决的问题或存在分歧的讨论？">有哪些未决问题？</button>
+            </div>
+            <div class="inline-controls">
+              <input id="askInput" class="form-control" placeholder="直接问群聊：例如“周五活动定在几点？”或“谁发了接口文档？”" aria-label="向群聊提问" autocomplete="off">
+              <button id="btnAskChat" type="button" class="btn btn-deepseek">向群聊提问</button>
+            </div>
+            <div id="askResult" class="ask-result hidden"></div>
+          </div>
         </article>
 
         <article class="panel glass-card">
@@ -313,6 +341,17 @@
             </table>
           </div>
           <div id="hourlyChart" class="hourly-chart"></div>
+          <div id="hotWordsWrap" class="hot-words-wrap hidden">
+            <span class="sub-section-label">今日高频热词（点击即搜）</span>
+            <div id="hotWordsRow" class="hot-words-row"></div>
+          </div>
+          <div id="trendWrap" class="trend-wrap hidden">
+            <div class="trend-header">
+              <span class="sub-section-label">近期活跃趋势（点击柱条切换日期）</span>
+              <span id="trendMeta" class="trend-meta"></span>
+            </div>
+            <div id="trendChart" class="trend-chart"></div>
+          </div>
           <div class="action-row right">
             <button id="btnCopyBrief" type="button" class="btn btn-tonal">复制排行榜简报</button>
             <button id="btnExcel" type="button" class="btn btn-secondary">导出当天 Excel</button>
