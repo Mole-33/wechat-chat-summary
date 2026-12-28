@@ -1968,7 +1968,7 @@ function renderSummaryResults(job) {
     card.dataset.cardIndex = String(cardIndex);
     card.innerHTML = `<header><div><h3>${isCombined ? "🐳 " : ""}${escapeHtml(s.group_name)}${modelBadge}${dedupBadge}${tplBadge}${moodBadge}${kwBadge}</h3><p>${escapeHtml(s.start)} 至 ${escapeHtml(
       s.end
-    )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button type="button" class="btn btn-tonal btn-xs ask-about-summary" title="带上此总结作为上下文继续向群聊追问细节">🔍 追问</button><button type="button" class="btn btn-tonal btn-xs copy-wechat" title="无星号纯文本排版，适合直接粘贴发到微信群">复制微信纯文本</button><button type="button" class="btn btn-tonal btn-xs copy-poster" title="渲染 2x 高清长图海报并复制到剪贴板，可直接 Ctrl+V 发群">复制长图</button><button type="button" class="btn btn-secondary btn-xs save-poster" title="保存 2x 高清 PNG 长图海报">保存长图</button><button type="button" class="btn btn-secondary btn-xs push-webhook" title="推送此总结到已配置的企业微信 / 钉钉 / 飞书 Webhook">推送 Webhook</button><button type="button" class="btn btn-secondary btn-xs save-vault" title="归档为带 YAML 属性的 Obsidian Markdown 笔记">归档笔记库</button><button type="button" class="btn btn-secondary btn-xs copy-summary">复制 MD</button><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
+    )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button type="button" class="btn btn-tonal btn-xs ask-about-summary" title="带上此总结作为上下文继续向群聊追问细节">🔍 追问</button><button type="button" class="btn btn-tonal btn-xs copy-wechat" title="无星号纯文本排版，适合直接粘贴发到微信群">复制微信纯文本</button><button type="button" class="btn btn-tonal btn-xs copy-anon-wechat" title="将真实昵称替换为成员A/B并遮蔽手机号/密钥后复制到剪贴板，适合对外安全分享">🛡 复制脱敏版</button><button type="button" class="btn btn-tonal btn-xs copy-poster" title="渲染 2x 高清长图海报并复制到剪贴板，可直接 Ctrl+V 发群">复制长图</button><button type="button" class="btn btn-secondary btn-xs save-poster" title="保存 2x 高清 PNG 长图海报">保存长图</button><button type="button" class="btn btn-secondary btn-xs push-webhook" title="推送此总结到已配置的企业微信 / 钉钉 / 飞书 Webhook">推送 Webhook</button><button type="button" class="btn btn-secondary btn-xs save-vault" title="归档为带 YAML 属性的 Obsidian Markdown 笔记">归档笔记库</button><button type="button" class="btn btn-secondary btn-xs copy-summary">复制 MD</button><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
     )}&group_id=${encodeURIComponent(gid)}&format=md">MD</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
@@ -2015,6 +2015,22 @@ function renderSummaryResults(job) {
         toast(err.message || "复制失败", "error");
       }
     };
+    const copyAnonBtn = card.querySelector(".copy-anon-wechat");
+    if (copyAnonBtn) {
+      copyAnonBtn.onclick = async () => {
+        try {
+          const text = await api(
+            `/api/summary/download?id=${encodeURIComponent(job.id)}&group_id=${encodeURIComponent(
+              gid
+            )}&format=wechat&anonymize=1`
+          );
+          await copyText(String(text || ""));
+          toast("已复制脱敏分享版总结（昵称已匿名化，敏感信息已遮蔽）", "success");
+        } catch (err) {
+          toast(err.message || "复制脱敏版失败", "error");
+        }
+      };
+    }
     card.querySelector(".copy-poster").onclick = () => copySummaryPosterPng(s);
     card.querySelector(".save-poster").onclick = () => downloadSummaryPosterPng(s);
     card.querySelector(".push-webhook").onclick = (ev) => pushSummaryToWebhook(job.id, gid, ev.currentTarget);
@@ -2745,6 +2761,7 @@ function exportFilteredMessages(fmt) {
   const end = $("summaryEnd").value;
   if (!start || !end) return toast("请先选择时间范围", "error");
   const keyword = ($("msgSearchInput")?.value || "").trim();
+  const sender = ($("msgSearchSender")?.value || "").trim();
   const params = new URLSearchParams({
     group_id: groups.map((g) => g.id).join(","),
     start,
@@ -2752,6 +2769,7 @@ function exportFilteredMessages(fmt) {
     format: fmt,
   });
   if (keyword) params.set("keyword", keyword);
+  if (sender) params.set("sender", sender);
   window.location.href = `/api/messages/export?${params.toString()}`;
 }
 

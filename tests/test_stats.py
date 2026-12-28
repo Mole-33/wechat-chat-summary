@@ -1126,6 +1126,26 @@ class TestStatsAndPrivacy(unittest.TestCase):
         # Original dict must remain untouched.
         self.assertIn("张三", raw["core_summary"])
 
+        # Period brief adapts heading wording cleanly for multi-day ranges.
+        from core.reporter import ReportGenerator
+        from core.models import GroupDailySummary
+
+        period_summary = GroupDailySummary(
+            group_name="研发群",
+            date_str="2026-09-10 ~ 2026-09-16（共 7 天）",
+            total_messages=42,
+            total_members_spoke=5,
+            total_words=600,
+            peak_hour=10,
+            peak_hour_count=12,
+            member_stats=[],
+            hourly_distribution={h: 0 for h in range(24)},
+        )
+        brief = ReportGenerator(Path(self.tmp.name)).generate_text_brief(period_summary)
+        self.assertIn("周期统计简报", brief)
+        self.assertIn("累计发言总量", brief)
+        self.assertNotIn("今日发言总量", brief)
+
 
 if __name__ == "__main__":
     unittest.main()

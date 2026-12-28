@@ -2041,13 +2041,23 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertEqual(s_data["results"][0]["sender"], "李四")
         self.assertEqual(s_data["senders"][0]["sender"], "李四")
 
-        # 3. Offline topic history API returns cached SQLite topic hits.
+        # 3. Offline topic history API returns cached SQLite topic hits & sender-filtered export works cleanly.
         self.manager.storage.replace_daily_topics("g1@chatroom", "2026-09-17", [{"word": "压测", "count": 6}])
         st_t, _, body_t = self._raw_request("GET", "/api/stats/topics?q=%E5%8E%8B%E6%B5%8B", headers=auth)
         self.assertEqual(st_t, 200)
         t_data = json.loads(body_t)
         self.assertEqual(len(t_data["topics"]), 1)
         self.assertEqual(t_data["topics"][0]["hit_count"], 6)
+
+        st_exp, _, body_exp = self._raw_request(
+            "GET",
+            "/api/messages/export?group_id=g1@chatroom&start=2026-09-17T00:00&end=2026-09-17T23:59&format=md&sender=%E6%9D%8E%E5%9B%9B",
+            headers=auth,
+        )
+        self.assertEqual(st_exp, 200)
+        exp_text = body_exp.decode("utf-8")
+        self.assertIn("李四", exp_text)
+        self.assertNotIn("张三", exp_text)
 
         # 4. Static UI hooks for windowed pagination, sender search, offline topic history, anonymized export & force refresh.
         _, _, html_bytes = self._raw_request("GET", "/")

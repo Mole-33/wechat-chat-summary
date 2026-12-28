@@ -48,13 +48,16 @@ class ReportGenerator:
         return self._console
 
     def generate_text_brief(self, summary: GroupDailySummary, top_n: int = 10) -> str:
-        """生成精炼美观的微信群排行榜文字简报（可直接复制发到群内）"""
+        """生成精炼美观的微信群排行榜文字简报（自动适配单日与周/月周期统计，可直接复制发群）"""
+        is_period = "~" in str(summary.date_str or "")
+        scope_prefix = "累计" if is_period else "今日"
+        title_suffix = "周期统计简报" if is_period else "聊天日报"
         lines = [
-            f"📊 【{summary.group_name}】{summary.date_str} 聊天日报",
+            f"📊 【{summary.group_name}】{summary.date_str} {title_suffix}",
             "═" * 32,
-            f"💬 今日发言总量：{summary.total_messages:,} 条",
-            f"👥 今日发言人数：{summary.total_members_spoke} 人",
-            f"📝 今日总字数：{summary.total_words:,} 字",
+            f"💬 {scope_prefix}发言总量：{summary.total_messages:,} 条",
+            f"👥 {'活跃' if is_period else '今日'}发言人数：{summary.total_members_spoke} 人",
+            f"📝 {scope_prefix}总字数：{summary.total_words:,} 字",
         ]
 
         if summary.peak_hour is not None:
@@ -64,9 +67,9 @@ class ReportGenerator:
 
         lines.append("═" * 32)
         if not summary.member_stats:
-            lines.append("🏆 今日暂无群员发言记录")
+            lines.append(f"🏆 {'该周期' if is_period else '今日'}暂无群员发言记录")
         else:
-            lines.append(f"🏆 今日发言活跃榜 TOP {min(top_n, len(summary.member_stats))}：")
+            lines.append(f"🏆 {'周期' if is_period else '今日'}发言活跃榜 TOP {min(top_n, len(summary.member_stats))}：")
 
             medal_map = {1: "🥇", 2: "🥈", 3: "🥉"}
             for stat in summary.member_stats[:top_n]:

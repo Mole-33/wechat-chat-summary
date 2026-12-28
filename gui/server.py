@@ -1573,6 +1573,7 @@ class GUIStateManager:
         *,
         fmt: str = "md",
         keyword: str = "",
+        sender: str = "",
     ) -> tuple[str, str, str, str]:
         """Build an on-demand chat log export in memory without writing to persistent storage."""
         if end <= start:
@@ -1583,6 +1584,8 @@ class GUIStateManager:
         if not self.reader.connected:
             raise RuntimeError("请先连接微信账号")
         engine = getattr(self, "engine", None)
+        clean_sender = str(sender or "").replace("\x00", "").strip()
+        sender_needle = clean_sender.casefold()
         rows = []
         names = []
         try:
@@ -1598,6 +1601,8 @@ class GUIStateManager:
                 msgs = self._apply_noise_filters(msgs)
                 if keyword:
                     msgs = filter_messages_by_keyword(msgs, keyword)
+                if sender_needle:
+                    msgs = [m for m in msgs if sender_needle in str(m.sender_nickname or "").casefold()]
                 rows.extend(msgs)
             if not rows:
                 raise ValueError("当前条件下没有可导出的文字消息")
@@ -1612,6 +1617,7 @@ class GUIStateManager:
                     "start": start.isoformat(sep=" ", timespec="seconds"),
                     "end": end.isoformat(sep=" ", timespec="seconds"),
                     "keyword": keyword,
+                    "sender": clean_sender,
                     "count": len(rows),
                     "messages": [
                         {
@@ -1631,6 +1637,8 @@ class GUIStateManager:
                 ]
                 if keyword:
                     lines.append(f"筛选关键词：{keyword}")
+                if clean_sender:
+                    lines.append(f"筛选发言人：{clean_sender}")
                 lines.append("")
                 for m in rows:
                     prefix = f"[{m.group_name}] " if len(names) > 1 else ""
@@ -1640,7 +1648,8 @@ class GUIStateManager:
                 f"# {title} 聊天记录",
                 "",
                 f"> 时间：{start:%Y-%m-%d %H:%M:%S} 至 {end:%Y-%m-%d %H:%M:%S} · 共 {len(rows)} 条"
-                + (f" · 关键词：{keyword}" if keyword else ""),
+                + (f" · 关键词：{keyword}" if keyword else "")
+                + (f" · 发言人：{clean_sender}" if clean_sender else ""),
                 "",
             ]
             for m in rows:
@@ -2422,8 +2431,9 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 end = _parse_datetime(query.get("end", [""])[0], "结束时间")
                 fmt = str(query.get("format", ["md"])[0] or "md")
                 keyword = str(query.get("keyword", [""])[0] or "")
+                sender = str(query.get("sender", [""])[0] or "")
                 text, ext, mime, safe = manager.export_messages_text(
-                    group_ids, start, end, fmt=fmt, keyword=keyword,
+                    group_ids, start, end, fmt=fmt, keyword=keyword, sender=sender,
                 )
                 body = text.encode("utf-8")
                 self.send_response(200)
