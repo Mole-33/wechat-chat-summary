@@ -46,6 +46,7 @@ from core.summarizer import (
     _strip_reasoning_blocks,
     ask_group_messages,
     combine_group_summaries,
+    compute_summary_fingerprint,
     extract_shared_resources,
     filter_messages_by_keyword,
     filter_noise_messages,
@@ -362,6 +363,12 @@ class GUIStateManager:
             self._summary_job_lock = threading.RLock()
         if not hasattr(self, "_current_summary_job_id"):
             self._current_summary_job_id = ""
+        if not hasattr(self, "_chunk_checkpoint_cache"):
+            self._chunk_checkpoint_cache: Dict[str, Dict] = {}
+        if not hasattr(self, "_chunk_checkpoint_lock"):
+            self._chunk_checkpoint_lock = threading.Lock()
+        if not hasattr(self, "_summary_dedup_cache"):
+            self._summary_dedup_cache: Dict[str, Dict[str, Any]] = {}
 
     def get_summary_job(self, job_id: str) -> Optional[Dict[str, Any]]:
         self._ensure_summary_job_state()
@@ -992,6 +999,7 @@ class GUIStateManager:
             if engine is not None:
                 messages = [m for m in messages if not engine.is_system_message(m.content, m.msg_type)]
             messages = self._apply_noise_filters(messages)
+            self._ensure_summary_job_state()
             result = summarize_messages(
                 client,
                 group["name"],
@@ -1005,6 +1013,8 @@ class GUIStateManager:
                 redact_pii=bool(job.get("redact_pii", False)),
                 self_names=self._self_names_for_group(gid),
                 custom_templates=custom_tpls,
+                chunk_cache=self._chunk_checkpoint_cache,
+                chunk_cache_lock=self._chunk_checkpoint_lock,
             )
         finally:
             messages.clear()
@@ -1627,6 +1637,7 @@ class GUIStateManager:
         provider_id: str, automatic: bool = False,
         *, template_id: str = "", custom_prompt: str = "", keyword: str = "",
         recent_limit: Optional[int] = None, redact_pii: Optional[bool] = None,
+        force_refresh: bool = False,
     ) -> str:
         group_ids = list(dict.fromkeys(group_ids))
         if not group_ids:
@@ -1822,23 +1833,57 @@ class GUIStateManager:
                         if bound in valid_tpl_ids:
                             per_group_tpl = bound
                     self_names = self._self_names_for_group(group_id)
-                    result = summarize_messages(
-                        client, group["name"], start, end, messages, progress,
-                        cancel_event=cancel_event,
+                    model_name = str((getattr(client, "profile", {}) or {}).get("model") or "").strip()
+                    dedup_key = compute_summary_fingerprint(
+                        group_id,
+                        start,
+                        end,
+                        messages,
                         template_id=per_group_tpl,
                         custom_prompt=effective_custom_prompt,
                         keyword=clean_keyword,
                         recent_limit=effective_recent_limit,
                         redact_pii=effective_redact,
-                        self_names=self_names,
-                        custom_templates=custom_tpls,
+                        model=model_name,
                     )
-                    with self._summary_job_lock:
-                        job["results"][group_id] = {
+                    cached_entry = None
+                    if not force_refresh:
+                        with self._summary_job_lock:
+                            raw_cached = self._summary_dedup_cache.get(dedup_key)
+                            if isinstance(raw_cached, dict):
+                                cached_entry = copy.deepcopy(raw_cached)
+                    if cached_entry is not None:
+                        if isinstance(cached_entry.get("summary"), dict):
+                            cached_entry["summary"]["deduplicated"] = True
+                            cached_entry["summary"]["elapsed_seconds"] = 0.0
+                        with self._summary_job_lock:
+                            job["results"][group_id] = cached_entry
+                            job["message"] = f"【{group['name']}】命中本次会话去重缓存（0 Token）"
+                    else:
+                        result = summarize_messages(
+                            client, group["name"], start, end, messages, progress,
+                            cancel_event=cancel_event,
+                            template_id=per_group_tpl,
+                            custom_prompt=effective_custom_prompt,
+                            keyword=clean_keyword,
+                            recent_limit=effective_recent_limit,
+                            redact_pii=effective_redact,
+                            self_names=self_names,
+                            custom_templates=custom_tpls,
+                            chunk_cache=self._chunk_checkpoint_cache,
+                            chunk_cache_lock=self._chunk_checkpoint_lock,
+                        )
+                        fresh_entry = {
                             "summary": result,
                             "markdown": summary_to_markdown(result),
                             "wechat_text": summary_to_wechat_text(result),
                         }
+                        with self._summary_job_lock:
+                            job["results"][group_id] = fresh_entry
+                            self._summary_dedup_cache[dedup_key] = copy.deepcopy(fresh_entry)
+                            while len(self._summary_dedup_cache) > 64:
+                                oldest_fp = next(iter(self._summary_dedup_cache))
+                                self._summary_dedup_cache.pop(oldest_fp, None)
                     storage = getattr(self, "storage", None)
                     if storage is not None:
                         storage.set_meta(f"last_manual_summary_end:{group_id}", end.isoformat())
@@ -2030,7 +2075,10 @@ class GUIStateManager:
                 event.set()
             self._summary_cancel_events.clear()
             self.summary_jobs.clear()
+            self._summary_dedup_cache.clear()
             self._current_summary_job_id = ""
+        with self._chunk_checkpoint_lock:
+            self._chunk_checkpoint_cache.clear()
         self.disconnect()
         storage = getattr(self, "storage", None)
         if storage is not None and callable(getattr(storage, "checkpoint_wal", None)):
@@ -2988,6 +3036,8 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     kwargs["recent_limit"] = recent_limit
                 if redact_pii is not None:
                     kwargs["redact_pii"] = redact_pii
+                if bool(payload.get("force_refresh", False)):
+                    kwargs["force_refresh"] = True
                 job_id = manager.start_summary_job(
                     group_ids, start, end,
                     provider_id, **kwargs,

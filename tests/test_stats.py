@@ -1038,6 +1038,60 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertIn("[REDACTED_KEY]", rendered)
         self.assertIn("[REDACTED_TOKEN]", rendered)
 
+    def test_chunk_checkpoint_resumes_after_partial_failure_without_recharging_succeeded_chunks(self):
+        import json
+
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 9, i), "研发群", "张三", f"第 {i} 条较长的讨论内容用于触发多段切分 " * 40, sender_id="u1")
+            for i in range(1, 20)
+        ]
+        checkpoint_cache = {}
+        call_count = {"n": 0}
+
+        class FlakyThenOkClient:
+            profile = {"model": "deepseek-chat"}
+
+            def __init__(self, fail_second: bool):
+                self.fail_second = fail_second
+
+            def chat(self, _sys, user):
+                call_count["n"] += 1
+                if self.fail_second and "第 2/" in user:
+                    raise RuntimeError("模拟第 2 段网络超时")
+                return {
+                    "content": json.dumps({"core_summary": f"分段摘要 #{call_count['n']}", "topics": []}, ensure_ascii=False),
+                    "usage": {"total_tokens": 50},
+                }
+
+        # Run 1 fails on chunk 2, but chunk 1 is preserved in checkpoint_cache!
+        with self.assertRaisesRegex(RuntimeError, "模拟第 2 段"):
+            summarize_messages(
+                FlakyThenOkClient(fail_second=True),
+                "研发群",
+                datetime(2026, 9, 17, 9, 0),
+                datetime(2026, 9, 17, 10, 0),
+                msgs,
+                chunk_token_limit=1000,
+                max_workers=1,
+                chunk_cache=checkpoint_cache,
+            )
+        self.assertGreaterEqual(len(checkpoint_cache), 1)
+        calls_after_fail = call_count["n"]
+
+        # Run 2 resumes: already-completed chunk(s) hit checkpoint_cache at 0 LLM calls!
+        res = summarize_messages(
+            FlakyThenOkClient(fail_second=False),
+            "研发群",
+            datetime(2026, 9, 17, 9, 0),
+            datetime(2026, 9, 17, 10, 0),
+            msgs,
+            chunk_token_limit=1000,
+            max_workers=1,
+            chunk_cache=checkpoint_cache,
+        )
+        self.assertGreaterEqual(res.get("reused_chunks", 0), 1)
+        self.assertLess(call_count["n"] - calls_after_fail, res["chunk_count"] + 1)
+
 
 if __name__ == "__main__":
     unittest.main()

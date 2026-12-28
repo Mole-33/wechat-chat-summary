@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import concurrent.futures
+import copy
+import hashlib
 import html
 import json
 import re
@@ -936,6 +938,38 @@ def parse_pasted_chat_text(raw_text: str, title: str = "粘贴聊天记录") -> 
     return messages
 
 
+def compute_summary_fingerprint(
+    group_id: str,
+    start: datetime,
+    end: datetime,
+    messages: Iterable[ChatMessage],
+    *,
+    template_id: str = "general",
+    custom_prompt: str = "",
+    keyword: str = "",
+    recent_limit: Optional[int] = None,
+    redact_pii: bool = False,
+    model: str = "",
+) -> str:
+    """Compute a privacy-safe SHA-256 fingerprint for in-memory duplicate summary deduplication."""
+    h = hashlib.sha256()
+    header = (
+        f"{group_id}\0{start.isoformat(timespec='seconds')}\0{end.isoformat(timespec='seconds')}\0"
+        f"{template_id}\0{custom_prompt}\0{keyword}\0{recent_limit}\0{int(bool(redact_pii))}\0{model}"
+    )
+    h.update(header.encode("utf-8"))
+    count = 0
+    for msg in (messages or []):
+        count += 1
+        h.update(
+            f"\n{msg.id}|{msg.timestamp.isoformat(timespec='seconds')}|{msg.sender_nickname}|{msg.content}".encode(
+                "utf-8", errors="replace"
+            )
+        )
+    h.update(f"\0count={count}".encode("ascii"))
+    return h.hexdigest()
+
+
 def summarize_messages(
     client: CompatibleAIClient,
     group_name: str,
@@ -955,6 +989,8 @@ def summarize_messages(
     redact_pii: bool = False,
     self_names: Optional[List[str]] = None,
     custom_templates: Optional[Iterable[Dict[str, Any]]] = None,
+    chunk_cache: Optional[Dict[str, Dict]] = None,
+    chunk_cache_lock: Optional[threading.Lock] = None,
 ) -> Dict:
     non_empty = [m for m in (messages or []) if (m.content or "").replace("\x00", "").strip()]
     clean_keyword = str(keyword or "").replace("\x00", "").strip()
@@ -996,6 +1032,11 @@ def summarize_messages(
 
     progress_lock = threading.Lock()
     usage_lock = threading.Lock()
+    cache_lock = chunk_cache_lock or threading.Lock()
+    reused_chunks = 0
+    model_name = str(profile.get("model") or "").strip()
+    clean_self_names = [str(n).strip() for n in dict.fromkeys(self_names or []) if str(n or "").strip()]
+    clean_self_key = "|".join(clean_self_names)
     usage_totals = {
         "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
         "api_calls": 0, "repair_calls": 0,
@@ -1014,13 +1055,31 @@ def summarize_messages(
     def summarize_chunk(
         index: int, chunk: str, active_cancel: Optional[threading.Event] = None,
     ) -> Tuple[int, Dict]:
-        nonlocal completed_calls
+        nonlocal completed_calls, reused_chunks
         effective_cancel = active_cancel if active_cancel is not None else cancel_event
         check_cancelled(effective_cancel)
+        chunk_key = ""
+        if chunk_cache is not None:
+            chunk_key = hashlib.sha256(
+                f"{resolved_template_id}\0{custom_prompt}\0{model_name}\0{clean_keyword}\0{clean_self_key}\0{chunk}".encode(
+                    "utf-8", errors="replace"
+                )
+            ).hexdigest()
+            with cache_lock:
+                cached = chunk_cache.get(chunk_key)
+            if isinstance(cached, dict):
+                with progress_lock:
+                    reused_chunks += 1
+                    completed_calls += 1
+                    emit_progress(
+                        completed_calls,
+                        total_calls,
+                        f"已断点复用第 {index}/{total_chunks} 段（免重复计费）",
+                    )
+                return index - 1, copy.deepcopy(cached)
         with progress_lock:
             emit_progress(completed_calls, total_calls, f"正在调用 AI 总结第 {index}/{total_chunks} 段")
         keyword_note = f"关键词聚焦：{clean_keyword}\n" if clean_keyword else ""
-        clean_self_names = [str(n).strip() for n in dict.fromkeys(self_names or []) if str(n or "").strip()]
         self_note = (
             f"当前用户（“我”）在群中的名称：{' / '.join(clean_self_names)}（请把 @我、回复我、指派给我或我重点参与的事项整理到 about_me 中，无则留空数组）。\n"
             if clean_self_names
@@ -1035,6 +1094,12 @@ def summarize_messages(
             client, prompt, usage_totals, usage_lock,
             cancel_event=effective_cancel, system_prompt=effective_system_prompt,
         )
+        if chunk_cache is not None and chunk_key:
+            with cache_lock:
+                chunk_cache[chunk_key] = copy.deepcopy(parsed)
+                while len(chunk_cache) > 256:
+                    oldest_key = next(iter(chunk_cache))
+                    chunk_cache.pop(oldest_key, None)
         with progress_lock:
             completed_calls += 1
             emit_progress(completed_calls, total_calls, f"已完成第 {index}/{total_chunks} 段")
@@ -1160,9 +1225,10 @@ def summarize_messages(
     result["usage"] = usage_totals
     result["template_id"] = resolved_template_id
     result["template_name"] = template_meta["name"]
-    model_name = str(profile.get("model") or "").strip()
     if model_name:
         result["model"] = model_name
+    if reused_chunks > 0:
+        result["reused_chunks"] = reused_chunks
     if clean_keyword:
         result["keyword"] = clean_keyword
     if redact_pii:

@@ -1917,6 +1917,66 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         for needle in ("extractSharedResources", "copyResourcesMarkdown", "retrySummaryGroup", "recordSessionTokens"):
             self.assertIn(needle, js_text)
 
+    def test_duplicate_summary_deduplication_and_force_refresh(self):
+        from core.models import ChatMessage
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "研发群", "member_count": 3}
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda gid, gname, _s, _e, progress=None: [
+                ChatMessage(datetime(2026, 9, 17, 10, 0), gname, "张三", "今晚发版确认", sender_id="u1"),
+            ],
+            self_display_names=lambda _gid: [],
+        )
+        llm_calls = {"n": 0}
+
+        class CountingClient:
+            profile = {"model": "deepseek-chat"}
+
+            def chat(self, _s, _u):
+                llm_calls["n"] += 1
+                return {
+                    "content": json.dumps({"core_summary": f"第 {llm_calls['n']} 次生成"}, ensure_ascii=False),
+                    "usage": {"total_tokens": 30},
+                }
+
+        def run_and_wait(force_refresh=False):
+            with patch.object(self.manager, "_client", return_value=CountingClient()):
+                st, _, body = self._raw_request(
+                    "POST",
+                    "/api/summary/run",
+                    body=json.dumps({
+                        "group_ids": ["g1@chatroom"],
+                        "start": "2026-09-17T00:00",
+                        "end": "2026-09-17T23:59",
+                        "provider_id": "p1",
+                        "force_refresh": force_refresh,
+                    }).encode("utf-8"),
+                    headers=auth,
+                )
+                self.assertEqual(st, 200)
+                jid = json.loads(body)["job_id"]
+                for _ in range(80):
+                    job = self.manager.get_summary_job(jid)
+                    if job and job.get("status") in {"completed", "failed"}:
+                        return job
+                    time.sleep(0.02)
+            raise AssertionError("job timed out")
+
+        job1 = run_and_wait(force_refresh=False)
+        self.assertEqual(llm_calls["n"], 1)
+        self.assertFalse(job1["results"]["g1@chatroom"]["summary"].get("deduplicated", False))
+
+        # Second identical run hits in-memory deduplication cache (0 extra LLM calls!).
+        job2 = run_and_wait(force_refresh=False)
+        self.assertEqual(llm_calls["n"], 1)
+        self.assertTrue(job2["results"]["g1@chatroom"]["summary"].get("deduplicated"))
+
+        # Third run with force_refresh=True bypasses dedup and calls LLM fresh.
+        job3 = run_and_wait(force_refresh=True)
+        self.assertEqual(llm_calls["n"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
