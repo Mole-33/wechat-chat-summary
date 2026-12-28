@@ -31,6 +31,7 @@ except ImportError:  # pragma: no cover
     def ensure_app_dirs() -> None:
         pass
 from core.ai_client import APIClientCancelledError, APIClientError, CompatibleAIClient
+from core.autostart import autostart_status, set_autostart
 from core.notifications import notify
 from core.reporter import ReportGenerator
 from core.secure_settings import SettingsStore
@@ -1909,7 +1910,55 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     groups_list = list(manager.groups.values())
                 return self._json({"groups": groups_list})
             if path == "/api/settings":
-                return self._json(manager.settings.public_settings())
+                pub = manager.settings.public_settings()
+                pub["autostart"] = autostart_status()
+                return self._json(pub)
+            if path == "/api/settings/export":
+                pub = manager.settings.public_settings()
+                export_payload = {
+                    "schema_version": 1,
+                    "app_name": APP_NAME,
+                    "app_version": APP_VERSION,
+                    "exported_at": datetime.now().isoformat(timespec="seconds"),
+                    "settings": {
+                        k: pub.get(k)
+                        for k in (
+                            "daily_summary_time",
+                            "schedule_enabled",
+                            "summary_template",
+                            "custom_prompt",
+                            "redact_pii",
+                            "group_templates",
+                            "watch_keywords",
+                            "watch_notify_desktop",
+                            "watch_notify_webhook",
+                            "watch_cooldown_seconds",
+                            "webhook_kind",
+                            "webhook_auto_schedule",
+                            "poster_theme",
+                            "selected_groups",
+                            "proxy_url",
+                            "proxy_username",
+                        )
+                    },
+                    "providers": [
+                        {k: v for k, v in p.items() if k not in {"api_key", "api_key_saved", "proxy_password"}}
+                        for p in (pub.get("providers") or [])
+                    ],
+                }
+                body = (json.dumps(export_payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header(
+                    "Content-Disposition",
+                    f'attachment; filename="wechat-summary-settings-{date.today().isoformat()}.json"',
+                )
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self._send_security_headers()
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if path == "/api/messages/live":
                 since_raw = query.get("since_version", [""])[0]
                 with manager._lock:
@@ -2209,6 +2258,88 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("不支持的海报风格")
                 manager.settings.set("poster_theme", theme)
                 return self._json({"success": True, "poster_theme": theme})
+            if path == "/api/settings/autostart":
+                return self._json({"success": True, **set_autostart(bool(payload.get("enabled")))})
+            if path == "/api/settings/import":
+                raw_settings = payload.get("settings")
+                if not isinstance(raw_settings, dict):
+                    raise ValueError("配置备份文件格式无效，缺少 settings 字段")
+                updates: Dict[str, Any] = {}
+                if "daily_summary_time" in raw_settings:
+                    val_t = str(raw_settings.get("daily_summary_time") or "23:30")
+                    datetime.strptime(val_t, "%H:%M")
+                    updates["daily_summary_time"] = val_t
+                if "schedule_enabled" in raw_settings:
+                    updates["schedule_enabled"] = bool(raw_settings["schedule_enabled"])
+                if "summary_template" in raw_settings:
+                    tpl = str(raw_settings.get("summary_template") or "general").strip().lower()
+                    if tpl in SUMMARY_TEMPLATES:
+                        updates["summary_template"] = tpl
+                if "custom_prompt" in raw_settings:
+                    updates["custom_prompt"] = str(raw_settings.get("custom_prompt") or "").replace("\x00", "").strip()[:1000]
+                if "redact_pii" in raw_settings:
+                    updates["redact_pii"] = bool(raw_settings["redact_pii"])
+                if isinstance(raw_settings.get("group_templates"), dict):
+                    updates["group_templates"] = {
+                        str(k).strip(): str(v).strip().lower()
+                        for k, v in raw_settings["group_templates"].items()
+                        if str(k).strip() and str(v).strip().lower() in SUMMARY_TEMPLATES
+                    }
+                if "watch_keywords" in raw_settings:
+                    updates["watch_keywords"] = _parse_watch_keywords(raw_settings.get("watch_keywords"))
+                if "watch_notify_desktop" in raw_settings:
+                    updates["watch_notify_desktop"] = bool(raw_settings["watch_notify_desktop"])
+                if "watch_notify_webhook" in raw_settings:
+                    updates["watch_notify_webhook"] = bool(raw_settings["watch_notify_webhook"])
+                if "watch_cooldown_seconds" in raw_settings:
+                    try:
+                        updates["watch_cooldown_seconds"] = max(10, min(int(raw_settings["watch_cooldown_seconds"]), 3600))
+                    except (TypeError, ValueError):
+                        pass
+                if "webhook_kind" in raw_settings:
+                    wk = str(raw_settings.get("webhook_kind") or "wecom").strip().lower()
+                    if wk in WEBHOOK_KINDS:
+                        updates["webhook_kind"] = wk
+                if "webhook_auto_schedule" in raw_settings:
+                    updates["webhook_auto_schedule"] = bool(raw_settings["webhook_auto_schedule"])
+                if "poster_theme" in raw_settings:
+                    pt = str(raw_settings.get("poster_theme") or "deepseek").strip().lower()
+                    if pt in {"deepseek", "newspaper", "minimal", "terminal"}:
+                        updates["poster_theme"] = pt
+                if isinstance(raw_settings.get("selected_groups"), list):
+                    updates["selected_groups"] = [
+                        {"id": str(g.get("id") or "").strip(), "name": str(g.get("name") or "").strip()}
+                        for g in raw_settings["selected_groups"]
+                        if isinstance(g, dict) and str(g.get("id") or "").strip()
+                    ][:100]
+                if updates:
+                    manager.settings.update(updates)
+                if raw_settings.get("proxy_url"):
+                    try:
+                        manager.settings.set_proxy(
+                            str(raw_settings.get("proxy_url") or ""),
+                            str(raw_settings.get("proxy_username") or ""),
+                        )
+                    except ValueError:
+                        pass
+                imported_providers = 0
+                raw_providers = payload.get("providers")
+                if isinstance(raw_providers, list):
+                    for item in raw_providers[:20]:
+                        if not isinstance(item, dict):
+                            continue
+                        safe_item = {k: v for k, v in item.items() if k not in {"api_key", "proxy_password"}}
+                        try:
+                            manager.settings.upsert_provider(safe_item)
+                            imported_providers += 1
+                        except ValueError:
+                            continue
+                return self._json({
+                    "success": True,
+                    "imported_fields": len(updates),
+                    "imported_providers": imported_providers,
+                    "message": f"已导入 {len(updates)} 项配置与 {imported_providers} 个平台模板（出于安全原因不含密钥，请按需补填 API Key）",
+                })
             if path == "/api/settings/watch-keywords":
                 cleaned_kw = _parse_watch_keywords(payload.get("keywords", ""))
                 updates: Dict[str, Any] = {"watch_keywords": cleaned_kw}

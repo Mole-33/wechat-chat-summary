@@ -48,7 +48,7 @@ jobs:
           python -m pytest -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build Windows x64 portable package
+      - name: Build Windows x64 portable ZIP and standalone EXE
         shell: pwsh
         run: |
           $version = (python -c "import config; print(config.APP_VERSION)").Trim()
@@ -57,14 +57,63 @@ jobs:
           .\tools\build_portable.ps1 -Python python
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $zipPath = "dist\WeChatAISummary-v$version-windows-x64.zip"
+          $exePath = "dist\WeChatAISummary-v$version-windows-x64.exe"
           if (-not (Test-Path -LiteralPath $zipPath)) { throw "Missing artifact: $zipPath" }
-          $sha256 = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if (-not (Test-Path -LiteralPath $exePath)) { throw "Missing artifact: $exePath" }
+          $zipSha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $exeSha = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
           "VERSION=$version" >> $env:GITHUB_OUTPUT
           "TAG=$tag" >> $env:GITHUB_OUTPUT
           "ZIP_PATH=$zipPath" >> $env:GITHUB_OUTPUT
           "ZIP_NAME=$(Split-Path -Leaf $zipPath)" >> $env:GITHUB_OUTPUT
-          "ZIP_SHA256=$sha256" >> $env:GITHUB_OUTPUT
+          "ZIP_SHA256=$zipSha" >> $env:GITHUB_OUTPUT
+          "EXE_PATH=$exePath" >> $env:GITHUB_OUTPUT
+          "EXE_NAME=$(Split-Path -Leaf $exePath)" >> $env:GITHUB_OUTPUT
+          "EXE_SHA256=$exeSha" >> $env:GITHUB_OUTPUT
         id: build
+
+      - name: Smoke test standalone single-file EXE
+        shell: pwsh
+        env:
+          EXE_PATH: ${{ steps.build.outputs.EXE_PATH }}
+          VERSION: ${{ steps.build.outputs.VERSION }}
+        run: |
+          $smokeHome = Join-Path $env:RUNNER_TEMP "wechat-ai-summary-exe-smoke"
+          if (Test-Path -LiteralPath $smokeHome) { Remove-Item -LiteralPath $smokeHome -Recurse -Force }
+          New-Item -ItemType Directory -Path $smokeHome -Force | Out-Null
+          $env:WECHAT_AI_SUMMARY_HOME = $smokeHome
+          $env:WECHAT_AI_SUMMARY_NO_BROWSER = "1"
+          $proc = Start-Process -FilePath (Resolve-Path $env:EXE_PATH) -PassThru
+          try {
+            $instPath = Join-Path $smokeHome "logs\instance.json"
+            $record = $null
+            for ($i = 0; $i -lt 60; $i++) {
+              if (Test-Path -LiteralPath $instPath) {
+                try {
+                  $record = Get-Content -LiteralPath $instPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                  if ($record.port -and $record.token) { break }
+                } catch {}
+              }
+              if ($proc.HasExited) { throw "Standalone EXE exited prematurely with code $($proc.ExitCode)" }
+              Start-Sleep -Milliseconds 500
+            }
+            if (-not $record -or -not $record.port) { throw "Timed out waiting for standalone EXE to write instance.json" }
+            $base = "http://127.0.0.1:$($record.port)"
+            $hb = Invoke-RestMethod -Uri "$base/api/heartbeat" -TimeoutSec 5
+            if ($hb.version -ne $env:VERSION) { throw "Heartbeat version mismatch: $($hb.version) != $env:VERSION" }
+            $html = Invoke-WebRequest -Uri "$base/" -UseBasicParsing -TimeoutSec 5
+            if ($html.StatusCode -ne 200 -or $html.Content -notmatch "微信群聊 AI 总结助手") {
+              throw "Standalone EXE failed to serve bundled index.html"
+            }
+            Invoke-RestMethod -Uri "$base/api/shutdown" -Method Post -Body "{}" -ContentType "application/json" -Headers @{ "X-Session-Token" = $record.token } -TimeoutSec 5 | Out-Null
+            if (-not $proc.WaitForExit(15000)) {
+              $proc.Kill()
+              throw "Standalone EXE did not shut down cleanly within 15s"
+            }
+            Write-Host "Standalone EXE smoke test PASSED (port=$($record.port), version=$($hb.version))"
+          } finally {
+            if (-not $proc.HasExited) { $proc.Kill() }
+          }
 
       - name: Build signed update-manifest.json (when signing key secret is configured)
         id: manifest
@@ -104,6 +153,8 @@ jobs:
         shell: pwsh
         env:
           VERSION: ${{ steps.build.outputs.VERSION }}
+          EXE_NAME: ${{ steps.build.outputs.EXE_NAME }}
+          EXE_SHA256: ${{ steps.build.outputs.EXE_SHA256 }}
           ZIP_NAME: ${{ steps.build.outputs.ZIP_NAME }}
           ZIP_SHA256: ${{ steps.build.outputs.ZIP_SHA256 }}
           HAS_MANIFEST: ${{ steps.manifest.outputs.HAS_MANIFEST }}
@@ -127,9 +178,11 @@ jobs:
             $lines += ""
           }
           $lines += @(
-            "### 下载",
-            "- Windows x64 便携版：``$env:ZIP_NAME``",
-            "- ZIP SHA-256：``$env:ZIP_SHA256``",
+            "### 下载方式（二选一，配置数据共用 ``%LOCALAPPDATA%\WeChatAISummary``）",
+            "- **单文件绿色版 EXE（推荐，下载即双击运行，免解压）**：``$env:EXE_NAME``",
+            "  - EXE SHA-256：``$env:EXE_SHA256``",
+            "- **目录解压便携版 ZIP（解压后秒开启动更快）**：``$env:ZIP_NAME``",
+            "  - ZIP SHA-256：``$env:ZIP_SHA256``",
             "- 构建提交：``$($env:SHORT_SHA.Substring(0, 7))``"
           )
           if ($env:HAS_MANIFEST -eq "true") {
@@ -144,6 +197,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.build.outputs.TAG }}
           VERSION: ${{ steps.build.outputs.VERSION }}
+          EXE_PATH: ${{ steps.build.outputs.EXE_PATH }}
           ZIP_PATH: ${{ steps.build.outputs.ZIP_PATH }}
           HAS_MANIFEST: ${{ steps.manifest.outputs.HAS_MANIFEST }}
           REPO: ${{ github.repository }}
@@ -151,7 +205,7 @@ jobs:
         run: |
           $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
           $title = "微信群聊 AI 总结助手 v$env:VERSION"
-          $assets = @($env:ZIP_PATH)
+          $assets = @($env:EXE_PATH, $env:ZIP_PATH)
           if ($env:HAS_MANIFEST -eq "true" -and (Test-Path -LiteralPath "dist\update-manifest.json")) {
             $assets += "dist\update-manifest.json"
           }

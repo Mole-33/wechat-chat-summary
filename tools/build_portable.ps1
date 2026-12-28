@@ -16,16 +16,32 @@ Push-Location $ProjectRoot
 try {
     $Version = (& $Python -c "import config; print(config.APP_VERSION)").Trim()
     if ($LASTEXITCODE -ne 0 -or -not $Version) { throw "无法读取应用版本号" }
-    & $Python -m PyInstaller --noconfirm --clean --onedir --windowed `
-        --name $Name `
-        --add-data "gui\static;gui\static" `
-        --hidden-import winotify `
-        --collect-all winotify `
-        --exclude-module rich `
-        --exclude-module pytest `
-        --exclude-module tkinter `
-        gui_app.py
-    if ($LASTEXITCODE -ne 0) { throw "PyInstaller 构建失败" }
+
+    $BuildDir = Join-Path $ProjectRoot "build"
+    $IconPath = Join-Path $BuildDir "app_icon.ico"
+    $VersionFile = Join-Path $BuildDir "version_info.txt"
+    & $Python "tools\generate_icon.py" --ico $IconPath --version-file $VersionFile --version $Version
+    if ($LASTEXITCODE -ne 0) { throw "生成应用图标与版本信息失败" }
+
+    $CommonArgs = @(
+        "--noconfirm",
+        "--clean",
+        "--windowed",
+        "--icon", $IconPath,
+        "--version-file", $VersionFile,
+        "--add-data", "gui\static;gui\static",
+        "--hidden-import", "winotify",
+        "--hidden-import", "core.tray",
+        "--hidden-import", "core.autostart",
+        "--collect-all", "winotify",
+        "--exclude-module", "rich",
+        "--exclude-module", "pytest",
+        "--exclude-module", "tkinter"
+    )
+
+    # 1. 目录解压秒开便携版 (--onedir -> ZIP)
+    & $Python -m PyInstaller --onedir --name $Name @CommonArgs gui_app.py
+    if ($LASTEXITCODE -ne 0) { throw "PyInstaller 便携目录版构建失败" }
 
     $Target = Join-Path $ProjectRoot "dist\$Name"
     Copy-Item -LiteralPath "README.md","Changelog.txt","LICENSE","THIRD_PARTY_NOTICES.md" -Destination $Target -Force
@@ -45,9 +61,21 @@ try {
     $Zip = Join-Path $ProjectRoot "dist\$Name-v$Version-windows-x64.zip"
     if (Test-Path -LiteralPath $Zip) { Remove-Item -LiteralPath $Zip -Force }
     Compress-Archive -Path "$Target\*" -DestinationPath $Zip -CompressionLevel Optimal
-    $Hash = (Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash.ToLowerInvariant()
-    Write-Host "构建完成: $Zip"
-    Write-Host "SHA256:   $Hash"
+    $ZipHash = (Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash.ToLowerInvariant()
+
+    # 2. 单文件免解压绿色版 (--onefile -> 独立 .exe)
+    $SingleExeBase = "$Name-v$Version-windows-x64"
+    & $Python -m PyInstaller --onefile --name $SingleExeBase @CommonArgs gui_app.py
+    if ($LASTEXITCODE -ne 0) { throw "PyInstaller 单文件 EXE 构建失败" }
+
+    $Exe = Join-Path $ProjectRoot "dist\$SingleExeBase.exe"
+    if (-not (Test-Path -LiteralPath $Exe)) { throw "未找到生成的单文件 EXE: $Exe" }
+    $ExeHash = (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash.ToLowerInvariant()
+
+    Write-Host "便携目录版构建完成: $Zip"
+    Write-Host "ZIP SHA256: $ZipHash"
+    Write-Host "单文件 EXE 构建完成: $Exe"
+    Write-Host "EXE SHA256: $ExeHash"
 } finally {
     Pop-Location
 }

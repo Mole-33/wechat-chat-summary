@@ -297,12 +297,39 @@ def run() -> None:
         LOGGER.info("本地服务已启动：http://127.0.0.1:%s", port)
         state.restore_saved_session_async()
 
+        tray = None
+        if sys.platform == "win32" and os.getenv("WECHAT_AI_SUMMARY_NO_BROWSER") != "1":
+            try:
+                from core.tray import WindowsTrayIcon
+
+                def _open_logs_folder() -> None:
+                    try:
+                        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+                        os.startfile(LOGS_DIR.resolve())
+                    except OSError:
+                        pass
+
+                def _request_exit() -> None:
+                    state.should_exit = True
+
+                tray = WindowsTrayIcon(
+                    f"{APP_NAME} v{APP_VERSION}（双击打开看板）",
+                    on_open=lambda: launch_default_browser(dashboard_url),
+                    on_logs=_open_logs_folder,
+                    on_exit=_request_exit,
+                )
+                tray.start()
+            except Exception as exc:
+                LOGGER.debug("启动系统托盘失败（已忽略）：%s", exc)
+
         try:
             if not launch_default_browser(dashboard_url):
                 show_error(f"无法自动打开默认浏览器，请手动访问：\n{dashboard_url}", log_path)
             while not state.should_exit:
                 time.sleep(0.5)
         finally:
+            if tray is not None:
+                tray.stop()
             _clear_instance_record(port)
             state.cleanup()
             server.shutdown()

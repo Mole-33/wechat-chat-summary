@@ -306,6 +306,11 @@ async function loadSettings() {
   if ($("webhookWatchPush")) $("webhookWatchPush").checked = !!state.settings.watch_notify_webhook;
   if ($("vaultDirInput")) $("vaultDirInput").value = state.settings.vault_dir || "";
   if ($("vaultAutoSchedule")) $("vaultAutoSchedule").checked = !!state.settings.vault_auto_schedule;
+  if ($("autostartEnabled")) {
+    const autoInfo = state.settings.autostart || {};
+    $("autostartEnabled").checked = !!autoInfo.enabled;
+    $("autostartEnabled").disabled = autoInfo.supported === false;
+  }
   if ($("posterThemeSelect") && state.settings.poster_theme) {
     if ([...$("posterThemeSelect").options].some((o) => o.value === state.settings.poster_theme)) {
       $("posterThemeSelect").value = state.settings.poster_theme;
@@ -1665,8 +1670,25 @@ function renderSummaryResults(job) {
         : "";
     bar.innerHTML = `<span>本次共生成 <strong>${groupEntries.length}</strong> 个群聊总结</span><div class="summary-tools"><button type="button" class="btn btn-deepseek btn-xs combine-summary-btn">${
       hasCombined ? "🐳 重新生成跨群联合总览" : "🐳 生成跨群联合总览"
-    }</button>${todoBtnHtml}<button type="button" class="btn btn-tonal btn-xs copy-all-wechat">复制全部微信纯文本</button><button type="button" class="btn btn-secondary btn-xs copy-all-summary">复制全部 Markdown</button></div>`;
+    }</button>${todoBtnHtml}<button type="button" class="btn btn-tonal btn-xs copy-all-wechat">复制全部微信纯文本</button><button type="button" class="btn btn-secondary btn-xs copy-all-summary">复制全部 Markdown</button><button type="button" class="btn btn-secondary btn-xs toggle-all-cards" data-collapsed="false">全部收起</button></div>`;
     bar.querySelector(".combine-summary-btn").onclick = (ev) => combineSummaryJob(job.id, ev.currentTarget);
+    const toggleAllBtn = bar.querySelector(".toggle-all-cards");
+    if (toggleAllBtn) {
+      toggleAllBtn.onclick = () => {
+        const nextCollapsed = toggleAllBtn.dataset.collapsed !== "true";
+        toggleAllBtn.dataset.collapsed = String(nextCollapsed);
+        toggleAllBtn.textContent = nextCollapsed ? "全部展开" : "全部收起";
+        box.querySelectorAll(".summary-card").forEach((cardEl) => {
+          const content = cardEl.querySelector(".summary-content");
+          const btn = cardEl.querySelector(".toggle-summary-card");
+          if (content) content.classList.toggle("hidden", nextCollapsed);
+          if (btn) {
+            btn.textContent = nextCollapsed ? "展开" : "收起";
+            btn.setAttribute("aria-expanded", String(!nextCollapsed));
+          }
+        });
+      };
+    }
     const allTodosBtn = bar.querySelector(".copy-all-todos");
     if (allTodosBtn) {
       allTodosBtn.onclick = async () => {
@@ -1720,8 +1742,24 @@ function renderSummaryResults(job) {
       }
     };
     box.appendChild(bar);
+    const jumpBar = document.createElement("div");
+    jumpBar.className = "summary-jump-bar";
+    entries.forEach(([gid, item], idx) => {
+      const s = item.summary || {};
+      const pill = document.createElement("button");
+      pill.type = "button";
+      pill.className = `preset-chip${gid === "__combined__" ? " preset-active" : ""}`;
+      const label = gid === "__combined__" ? "🐳 跨群联合总览" : `${s.group_name || gid} (${fmt(s.message_count)})`;
+      pill.textContent = label;
+      pill.onclick = () => {
+        const target = box.querySelector(`[data-card-index="${idx}"]`);
+        target?.scrollIntoView({ behavior: "smooth", block: "start" });
+      };
+      jumpBar.appendChild(pill);
+    });
+    box.appendChild(jumpBar);
   }
-  entries.forEach(([gid, item]) => {
+  entries.forEach(([gid, item], cardIndex) => {
     const s = item.summary || {};
     const isCombined = gid === "__combined__" || !!s.is_combined;
     const usageText =
@@ -1797,6 +1835,7 @@ function renderSummaryResults(job) {
     const card = document.createElement("article");
     card.className = `summary-card${isCombined ? " is-combined" : ""}`;
     card.dataset.groupName = s.group_name || "群聊";
+    card.dataset.cardIndex = String(cardIndex);
     card.innerHTML = `<header><div><h3>${isCombined ? "🐳 " : ""}${escapeHtml(s.group_name)}${tplBadge}${moodBadge}${kwBadge}</h3><p>${escapeHtml(s.start)} 至 ${escapeHtml(
       s.end
     )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button type="button" class="btn btn-tonal btn-xs copy-wechat" title="无星号纯文本排版，适合直接粘贴发到微信群">复制微信纯文本</button><button type="button" class="btn btn-tonal btn-xs copy-poster" title="渲染 2x 高清长图海报并复制到剪贴板，可直接 Ctrl+V 发群">复制长图</button><button type="button" class="btn btn-secondary btn-xs save-poster" title="保存 2x 高清 PNG 长图海报">保存长图</button><button type="button" class="btn btn-secondary btn-xs push-webhook" title="推送此总结到已配置的企业微信 / 钉钉 / 飞书 Webhook">推送 Webhook</button><button type="button" class="btn btn-secondary btn-xs save-vault" title="归档为带 YAML 属性的 Obsidian Markdown 笔记">归档笔记库</button><button type="button" class="btn btn-secondary btn-xs copy-summary">复制 MD</button><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
@@ -2339,6 +2378,37 @@ async function saveVaultSettings() {
   }
 }
 
+async function toggleAutostart(enabled) {
+  try {
+    const res = await api("/api/settings/autostart", {
+      method: "POST",
+      body: JSON.stringify({ enabled: !!enabled }),
+    });
+    toast(res.message || (enabled ? "已开启开机自启动" : "已关闭开机自启动"), "success");
+  } catch (e) {
+    if ($("autostartEnabled")) $("autostartEnabled").checked = !enabled;
+    toast(e.message, "error");
+  }
+}
+
+async function importSettingsFile(file) {
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const res = await api("/api/settings/import", {
+      method: "POST",
+      body: JSON.stringify(parsed),
+    });
+    await loadSettings();
+    toast(res.message || "配置已导入", "success");
+  } catch (e) {
+    toast(e.message || "配置文件解析失败", "error");
+  } finally {
+    if ($("importSettingsFile")) $("importSettingsFile").value = "";
+  }
+}
+
 function exportFilteredMessages(fmt) {
   const groups = selectedGroups();
   if (!groups.length) return toast("请先连接微信并选择群聊", "error");
@@ -2813,6 +2883,16 @@ function bind() {
   if ($("tabBtnPaste")) $("tabBtnPaste").onclick = () => switchExploreTab("paste");
   if ($("btnSummarizePaste")) $("btnSummarizePaste").onclick = summarizePastedText;
   if ($("btnSaveVault")) $("btnSaveVault").onclick = saveVaultSettings;
+  if ($("autostartEnabled")) $("autostartEnabled").onchange = (e) => toggleAutostart(e.target.checked);
+  if ($("btnExportSettings")) {
+    $("btnExportSettings").onclick = () => {
+      window.location.href = "/api/settings/export";
+    };
+  }
+  if ($("btnImportSettings") && $("importSettingsFile")) {
+    $("btnImportSettings").onclick = () => $("importSettingsFile").click();
+    $("importSettingsFile").onchange = (e) => importSettingsFile(e.target.files?.[0]);
+  }
   if ($("posterThemeSelect")) {
     $("posterThemeSelect").onchange = (e) => {
       const theme = e.target.value;
