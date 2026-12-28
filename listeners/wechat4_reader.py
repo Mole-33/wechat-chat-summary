@@ -41,6 +41,12 @@ _RICH_TEXT_TYPE_MAP = {
     "群公告": "notice",
     "笔记": "note",
 }
+_IGNORED_SYSTEM_SESSIONS = frozenset({
+    "weixin", "newsapp", "fmessage", "medianote", "floatbottle", "qmessage",
+    "tmessage", "qqmail", "brandsessionholder", "notifymessage",
+    "chatroom_session_box", "officialaccounts", "service_officialaccounts",
+    "weixinguanhaozhushou", "mphelper", "qqsync",
+})
 
 _PROCESS_CACHE_LOCK = threading.Lock()
 _PROCESS_CACHE_VALUE: Optional[bool] = None
@@ -601,6 +607,7 @@ class WeChat4Reader:
         self._temp: Optional[tempfile.TemporaryDirectory] = None
         self._member_cache: Dict[str, Dict[str, str]] = {}
         self._member_cache_time: Dict[str, float] = {}
+        self._private_chat_ids: Set[str] = set()
         self._live_seen: Dict[str, Tuple[int, Set[tuple]]] = {}
         self._lock = threading.RLock()
 
@@ -717,6 +724,7 @@ class WeChat4Reader:
             self._self_info_loaded = False
             self._member_cache.clear()
             self._member_cache_time.clear()
+            self._private_chat_ids.clear()
             self._live_seen.clear()
             gc.collect()
             if self._temp is not None:
@@ -742,7 +750,7 @@ class WeChat4Reader:
             raise RuntimeError("尚未连接微信数据库")
         return self.db
 
-    def groups(self) -> List[dict]:
+    def groups(self, *, include_private: bool = False) -> List[dict]:
         db = self._require_db()
         try:
             raw_groups = db.get_groups(include_members=False)
@@ -754,9 +762,56 @@ class WeChat4Reader:
                 "id": item.get("username", ""),
                 "name": item.get("name", ""),
                 "member_count": item.get("member_count", 0),
+                "is_private": False,
             })
         groups.sort(key=lambda item: item["name"].casefold())
+        if include_private:
+            groups.extend(self.private_chats(limit=80))
         return groups
+
+    def private_chats(self, limit: int = 80) -> List[dict]:
+        """Return recent 1-on-1 private chat sessions from session.db + contact.db nicknames."""
+        db = self._require_db()
+        get_sessions = getattr(db, "get_sessions", None)
+        if not callable(get_sessions):
+            return []
+        try:
+            sessions = get_sessions(limit=max(10, min(int(limit or 80) * 2, 300)))
+        except Exception as exc:
+            LOGGER.debug("读取最近私聊会话失败（已忽略）：%s", exc)
+            return []
+        usernames: List[str] = []
+        for item in sessions:
+            uname = str(item.get("username") or "").strip()
+            low = uname.casefold()
+            if (
+                not uname
+                or low.endswith("@chatroom")
+                or low.startswith(("gh_", "fake_", "chatroom_"))
+                or low in _IGNORED_SYSTEM_SESSIONS
+            ):
+                continue
+            usernames.append(uname)
+            if len(usernames) >= limit:
+                break
+        if not usernames:
+            return []
+        get_nicks = getattr(db, "get_nicknames", None)
+        nicks = get_nicks(usernames) if callable(get_nicks) else {}
+        chats: List[dict] = []
+        private_ids: Set[str] = set()
+        for uname in dict.fromkeys(usernames):
+            display = self._clean_name(nicks.get(uname)) or uname
+            private_ids.add(uname)
+            chats.append({
+                "id": uname,
+                "name": display,
+                "member_count": 2,
+                "is_private": True,
+            })
+        with self._lock:
+            self._private_chat_ids = private_ids
+        return chats
 
     @staticmethod
     def _clean_name(value) -> str:
@@ -847,6 +902,10 @@ class WeChat4Reader:
         if row.get("is_self") or row.get("sender_id") in (2, "2", 3, "3"):
             sender_id, self_nickname = self._self_identity(db)
             sender = members.get(sender_id) or self_nickname or "我"
+        elif group_id in getattr(self, "_private_chat_ids", ()):
+            # 1-on-1 private chat incoming message belongs to the peer contact.
+            sender_id = str(row.get("sender_username") or group_id or "")
+            sender = group_name or self._clean_name(db.get_nickname(sender_id)) or sender_id
         else:
             sender_id = row.get("sender_username") or str(row.get("sender_id") or "")
             sender = members.get(sender_id)

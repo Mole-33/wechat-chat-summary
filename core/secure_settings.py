@@ -6,6 +6,7 @@ import ctypes
 import json
 import logging
 import os
+import secrets
 import shutil
 import threading
 import urllib.parse
@@ -239,6 +240,8 @@ class SettingsStore:
                 ][:30]
             if str(self._settings.get("webhook_kind") or "wecom").strip().lower() not in WEBHOOK_KINDS:
                 self._settings["webhook_kind"] = "wecom"
+            if str(self._settings.get("schedule_mode") or "daily").strip().lower() not in {"daily", "weekdays", "weekly"}:
+                self._settings["schedule_mode"] = "daily"
 
             self._secrets = {}
             self._secrets_load_failed = False
@@ -446,6 +449,40 @@ class SettingsStore:
                 "watch_notify_webhook": bool(self._settings.get("watch_notify_webhook", False)),
             }
 
+    def mcp_config(self) -> Dict[str, Any]:
+        """Thread-safe snapshot of local MCP server settings including DPAPI-decrypted bearer token."""
+        with self._lock:
+            return {
+                "enabled": bool(self._settings.get("mcp_enabled", False)),
+                "redact_pii": bool(self._settings.get("mcp_redact_pii", True)),
+                "token": str(self._secrets.get("mcp_token") or ""),
+            }
+
+    def set_mcp(
+        self,
+        *,
+        enabled: Optional[bool] = None,
+        redact_pii: Optional[bool] = None,
+        rotate_token: bool = False,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if enabled is not None:
+                self._settings["mcp_enabled"] = bool(enabled)
+            if redact_pii is not None:
+                self._settings["mcp_redact_pii"] = bool(redact_pii)
+            secret_changed = False
+            if rotate_token or (self._settings.get("mcp_enabled") and not self._secrets.get("mcp_token")):
+                self._secrets["mcp_token"] = secrets.token_urlsafe(24)
+                secret_changed = True
+            self._save_settings()
+            if secret_changed:
+                self._save_secrets(force=True)
+            return {
+                "mcp_enabled": bool(self._settings.get("mcp_enabled", False)),
+                "mcp_redact_pii": bool(self._settings.get("mcp_redact_pii", True)),
+                "mcp_token_saved": bool(self._secrets.get("mcp_token")),
+            }
+
     def public_settings(self) -> Dict[str, Any]:
         with self._lock:
             webhook_url = str(self._secrets.get("webhook_url") or "")
@@ -456,6 +493,7 @@ class SettingsStore:
                 "webhook_url_saved": bool(webhook_url),
                 "webhook_url_preview": mask_webhook_url(webhook_url),
                 "webhook_secret_saved": bool(self._secrets.get("webhook_secret")),
+                "mcp_token_saved": bool(self._secrets.get("mcp_token")),
                 "secrets_warning": self.secrets_warning,
             }
 

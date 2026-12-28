@@ -891,6 +891,8 @@ select.form-control{cursor:pointer}
 .paste-textarea{min-height:112px;resize:vertical;line-height:1.6;font-family:inherit}
 .interaction-chip{border-style:dashed}
 .summary-jump-bar{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.inline-check{display:inline-flex;align-items:center;gap:5px;margin:0 0 0 auto;font-size:12px;color:var(--text-soft);cursor:pointer;white-space:nowrap}
+.inline-check input{accent-color:var(--ds-blue)}
 .error-note{
   margin-top:10px;
   border:1px solid color-mix(in srgb,var(--red) 38%,transparent);

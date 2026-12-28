@@ -109,6 +109,7 @@
             <div class="group-dropdown-actions">
               <button id="btnSelectAllGroups" type="button" class="btn btn-secondary btn-xs">全选当前</button>
               <button id="btnClearGroups" type="button" class="btn btn-secondary btn-xs">清空选择</button>
+              <label class="inline-check" title="加载最近 1 对 1 好友私聊会话一同检索或总结"><input id="togglePrivateChats" type="checkbox"> 含私聊</label>
             </div>
             <div id="groupPicker" class="group-picker"><div class="empty-state compact">连接微信后显示群聊</div></div>
           </div>
@@ -413,9 +414,23 @@
 
         <article class="panel glass-card">
           <div class="panel-header">
-            <div class="section-heading"><h2>每日自动总结</h2></div>
+            <div class="section-heading"><h2>定时自动总结</h2></div>
             <label class="switch" aria-label="开启每日自动总结"><input id="scheduleEnabled" type="checkbox"><span></span></label>
           </div>
+          <label>执行频率<select id="scheduleMode" class="form-control">
+            <option value="daily">每天执行</option>
+            <option value="weekdays">仅工作日（周一至周五）</option>
+            <option value="weekly">每周固定日（周报模式）</option>
+          </select></label>
+          <label id="scheduleWeekdayWrap" class="hidden">每周几执行<select id="scheduleWeekday" class="form-control">
+            <option value="0">周一</option>
+            <option value="1">周二</option>
+            <option value="2">周三</option>
+            <option value="3">周四</option>
+            <option value="4" selected>周五</option>
+            <option value="5">周六</option>
+            <option value="6">周日</option>
+          </select></label>
           <label>所有群共用执行时间<input id="scheduleTime" type="time" class="form-control" value="23:30"></label>
           <label>首次回溯时间<input id="firstBackfill" type="datetime-local" class="form-control"></label>
           <p class="form-help">首次回溯时间应用到当前所选群；之后各群从上次成功时间增量总结。仅应用运行时执行。</p>
@@ -463,6 +478,9 @@
             <button id="btnSaveProvider" type="button" class="btn btn-primary">保存平台</button>
             <button id="btnDeleteProvider" type="button" class="btn btn-danger-ghost">删除</button>
           </div>
+          <div class="action-row">
+            <button id="btnDiscoverLocalLLM" type="button" class="btn btn-tonal btn-xs" title="自动探测本机运行中的 Ollama (11434)、LM Studio (1234) 或 vLLM (8000)">🔍 自动发现本机 Ollama / LM Studio</button>
+          </div>
         </section>
         <section>
           <h3>HTTP/HTTPS 代理</h3>
@@ -500,6 +518,17 @@
           </div>
           <div class="action-row">
             <button id="btnSaveVault" type="button" class="btn btn-secondary">保存归档目录</button>
+          </div>
+          <hr class="settings-divider">
+          <h3>本地 MCP Agent 接口（Cursor / Claude / Antigravity）</h3>
+          <div class="checkbox-row compact-checks">
+            <label><input id="mcpEnabled" type="checkbox"> 启用本机只读 MCP 服务（127.0.0.1:/mcp，Bearer 令牌鉴权）</label>
+            <label><input id="mcpRedactPii" type="checkbox" checked> MCP 返回消息时强制脱敏（手机号 / 邮箱 / 证件号）</label>
+          </div>
+          <div class="action-row">
+            <button id="btnSaveMcp" type="button" class="btn btn-secondary btn-xs">保存 MCP 设置</button>
+            <button id="btnCopyMcpConfig" type="button" class="btn btn-tonal btn-xs">复制 MCP 配置 JSON</button>
+            <button id="btnRotateMcpToken" type="button" class="btn btn-danger-ghost btn-xs">重置令牌</button>
           </div>
           <hr class="settings-divider">
           <h3>系统启动与配置迁移</h3>

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import copy
 import ctypes
 import hashlib
@@ -17,6 +18,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
 from datetime import date, datetime, time as dt_time
 from http.cookies import SimpleCookie
@@ -32,6 +34,7 @@ except ImportError:  # pragma: no cover
         pass
 from core.ai_client import APIClientCancelledError, APIClientError, CompatibleAIClient
 from core.autostart import autostart_status, set_autostart
+from core.mcp_server import handle_mcp_request
 from core.notifications import notify
 from core.reporter import ReportGenerator
 from core.secure_settings import SettingsStore
@@ -128,6 +131,46 @@ def _match_watch_keywords(sender: str, content: str, keywords: List[str]) -> Lis
         return []
     haystack = f"{sender or ''}\n{content or ''}".casefold()
     return [kw for kw in keywords if kw and kw.casefold() in haystack]
+
+
+_LOCAL_LLM_PROBES = (
+    ("Ollama (本机)", "http://127.0.0.1:11434/v1"),
+    ("LM Studio (本机)", "http://127.0.0.1:1234/v1"),
+    ("vLLM / LocalAI (本机)", "http://127.0.0.1:8000/v1"),
+)
+
+
+def discover_local_llms(timeout: float = 1.2) -> List[Dict[str, Any]]:
+    """Fast loopback probe for locally running OpenAI-compatible LLM servers (Ollama/LM Studio/vLLM)."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _probe(entry: tuple[str, str]) -> Optional[Dict[str, Any]]:
+        name, base_url = entry
+        req = urllib.request.Request(
+            f"{base_url}/models",
+            method="GET",
+            headers={"Accept": "application/json", "User-Agent": f"WeChatAISummary/{APP_VERSION}"},
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read(262_144).decode("utf-8", errors="replace")
+            parsed = json.loads(raw)
+            raw_models = parsed.get("data") if isinstance(parsed, dict) else []
+            models = [
+                str(m.get("id")).strip()
+                for m in (raw_models if isinstance(raw_models, list) else [])
+                if isinstance(m, dict) and str(m.get("id") or "").strip()
+            ]
+            return {"name": name, "base_url": base_url, "models": models[:50]}
+        except Exception:
+            return None
+
+    found: List[Dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(_LOCAL_LLM_PROBES)) as pool:
+        for res in pool.map(_probe, _LOCAL_LLM_PROBES):
+            if res is not None:
+                found.append(res)
+    return found
 
 
 def _parse_host_header(host_header: str) -> tuple[str, Optional[int]]:
@@ -516,9 +559,18 @@ class GUIStateManager:
             self._conn_generation = conn_gen
             self._connecting = True
         try:
+            settings_obj = getattr(self, "settings", None)
+            inc_priv = bool(
+                settings_obj.get("include_private_chats", False)
+                if settings_obj is not None and callable(getattr(settings_obj, "get", None))
+                else False
+            )
             with self._db_lock:
                 info = self.reader.connect(account)
-                groups = self.reader.groups()
+                try:
+                    groups = self.reader.groups(include_private=inc_priv)
+                except TypeError:
+                    groups = self.reader.groups()
             if not groups:
                 raise RuntimeError(
                     "已读取账号数据库，但没有找到群聊。请确认微信中至少有一个群聊；"
@@ -1663,6 +1715,16 @@ class GUIStateManager:
         if not self.settings.get("schedule_enabled", False) or not self.reader.connected:
             return
         now = now or datetime.now()
+        schedule_mode = str(self.settings.get("schedule_mode", "daily") or "daily").strip().lower()
+        if schedule_mode == "weekdays" and now.weekday() >= 5:
+            return
+        if schedule_mode == "weekly":
+            try:
+                target_wd = int(self.settings.get("schedule_weekday", 4)) % 7
+            except (TypeError, ValueError):
+                target_wd = 4
+            if now.weekday() != target_wd:
+                return
         schedule_time_str = str(self.settings.get("daily_summary_time", "23:30") or "23:30")
         try:
             sched_clock = datetime.strptime(schedule_time_str, "%H:%M").time()
@@ -2120,6 +2182,23 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
         manager = self._state
         try:
             payload = self._payload()
+            if path == "/mcp":
+                mcp_cfg = manager.settings.mcp_config()
+                if not mcp_cfg.get("enabled"):
+                    return self._json({"jsonrpc": "2.0", "id": payload.get("id"), "error": {"code": -32001, "message": "本地 MCP 服务未启用，请在看板设置中开启"}}, 403)
+                expected_mcp = str(mcp_cfg.get("token") or "")
+                auth_header = str(self.headers.get("Authorization") or "").strip()
+                bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else str(self.headers.get("X-MCP-Token") or "").strip()
+                if not expected_mcp or not bearer or not hmac.compare_digest(bearer, expected_mcp):
+                    return self._json({"jsonrpc": "2.0", "id": payload.get("id"), "error": {"code": -32002, "message": "无效的 MCP Bearer 令牌"}}, 401)
+                rpc_resp = handle_mcp_request(manager, payload, redact_pii=bool(mcp_cfg.get("redact_pii", True)))
+                if rpc_resp is None:
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self._send_security_headers()
+                    self.end_headers()
+                    return
+                return self._json(rpc_resp, 200)
             if path == "/api/wechat/connect":
                 return self._json(manager.connect(str(payload.get("account") or "")))
             if path == "/api/wechat/disconnect":
@@ -2141,6 +2220,51 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("群聊列表格式无效")
                 manager.select_groups([item for item in (raw_groups or []) if isinstance(item, dict)])
                 return self._json({"success": True})
+            if path == "/api/settings/chat-scope":
+                inc_priv = bool(payload.get("include_private_chats", False))
+                manager.settings.set("include_private_chats", inc_priv)
+                groups_list = []
+                if getattr(manager.reader, "connected", False):
+                    with manager._db_lock:
+                        try:
+                            refreshed = manager.reader.groups(include_private=inc_priv)
+                        except TypeError:
+                            refreshed = manager.reader.groups()
+                    with manager._lock:
+                        manager.groups = {item["id"]: item for item in refreshed}
+                        groups_list = list(manager.groups.values())
+                return self._json({"success": True, "include_private_chats": inc_priv, "groups": groups_list})
+            if path == "/api/providers/discover-local":
+                return self._json({"success": True, "discovered": discover_local_llms()})
+            if path == "/api/mcp/save":
+                saved = manager.settings.set_mcp(
+                    enabled=payload.get("enabled") if "enabled" in payload else None,
+                    redact_pii=payload.get("redact_pii") if "redact_pii" in payload else None,
+                    rotate_token=bool(payload.get("rotate_token", False)),
+                )
+                return self._json({"success": True, **saved})
+            if path == "/api/mcp/config":
+                cfg = manager.settings.mcp_config()
+                if not cfg.get("token"):
+                    manager.settings.set_mcp(rotate_token=True)
+                    cfg = manager.settings.mcp_config()
+                endpoint = f"http://127.0.0.1:{self._server_port}/mcp"
+                client_json = {
+                    "mcpServers": {
+                        "wechat-ai-summary": {
+                            "url": endpoint,
+                            "headers": {
+                                "Authorization": f"Bearer {cfg['token']}"
+                            },
+                        }
+                    }
+                }
+                return self._json({
+                    "success": True,
+                    "enabled": bool(cfg.get("enabled")),
+                    "endpoint": endpoint,
+                    "config_json": json.dumps(client_json, ensure_ascii=False, indent=2),
+                })
             if path == "/api/monitor/start":
                 return self._json(manager.start_monitoring())
             if path == "/api/monitor/stop":
@@ -2482,9 +2606,18 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                         else:
                             _parse_datetime(dt_text, "首次回溯时间")
                             merged_backfill[gid] = dt_text
+                schedule_mode = str(payload.get("schedule_mode") or manager.settings.get("schedule_mode", "daily") or "daily").strip().lower()
+                if schedule_mode not in {"daily", "weekdays", "weekly"}:
+                    raise ValueError("不支持的定时频率模式")
+                try:
+                    schedule_weekday = int(payload.get("schedule_weekday", manager.settings.get("schedule_weekday", 4))) % 7
+                except (TypeError, ValueError):
+                    schedule_weekday = 4
                 manager.settings.update({
                     "daily_summary_time": value,
                     "schedule_enabled": bool(payload.get("enabled")),
+                    "schedule_mode": schedule_mode,
+                    "schedule_weekday": schedule_weekday,
                     "active_provider_id": str(payload.get("provider_id") or ""),
                     "first_backfill": merged_backfill,
                 })

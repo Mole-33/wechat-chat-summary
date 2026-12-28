@@ -1578,6 +1578,109 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         for needle in ("toggleAutostart", "importSettingsFile", "summary-jump-bar", "toggle-all-cards"):
             self.assertIn(needle, js_text)
 
+    def test_v18_mcp_auth_and_endpoint_local_llm_discovery_and_schedule_modes(self):
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+
+        # 1. /mcp is disabled by default (HTTP 403).
+        st_off, _, _ = self._raw_request(
+            "POST",
+            "/mcp",
+            body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_off, 403)
+
+        # 2. Enable MCP via authenticated API, fetch config JSON, reject bad token (401), accept Bearer token (200).
+        st_save, _, body_save = self._raw_request(
+            "POST",
+            "/api/mcp/save",
+            body=json.dumps({"enabled": True, "redact_pii": True}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_save, 200)
+        self.assertTrue(json.loads(body_save)["mcp_enabled"])
+        self.assertTrue(json.loads(body_save)["mcp_token_saved"])
+
+        # Raw settings.json must NOT contain the DPAPI-encrypted MCP token!
+        st_cfg, _, body_cfg = self._raw_request("POST", "/api/mcp/config", body=b"{}", headers=auth)
+        self.assertEqual(st_cfg, 200)
+        cfg_data = json.loads(body_cfg)
+        mcp_json = json.loads(cfg_data["config_json"])
+        bearer_header = mcp_json["mcpServers"]["wechat-ai-summary"]["headers"]["Authorization"]
+        raw_token = bearer_header.split(" ", 1)[1]
+        self.assertNotIn(raw_token, self.manager.settings.settings_path.read_text(encoding="utf-8"))
+
+        st_unauth, _, _ = self._raw_request(
+            "POST",
+            "/mcp",
+            body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": "Bearer wrong-token"},
+        )
+        self.assertEqual(st_unauth, 401)
+
+        st_ok, _, body_ok = self._raw_request(
+            "POST",
+            "/mcp",
+            body=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": bearer_header},
+        )
+        self.assertEqual(st_ok, 200)
+        self.assertGreaterEqual(len(json.loads(body_ok)["result"]["tools"]), 6)
+
+        # 3. Local LLM discovery endpoint.
+        with patch("gui.server.discover_local_llms", return_value=[{"name": "Ollama (本机)", "base_url": "http://127.0.0.1:11434/v1", "models": ["qwen2.5:7b"]}]):
+            st_d, _, body_d = self._raw_request("POST", "/api/providers/discover-local", body=b"{}", headers=auth)
+            self.assertEqual(st_d, 200)
+            self.assertEqual(json.loads(body_d)["discovered"][0]["models"], ["qwen2.5:7b"])
+
+        # 4. Schedule mode weekdays skips Saturday, weekly only fires on matching weekday.
+        meta = {}
+        values = {
+            "schedule_enabled": True,
+            "daily_summary_time": "23:30",
+            "schedule_mode": "weekdays",
+            "schedule_weekday": 4,
+            "active_provider_id": "p1",
+            "selected_groups": [{"id": "g1@chatroom", "name": "工作群"}],
+            "first_backfill": {"g1@chatroom": "2026-09-18T00:00"},
+        }
+        mgr = GUIStateManager.__new__(GUIStateManager)
+        mgr.reader = SimpleNamespace(connected=True)
+        mgr.settings = SimpleNamespace(get=lambda k, d=None: values.get(k, d))
+        mgr.storage = SimpleNamespace(
+            get_meta=lambda k, d=None: meta.get(k, d),
+            set_meta=lambda k, v: meta.__setitem__(k, v),
+        )
+        mgr.should_exit = False
+        mgr._stop_scheduler = threading.Event()
+        mgr.active_summary_job_id = lambda: ""
+        mgr.get_summary_job = lambda _jid: {"status": "completed"}
+        fired = []
+        mgr.start_summary_job = lambda gids, *_a, **_kw: (fired.append(gids) or "j1")
+
+        # 2026-09-19 is Saturday (weekday=5) -> weekdays mode must NOT fire.
+        with patch("gui.server.threading.Thread") as t_cls:
+            mgr._scheduler_tick(now=datetime(2026, 9, 19, 23, 31, 0))
+            t_cls.assert_not_called()
+
+        # Weekly mode set to Friday (4): 2026-09-18 is Friday (weekday=4) -> MUST fire.
+        values["schedule_mode"] = "weekly"
+        values["schedule_weekday"] = 4
+        with patch("gui.server.threading.Thread") as t_cls:
+            mgr._scheduler_tick(now=datetime(2026, 9, 18, 23, 32, 0))
+            t_cls.call_args.kwargs["target"]()
+        self.assertEqual(fired, [["g1@chatroom"]])
+
+        # 5. Static UI hooks for v1.8 present.
+        _, _, html_bytes = self._raw_request("GET", "/")
+        html_text = html_bytes.decode("utf-8")
+        for needle in ('id="togglePrivateChats"', 'id="scheduleMode"', 'id="btnDiscoverLocalLLM"', 'id="mcpEnabled"', 'id="btnCopyMcpConfig"'):
+            self.assertIn(needle, html_text)
+        _, _, js_bytes = self._raw_request("GET", "/app.js")
+        js_text = js_bytes.decode("utf-8")
+        for needle in ("discoverLocalLLMs", "saveMcpSettings", "copyMcpConfig", "togglePrivateChats"):
+            self.assertIn(needle, js_text)
+
 
 if __name__ == "__main__":
     unittest.main()

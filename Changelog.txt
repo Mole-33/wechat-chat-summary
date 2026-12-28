@@ -153,3 +153,10 @@ v1.7 单文件绿色版 EXE 发布、原生 Windows 系统托盘、开机自启�
 - 新增零依赖原生 Win32 系统托盘图标（`core/tray.py`）：关闭浏览器标签页后可通过右下角托盘双击随时重新打开已鉴权看板，右键菜单支持打开看板、打开诊断日志目录与一键安全退出。
 - 新增 **Windows 开机自动启动开关**（当前用户 `HKCU\...\Run`，无需管理员权限）与 **非敏感配置备份导出/导入**（`GET /api/settings/export`、`POST /api/settings/import`，严格剥离 API Key、代理密码与 Webhook 密钥，便于跨版本或跨设备迁移）。
 - 多群总结区域新增 **群聊快捷跳转导航条** 与 **全部展开 / 全部收起** 一键切换，并为浏览器标签页添加 Q 版大鲸鱼 SVG 图标。
+
+v1.8 内置只读 MCP Server、单聊私聊支持、本机 Ollama/LM Studio 一键发现与工作日/周报定时调度
+
+- 新增 **内置本机只读 MCP Server**（`core/mcp_server.py`，JSON-RPC 2.0 Streamable HTTP `POST /mcp`）：参考 `sjzar/chatlog` 等开源生态，默认关闭、按需启用，使用 Windows DPAPI 加密独立 Bearer 令牌鉴权并默认强制 PII 脱敏；向 Cursor、Claude Desktop、Antigravity、Windsurf 等 AI 客户端暴露 6 个只读工具（`list_chats` / `get_recent_messages` / `search_messages` / `get_daily_stats` / `ask_group` / `summarize_group`），设置页支持一键复制标准 MCP 配置 JSON 与重置令牌。
+- 新增 **1 对 1 好友私聊会话支持**：会话选择下拉框新增「含私聊」可选开关，可直接勾选最近私聊联系人进行历史检索、AI 问答与结构化总结，不再局限于群聊。
+- 新增 **「🔍 自动发现本机 Ollama / LM Studio」**（`POST /api/providers/discover-local`）：并行探测本机 `11434`（Ollama）、`1234`（LM Studio）与 `8000`（vLLM/LocalAI），自动回填地址、本地模型列表、免 Key 与直连绕过代理开关，实现零费用纯本地离线总结。
+- 定时自动总结升级支持 **每天 / 仅工作日（周一至周五）/ 每周固定日（周报模式）** 三种调度频率，满足工作群工作日日报与周期周报需求。

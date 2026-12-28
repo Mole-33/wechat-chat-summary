@@ -259,6 +259,14 @@ async function loadSettings() {
   state.selected = new Set((state.settings.selected_groups || []).map((g) => g.id));
   $("scheduleEnabled").checked = !!state.settings.schedule_enabled;
   $("scheduleTime").value = state.settings.daily_summary_time || "23:30";
+  if ($("scheduleMode")) $("scheduleMode").value = state.settings.schedule_mode || "daily";
+  if ($("scheduleWeekday")) $("scheduleWeekday").value = String(state.settings.schedule_weekday ?? 4);
+  if ($("scheduleWeekdayWrap")) {
+    $("scheduleWeekdayWrap").classList.toggle("hidden", ($("scheduleMode")?.value || "daily") !== "weekly");
+  }
+  if ($("togglePrivateChats")) $("togglePrivateChats").checked = !!state.settings.include_private_chats;
+  if ($("mcpEnabled")) $("mcpEnabled").checked = !!state.settings.mcp_enabled;
+  if ($("mcpRedactPii")) $("mcpRedactPii").checked = state.settings.mcp_redact_pii !== false;
   $("proxyUrl").value = state.settings.proxy_url || "";
   $("proxyUsername").value = state.settings.proxy_username || "";
   $("proxyPassword").placeholder = state.settings.proxy_password_saved
@@ -610,10 +618,10 @@ function renderGroups() {
       updateGroupTemplateHint();
     };
     const name = document.createElement("span");
-    name.textContent = g.name;
+    name.textContent = g.is_private ? `[私聊] ${g.name}` : g.name;
     const right = document.createElement("small");
     const boundTpl = groupTplMap[g.id] ? `${templateDisplayName(groupTplMap[g.id])} · ` : "";
-    right.textContent = `${boundTpl}${g.member_count || 0} 人`;
+    right.textContent = g.is_private ? `${boundTpl}私聊` : `${boundTpl}${g.member_count || 0} 人`;
     label.append(cb, name, right);
     frag.appendChild(label);
   });
@@ -2765,6 +2773,8 @@ async function saveSchedule() {
       body: JSON.stringify({
         enabled: $("scheduleEnabled").checked,
         time: $("scheduleTime").value,
+        schedule_mode: $("scheduleMode")?.value || "daily",
+        schedule_weekday: Number($("scheduleWeekday")?.value ?? 4),
         provider_id: $("summaryProvider").value,
         first_backfill: first,
       }),
@@ -2775,6 +2785,106 @@ async function saveSchedule() {
     toast(e.message, "error");
   } finally {
     if (btn) btn.disabled = false;
+  }
+}
+
+async function togglePrivateChats(enabled) {
+  try {
+    const res = await api("/api/settings/chat-scope", {
+      method: "POST",
+      body: JSON.stringify({ include_private_chats: !!enabled }),
+    });
+    state.settings.include_private_chats = !!enabled;
+    if (Array.isArray(res.groups) && res.groups.length) {
+      state.groups = res.groups;
+      renderGroups();
+    }
+    toast(enabled ? "已加载最近 1 对 1 私聊会话" : "已切换为仅显示群聊", "success");
+  } catch (e) {
+    if ($("togglePrivateChats")) $("togglePrivateChats").checked = !enabled;
+    toast(e.message, "error");
+  }
+}
+
+async function discoverLocalLLMs() {
+  const btn = $("btnDiscoverLocalLLM");
+  const original = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "正在探测本机 Ollama / LM Studio…";
+  }
+  try {
+    const res = await api("/api/providers/discover-local", { method: "POST", body: "{}" });
+    const list = Array.isArray(res.discovered) ? res.discovered : [];
+    if (!list.length) {
+      toast("未检测到运行中的本机 Ollama (11434) / LM Studio (1234) / vLLM (8000)", "error");
+      return;
+    }
+    const first = list[0];
+    $("providerProfile").value = "";
+    $("providerKind").value = "custom";
+    updateProviderAddressVisibility();
+    $("providerName").value = first.name || "本机大模型";
+    $("providerBaseUrl").value = first.base_url || "";
+    $("providerApiKey").value = "";
+    if ($("providerAllowEmptyKey")) $("providerAllowEmptyKey").checked = true;
+    if ($("providerBypassProxy")) $("providerBypassProxy").checked = true;
+    const sel = $("providerModelList");
+    if (sel) {
+      sel.innerHTML = '<option value="">请选择本机模型</option>';
+      (first.models || []).forEach((m) => sel.add(new Option(m, m)));
+    }
+    if (first.models && first.models.length) {
+      $("providerModel").value = first.models[0];
+      if (sel) sel.value = first.models[0];
+    }
+    toast(`已发现 ${first.name}（${(first.models || []).length} 个模型），点击“保存平台”即可零费用本地离线总结`, "success");
+  } catch (e) {
+    toast(e.message, "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = original;
+    }
+  }
+}
+
+async function saveMcpSettings(rotateToken = false) {
+  try {
+    await api("/api/mcp/save", {
+      method: "POST",
+      body: JSON.stringify({
+        enabled: !!$("mcpEnabled")?.checked,
+        redact_pii: !!$("mcpRedactPii")?.checked,
+        rotate_token: !!rotateToken,
+      }),
+    });
+    await loadSettings();
+    toast(
+      rotateToken
+        ? "MCP 令牌已重置，请重新复制配置到客户端"
+        : $("mcpEnabled")?.checked
+        ? "本地只读 MCP 服务已启用"
+        : "本地 MCP 服务已关闭",
+      "success"
+    );
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+async function copyMcpConfig() {
+  try {
+    const res = await api("/api/mcp/config", { method: "POST", body: "{}" });
+    await copyText(res.config_json || "");
+    toast(
+      res.enabled
+        ? "已复制 MCP 配置 JSON，可直接粘贴至 Cursor / Claude / Antigravity"
+        : "已复制 MCP 配置 JSON（请先勾选启用本地 MCP 服务并保存）",
+      "success"
+    );
+  } catch (e) {
+    toast(e.message, "error");
   }
 }
 
@@ -2795,6 +2905,18 @@ function bind() {
     state.selected.clear();
     renderGroups();
   };
+  if ($("togglePrivateChats")) $("togglePrivateChats").onchange = (e) => togglePrivateChats(e.target.checked);
+  if ($("scheduleMode")) {
+    $("scheduleMode").onchange = (e) => {
+      if ($("scheduleWeekdayWrap")) {
+        $("scheduleWeekdayWrap").classList.toggle("hidden", e.target.value !== "weekly");
+      }
+    };
+  }
+  if ($("btnDiscoverLocalLLM")) $("btnDiscoverLocalLLM").onclick = discoverLocalLLMs;
+  if ($("btnSaveMcp")) $("btnSaveMcp").onclick = () => saveMcpSettings(false);
+  if ($("btnRotateMcpToken")) $("btnRotateMcpToken").onclick = () => saveMcpSettings(true);
+  if ($("btnCopyMcpConfig")) $("btnCopyMcpConfig").onclick = copyMcpConfig;
   $("btnSaveGroups").onclick = saveGroups;
   $("btnMonitor").onclick = toggleMonitor;
   $("btnRefreshStats").onclick = refreshStats;

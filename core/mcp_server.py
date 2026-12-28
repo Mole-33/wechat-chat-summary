@@ -1,0 +1,293 @@
+"""Zero-dependency local read-only MCP (Model Context Protocol) JSON-RPC 2.0 handler."""
+
+from __future__ import annotations
+
+import json
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional
+
+from config import APP_NAME, APP_VERSION
+from core.summarizer import redact_sensitive_text, summarize_messages, summary_to_markdown
+
+
+MCP_PROTOCOL_VERSION = "2025-03-26"
+
+MCP_TOOLS: List[Dict[str, Any]] = [
+    {
+        "name": "list_chats",
+        "description": "列出当前已连接微信的群聊（以及开启后的私聊会话）与已选列表，仅返回名称、ID 和成员数，不返回正文。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "selected_only": {"type": "boolean", "description": "是否仅返回用户在看板中已勾选的会话"},
+                "query": {"type": "string", "description": "按名称关键字筛选会话"},
+            },
+        },
+    },
+    {
+        "name": "get_recent_messages",
+        "description": "按时间范围只读获取指定微信会话的文字/富消息记录（自动过滤系统消息；若启用 MCP 脱敏则遮蔽手机号/邮箱/证件号）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "group_id": {"type": "string", "description": "会话 ID（如 xxx@chatroom 或联系人 wxid）"},
+                "start": {"type": "string", "description": "开始时间 ISO 格式，默认近 24 小时"},
+                "end": {"type": "string", "description": "结束时间 ISO 格式，默认当前时间"},
+                "limit": {"type": "integer", "description": "最大返回条数（1-300，默认 100）"},
+            },
+            "required": ["group_id"],
+        },
+    },
+    {
+        "name": "search_messages",
+        "description": "在已选或指定会话中按关键词纯内存搜索消息（空格=且，| =或）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keyword": {"type": "string", "description": "搜索关键词（支持空格且、| 或）"},
+                "group_ids": {"type": "array", "items": {"type": "string"}, "description": "会话 ID 列表，留空默认搜索已选会话"},
+                "start": {"type": "string", "description": "开始时间 ISO 格式，默认近 7 天"},
+                "end": {"type": "string", "description": "结束时间 ISO 格式，默认当前时间"},
+                "limit": {"type": "integer", "description": "最大返回条数（1-200，默认 50）"},
+            },
+            "required": ["keyword"],
+        },
+    },
+    {
+        "name": "get_daily_stats",
+        "description": "获取指定群聊某日的发言排行榜、24 小时活跃分布、高频热词与互动关系榜。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "group_id": {"type": "string", "description": "群聊 ID"},
+                "date": {"type": "string", "description": "日期 YYYY-MM-DD，默认今天"},
+            },
+            "required": ["group_id"],
+        },
+    },
+    {
+        "name": "ask_group",
+        "description": "使用已配置的 AI 模型针对指定会话的聊天记录回答自然语言问题，返回带原文依据的结构化答案。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "description": "要提问的内容"},
+                "group_ids": {"type": "array", "items": {"type": "string"}, "description": "会话 ID 列表，留空默认使用已选会话"},
+                "start": {"type": "string", "description": "开始时间 ISO 格式，默认今天 00:00"},
+                "end": {"type": "string", "description": "结束时间 ISO 格式，默认当前时间"},
+            },
+            "required": ["question"],
+        },
+    },
+    {
+        "name": "summarize_group",
+        "description": "使用已配置的 AI 模型对单个会话生成结构化群聊总结（含核心摘要、与我相关、话题、决策、待办与金句）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "group_id": {"type": "string", "description": "会话 ID"},
+                "start": {"type": "string", "description": "开始时间 ISO 格式，默认今天 00:00"},
+                "end": {"type": "string", "description": "结束时间 ISO 格式，默认当前时间"},
+                "template_id": {"type": "string", "description": "场景模板：general/work/tech/info/study/casual"},
+            },
+            "required": ["group_id"],
+        },
+    },
+]
+
+
+def _parse_iso_or_default(value: Any, fallback: datetime) -> datetime:
+    raw = str(value or "").strip()
+    if not raw:
+        return fallback
+    parsed = datetime.fromisoformat(raw)
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone().replace(tzinfo=None)
+    return parsed
+
+
+def _rpc_result(req_id: Any, result: Dict[str, Any]) -> Dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def _rpc_error(req_id: Any, code: int, message: str) -> Dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
+def _tool_text(payload: Any, *, is_error: bool = False) -> Dict[str, Any]:
+    text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, indent=2)
+    out: Dict[str, Any] = {"content": [{"type": "text", "text": text}]}
+    if is_error:
+        out["isError"] = True
+    return out
+
+
+def handle_mcp_request(
+    manager: Any,
+    payload: Dict[str, Any],
+    *,
+    redact_pii: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Handle one MCP JSON-RPC 2.0 request dict against GUIStateManager."""
+    if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
+        return _rpc_error(payload.get("id") if isinstance(payload, dict) else None, -32600, "Invalid JSON-RPC 2.0 request")
+    req_id = payload.get("id")
+    method = str(payload.get("method") or "").strip()
+    params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+
+    if method == "notifications/initialized":
+        return None
+    if method == "ping":
+        return _rpc_result(req_id, {})
+    if method == "initialize":
+        return _rpc_result(req_id, {
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "wechat-ai-summary", "title": APP_NAME, "version": APP_VERSION},
+        })
+    if method == "tools/list":
+        return _rpc_result(req_id, {"tools": MCP_TOOLS})
+    if method != "tools/call":
+        return _rpc_error(req_id, -32601, f"Method not found: {method}")
+
+    tool_name = str(params.get("name") or "").strip()
+    args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+    try:
+        data = _dispatch_tool(manager, tool_name, args, redact_pii=bool(redact_pii))
+        return _rpc_result(req_id, _tool_text(data))
+    except Exception as exc:
+        return _rpc_result(req_id, _tool_text(f"Error: {exc}", is_error=True))
+
+
+def _resolve_group_ids(manager: Any, raw_ids: Any) -> List[str]:
+    if isinstance(raw_ids, list) and raw_ids:
+        return [str(x).strip() for x in raw_ids if str(x or "").strip()]
+    return [
+        str(item.get("id") or "").strip()
+        for item in (manager.settings.get("selected_groups", []) or [])
+        if isinstance(item, dict) and str(item.get("id") or "").strip()
+    ]
+
+
+def _dispatch_tool(
+    manager: Any,
+    tool_name: str,
+    args: Dict[str, Any],
+    *,
+    redact_pii: bool,
+) -> Any:
+    now = datetime.now()
+    if tool_name == "list_chats":
+        selected_only = bool(args.get("selected_only", False))
+        query = str(args.get("query") or "").strip().casefold()
+        with manager._lock:
+            all_chats = list(manager.groups.values())
+        selected = list(manager.settings.get("selected_groups", []) or [])
+        selected_ids = {str(item.get("id") or "") for item in selected}
+        items = [c for c in all_chats if (not selected_only or c.get("id") in selected_ids)]
+        if not items and selected:
+            items = selected
+        if query:
+            items = [c for c in items if query in str(c.get("name") or "").casefold() or query in str(c.get("id") or "").casefold()]
+        return {
+            "connected": bool(getattr(manager.reader, "connected", False)),
+            "count": len(items),
+            "chats": items[:100],
+        }
+
+    if tool_name == "get_recent_messages":
+        if not getattr(manager.reader, "connected", False):
+            raise RuntimeError("请先在看板中连接微信账号")
+        gid = str(args.get("group_id") or "").strip()
+        if not gid:
+            raise ValueError("缺少必填参数 group_id")
+        group = manager._group(gid)
+        end = _parse_iso_or_default(args.get("end"), now)
+        start = _parse_iso_or_default(args.get("start"), end - timedelta(hours=24))
+        limit = max(1, min(int(args.get("limit") or 100), 300))
+        with manager._db_lock:
+            msgs = manager.reader.read_range(gid, group["name"], start, end)
+        try:
+            engine = getattr(manager, "engine", None)
+            if engine is not None:
+                msgs = [m for m in msgs if not engine.is_system_message(m.content, m.msg_type)]
+            tail = msgs[-limit:]
+            return {
+                "group_id": gid,
+                "group_name": group["name"],
+                "total_in_range": len(msgs),
+                "returned": len(tail),
+                "redacted_pii": redact_pii,
+                "messages": [
+                    {
+                        "time": m.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+                        "sender": m.sender_nickname,
+                        "type": m.msg_type,
+                        "content": redact_sensitive_text(m.content) if redact_pii else m.content,
+                    }
+                    for m in tail
+                ],
+            }
+        finally:
+            msgs.clear()
+
+    if tool_name == "search_messages":
+        keyword = str(args.get("keyword") or "").strip()
+        group_ids = _resolve_group_ids(manager, args.get("group_ids"))
+        end = _parse_iso_or_default(args.get("end"), now)
+        start = _parse_iso_or_default(args.get("start"), end - timedelta(days=7))
+        limit = max(1, min(int(args.get("limit") or 50), 200))
+        res = manager.search_messages(group_ids, start, end, keyword, limit=limit)
+        if redact_pii:
+            for row in res.get("results", []):
+                row["content"] = redact_sensitive_text(str(row.get("content") or ""))
+        return res
+
+    if tool_name == "get_daily_stats":
+        gid = str(args.get("group_id") or "").strip()
+        if not gid:
+            raise ValueError("缺少必填参数 group_id")
+        day = str(args.get("date") or date.today().isoformat()).strip()
+        return manager.refresh_stats(gid, day)
+
+    if tool_name == "ask_group":
+        question = str(args.get("question") or "").strip()
+        group_ids = _resolve_group_ids(manager, args.get("group_ids"))
+        provider_id = str(manager.settings.get("active_provider_id", "") or "").strip()
+        end = _parse_iso_or_default(args.get("end"), now)
+        start = _parse_iso_or_default(args.get("start"), datetime.combine(end.date(), datetime.min.time()))
+        return manager.ask_messages(group_ids, start, end, provider_id, question, redact_pii=redact_pii)
+
+    if tool_name == "summarize_group":
+        if not getattr(manager.reader, "connected", False):
+            raise RuntimeError("请先在看板中连接微信账号")
+        gid = str(args.get("group_id") or "").strip()
+        if not gid:
+            raise ValueError("缺少必填参数 group_id")
+        group = manager._group(gid)
+        provider_id = str(manager.settings.get("active_provider_id", "") or "").strip()
+        client = manager._client(provider_id, require_model=True)
+        end = _parse_iso_or_default(args.get("end"), now)
+        start = _parse_iso_or_default(args.get("start"), datetime.combine(end.date(), datetime.min.time()))
+        tpl = str(args.get("template_id") or manager.settings.get("summary_template", "general") or "general")
+        with manager._db_lock:
+            msgs = manager.reader.read_range(gid, group["name"], start, end)
+        try:
+            engine = getattr(manager, "engine", None)
+            if engine is not None:
+                msgs = [m for m in msgs if not engine.is_system_message(m.content, m.msg_type)]
+            result = summarize_messages(
+                client,
+                group["name"],
+                start,
+                end,
+                msgs,
+                template_id=tpl,
+                redact_pii=redact_pii,
+                self_names=manager._self_names_for_group(gid),
+            )
+            return summary_to_markdown(result)
+        finally:
+            msgs.clear()
+
+    raise ValueError(f"Unknown MCP tool: {tool_name}")
