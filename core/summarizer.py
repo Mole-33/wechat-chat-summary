@@ -614,7 +614,7 @@ _PASTE_BRACKET_RE = re.compile(
 _PASTE_HEADER_RE = re.compile(
     r"^([^\s:：][^:：\n]{0,36}?)\s+(?:(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s+)?(\d{1,2}:\d{2}(?::\d{2})?)$"
 )
-_PASTE_SPEAKER_RE = re.compile(r"^([^\s:：][^:：\n]{0,24})[:：]\s+(.+)$")
+_PASTE_SPEAKER_RE = re.compile(r"^([^\s:：][^:：\n]{0,24})(?:：\s*|:\s+)(.+)$")
 
 
 def _parse_loose_dt(date_part: Optional[str], time_part: Optional[str], base: datetime) -> datetime:
