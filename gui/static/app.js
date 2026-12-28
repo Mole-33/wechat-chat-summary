@@ -19,6 +19,7 @@ const state = {
   statsSortKey: "count",
   statsSortDir: "desc",
   status: {},
+  connecting: false,
   startupNotice: "",
   monitorNotice: "",
   sessionExpired: false,
@@ -124,6 +125,7 @@ async function api(path, options = {}) {
     path === "/api/providers/test" ||
     path === "/api/providers/models" ||
     path === "/api/wechat/connect" ||
+    path === "/api/monitor/start" ||
     path.startsWith("/api/stats/today") ||
     path === "/api/report/excel";
   const effectiveTimeout = typeof timeoutMs === "number" ? timeoutMs : isLongOp ? 180000 : 30000;
@@ -229,6 +231,7 @@ async function loadAccounts() {
     if (saved && [...select.options].some((o) => o.value === saved)) {
       select.value = saved;
     }
+    syncConnectButtonState();
   } catch (e) {
     toast(e.message, "error");
   } finally {
@@ -278,13 +281,45 @@ async function syncGroupsFromServer() {
   }
 }
 
+function syncConnectButtonState() {
+  const btn = $("btnConnect");
+  if (!btn) return;
+  const connected = !!state.status.connected;
+  const connectedAccount = state.status.account?.account || "";
+  const selectedAccount = $("accountSelect")?.value || "";
+  const sameConnectedAccount =
+    connected && (!connectedAccount || !selectedAccount || selectedAccount === connectedAccount);
+  const autoConnecting =
+    !connected && (state.status.startup_state === "connecting" || !!state.status.connecting);
+
+  btn.classList.remove("is-connected");
+  if (state.connecting) {
+    btn.disabled = true;
+    btn.textContent = "正在获取内存密钥并解密索引…";
+  } else if (autoConnecting) {
+    btn.disabled = true;
+    btn.textContent = "正在自动连接微信…";
+  } else if (sameConnectedAccount) {
+    btn.disabled = true;
+    btn.classList.add("is-connected");
+    btn.textContent = "已连接本地数据库";
+  } else if (connected && selectedAccount && connectedAccount && selectedAccount !== connectedAccount) {
+    btn.disabled = false;
+    btn.textContent = "切换并连接本地数据库";
+  } else {
+    btn.disabled = !selectedAccount;
+    btn.textContent = "授权并连接本地数据库";
+  }
+}
+
 async function refreshStatus() {
   if (state.sessionExpired || document.visibilityState === "hidden") return;
   try {
     state.status = await api("/api/status");
     const connected = state.status.connected;
     $("wechatBadge").className = `status-pill ${connected ? "status-on" : "status-off"}`;
-    const startupConnecting = !connected && state.status.startup_state === "connecting";
+    const startupConnecting = !connected && (state.status.startup_state === "connecting" || !!state.status.connecting);
+    const startupMonitorInit = connected && state.status.startup_state === "starting_monitor" && !state.status.is_monitoring;
     const accountLabel =
       state.status.account?.nickname ||
       state.status.account?.wxid ||
@@ -299,13 +334,26 @@ async function refreshStatus() {
       ? "微信运行中 · 未连接"
       : "未检测到微信";
     $("accountState").className = `badge ${connected ? "badge-green" : "badge-gray"}`;
-    $("accountState").textContent = connected ? "已连接" : "未连接";
+    $("accountState").textContent = connected ? "已连接" : startupConnecting ? "连接中" : "未连接";
     if ($("btnDisconnect")) $("btnDisconnect").classList.toggle("hidden", !connected);
+    syncConnectButtonState();
     const monitorError = state.status.monitor_error || "";
     $("monitorBadge").className = `badge ${
-      monitorError ? "badge-red" : state.status.is_monitoring ? "badge-green" : "badge-gray"
+      monitorError
+        ? "badge-red"
+        : state.status.is_monitoring
+        ? "badge-green"
+        : startupMonitorInit
+        ? "badge-cyan"
+        : "badge-gray"
     }`;
-    $("monitorBadge").textContent = monitorError ? "读取异常" : state.status.is_monitoring ? "读取中" : "已停止";
+    $("monitorBadge").textContent = monitorError
+      ? "读取异常"
+      : state.status.is_monitoring
+      ? "读取中"
+      : startupMonitorInit
+      ? "初始化中"
+      : "已停止";
     $("btnMonitor").textContent = state.status.is_monitoring ? "■ 停止实时读取" : "▶ 启动实时读取";
     if (
       state.status.startup_state === "error" &&
@@ -337,19 +385,26 @@ async function refreshStatus() {
 }
 
 async function connectWechat() {
+  if (state.connecting) return;
   const account = $("accountSelect").value;
   if (!account) return toast("请选择微信账号", "error");
-  const btn = $("btnConnect");
-  btn.disabled = true;
-  btn.textContent = "正在获取内存密钥并解密索引…";
+  if (state.status.connected && state.status.account?.account === account) {
+    syncConnectButtonState();
+    return;
+  }
+  state.connecting = true;
+  syncConnectButtonState();
   try {
     const data = await api("/api/wechat/connect", { method: "POST", body: JSON.stringify({ account }) });
     state.groups = data.groups || [];
     state.liveVersion = -1;
+    state.status = { ...state.status, connected: true, account: data.account || { account } };
     renderGroups();
     await refreshStatus();
-    if ($("statsGroup").value) await refreshStats();
     toast(`已连接 ${data.account.nickname || data.account.wxid || data.account.account || "当前账号"}`, "success");
+    if ($("statsGroup").value) {
+      refreshStats().catch(() => {});
+    }
   } catch (e) {
     toast(e.message, "error");
     if (/权限|解密信息/.test(e.message) && confirm("读取权限不足，是否以管理员身份重新启动应用？")) {
@@ -360,8 +415,8 @@ async function connectWechat() {
       }
     }
   } finally {
-    btn.disabled = false;
-    btn.textContent = "授权并连接本地数据库";
+    state.connecting = false;
+    syncConnectButtonState();
   }
 }
 
@@ -373,10 +428,12 @@ async function disconnectWechat() {
     state.groups = [];
     state.liveMessages = [];
     state.liveVersion = -1;
+    state.status = { ...state.status, connected: false, is_monitoring: false, account: {}, monitor_error: "" };
     $("liveCount").textContent = "0";
     toggleGroupDropdown(false);
     renderGroups();
     renderLiveFeed();
+    syncConnectButtonState();
     await refreshStatus();
     toast("已断开微信连接并清理临时解密副本", "success");
   } catch (e) {
@@ -499,7 +556,7 @@ async function saveGroups() {
     refreshGroupSelects();
     toggleGroupDropdown(false);
     toast("群聊选择已保存", "success");
-    if ($("statsGroup").value) await refreshStats();
+    if ($("statsGroup").value) refreshStats().catch(() => {});
   } catch (e) {
     toast(e.message, "error");
   } finally {
@@ -509,9 +566,13 @@ async function saveGroups() {
 
 async function toggleMonitor() {
   const btn = $("btnMonitor");
-  if (btn) btn.disabled = true;
+  const stopping = !!state.status.is_monitoring;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = stopping ? "正在停止…" : "正在初始化实时读取…";
+  }
   try {
-    await api(state.status.is_monitoring ? "/api/monitor/stop" : "/api/monitor/start", {
+    await api(stopping ? "/api/monitor/stop" : "/api/monitor/start", {
       method: "POST",
       body: "{}",
     });
@@ -519,6 +580,7 @@ async function toggleMonitor() {
     if (state.status.is_monitoring) await loadLive(true);
   } catch (e) {
     toast(e.message, "error");
+    if (btn) btn.textContent = state.status.is_monitoring ? "■ 停止实时读取" : "▶ 启动实时读取";
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -642,6 +704,7 @@ async function refreshStats() {
   const seq = ++state.statsSeq;
   const btn = $("btnRefreshStats");
   btn.disabled = true;
+  btn.textContent = "统计中…";
   try {
     const s = await api(`/api/stats/today?group_id=${encodeURIComponent(groupId)}&date=${encodeURIComponent(day)}`);
     if (seq !== state.statsSeq) return;
@@ -650,7 +713,10 @@ async function refreshStats() {
   } catch (e) {
     if (seq === state.statsSeq) toast(e.message, "error");
   } finally {
-    if (seq === state.statsSeq) btn.disabled = false;
+    if (seq === state.statsSeq) {
+      btn.disabled = false;
+      btn.textContent = "刷新统计";
+    }
   }
 }
 
@@ -1387,6 +1453,7 @@ async function saveSchedule() {
 
 function bind() {
   $("btnReloadAccounts").onclick = loadAccounts;
+  $("accountSelect").onchange = syncConnectButtonState;
   $("btnConnect").onclick = connectWechat;
   if ($("btnDisconnect")) $("btnDisconnect").onclick = disconnectWechat;
   if ($("liveFilter")) $("liveFilter").oninput = debounce(renderLiveFeed, 120);

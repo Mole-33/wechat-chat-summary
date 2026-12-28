@@ -1055,6 +1055,359 @@ class RangeQueryTests(unittest.TestCase):
             self.assertIsNone(reader._temp)
             self.assertFalse(os.path.exists(sub))
 
+    @staticmethod
+    def _make_reserved_sqlite_bytes(setup_sql, rows):
+        """Create a real SQLite DB with 80-byte SQLCipher-compatible page reserve."""
+        import struct
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "plain.db")
+            conn = sqlite3.connect(p)
+            try:
+                conn.execute("PRAGMA page_size=4096")
+                conn.execute("PRAGMA user_version=1")
+                conn.commit()
+            finally:
+                conn.close()
+            with open(p, "rb") as handle:
+                raw = bytearray(handle.read())
+            raw[20] = 80  # reserve_bytes = 80 (SQLCipher 4 IV + HMAC)
+            # Update empty page-1 B-tree header cell_content_area to usable_size (4096 - 80).
+            struct.pack_into(">H", raw, 105, PAGE_SZ - 80)
+            with open(p, "wb") as handle:
+                handle.write(raw)
+            conn = sqlite3.connect(p)
+            try:
+                conn.executescript(setup_sql)
+                for sql, params in rows:
+                    conn.execute(sql, params)
+                conn.commit()
+            finally:
+                conn.close()
+            with open(p, "rb") as handle:
+                return handle.read()
+
+    @staticmethod
+    def _encrypt_sqlcipher_db(plain_bytes, key, salt):
+        import hashlib
+        import hmac as hmac_mod
+        import struct
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from vendor.wechat4_db import RESERVE_SZ, _pbkdf2
+
+        aes_alg = algorithms.AES(key)
+        mac_salt = bytes(b ^ 0x3A for b in salt)
+        mac_key = _pbkdf2(key, mac_salt, 2)
+        out = bytearray()
+        total_pages = len(plain_bytes) // PAGE_SZ
+        for pgno in range(1, total_pages + 1):
+            page = plain_bytes[(pgno - 1) * PAGE_SZ: pgno * PAGE_SZ]
+            iv = os.urandom(16)
+            enc = Cipher(aes_alg, modes.CBC(iv)).encryptor()
+            if pgno == 1:
+                ct = enc.update(page[16: PAGE_SZ - RESERVE_SZ]) + enc.finalize()
+                hm = hmac_mod.new(mac_key, ct + iv, hashlib.sha512)
+                hm.update(struct.pack("<I", 1))
+                out.extend(salt + ct + iv + hm.digest())
+            else:
+                ct = enc.update(page[0: PAGE_SZ - RESERVE_SZ]) + enc.finalize()
+                hm = hmac_mod.new(mac_key, ct + iv, hashlib.sha512)
+                hm.update(struct.pack("<I", pgno))
+                out.extend(ct + iv + hm.digest())
+        return bytes(out)
+
+    @staticmethod
+    def _build_wal_frame(pgno, commit_pages, frame_salt, enc_page):
+        import struct
+        hdr = struct.pack(">II", pgno, commit_pages) + frame_salt + (b"\x00" * 8)
+        return hdr + enc_page
+
+    def test_merge_wal_preallocated_stops_at_old_salt_and_commits_atomically(self):
+        import struct
+        from vendor.wechat4_db import _verify_enc_key
+
+        key = bytes(range(10, 42))
+        salt = bytes(range(50, 66))
+        setup = "CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT);"
+        v1_plain = self._make_reserved_sqlite_bytes(setup, [("INSERT INTO items VALUES(?,?)", (1, "v1"))])
+        v2_plain = self._make_reserved_sqlite_bytes(setup, [
+            ("INSERT INTO items VALUES(?,?)", (1, "v1")),
+            ("INSERT INTO items VALUES(?,?)", (2, "v2_committed")),
+        ])
+        v3_plain = self._make_reserved_sqlite_bytes(setup, [
+            ("INSERT INTO items VALUES(?,?)", (1, "v1")),
+            ("INSERT INTO items VALUES(?,?)", (2, "v2_committed")),
+            ("INSERT INTO items VALUES(?,?)", (3, "v3_later")),
+        ])
+        v1_enc = self._encrypt_sqlcipher_db(v1_plain, key, salt)
+        v2_enc = self._encrypt_sqlcipher_db(v2_plain, key, salt)
+        v3_enc = self._encrypt_sqlcipher_db(v3_plain, key, salt)
+        self.assertTrue(_verify_enc_key(key, v1_enc[:PAGE_SZ]))
+
+        wal_salt = b"\xde\x38\xf1\xd3\x40\xe2\xb4\xa1"
+        old_salt = b"\xde\x38\xf1\xd2\x11\x22\x33\x44"
+        wal_hdr = b"\x37\x7f\x06\x82" + struct.pack(">III", 3007000, PAGE_SZ, 1) + wal_salt + (b"\x00" * 8)
+
+        # Build v2 changed pages into frames 0..k-1 with commit on last frame.
+        v2_pages = len(v2_enc) // PAGE_SZ
+        v2_frames = [
+            (p, v2_enc[(p - 1) * PAGE_SZ: p * PAGE_SZ])
+            for p in range(1, v2_pages + 1)
+        ]
+        # Trailing uncommitted frame (commit=0) + stale old-salt frame + 112-byte WCDB 4 MiB padding.
+        v3_pages = len(v3_enc) // PAGE_SZ
+        v3_frames = [
+            (p, v3_enc[(p - 1) * PAGE_SZ: p * PAGE_SZ])
+            for p in range(1, v3_pages + 1)
+        ]
+        stale_frame = self._build_wal_frame(1, len(v1_enc) // PAGE_SZ, old_salt, v1_enc[:PAGE_SZ])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = os.path.join(tmp, "decrypted.db")
+            wal_path = os.path.join(tmp, "msg.db-wal")
+            with open(dst, "wb") as f:
+                f.write(v1_plain)
+
+            raw_wal = bytearray(wal_hdr)
+            for idx, (pgno, enc_p) in enumerate(v2_frames):
+                commit = v2_pages if idx == len(v2_frames) - 1 else 0
+                raw_wal.extend(self._build_wal_frame(pgno, commit, wal_salt, enc_p))
+            # Append an uncommitted frame of v3 (commit=0), followed by stale old-salt frame + 112B pad.
+            raw_wal.extend(self._build_wal_frame(v3_frames[0][0], 0, wal_salt, v3_frames[0][1]))
+            raw_wal.extend(stale_frame)
+            raw_wal.extend(b"\x00" * 112)
+            with open(wal_path, "wb") as f:
+                f.write(raw_wal)
+
+            db = WeChatDB.__new__(WeChatDB)
+            touched = set()
+            applied = db._merge_wal(dst, wal_path, key, 0, touched_pages=touched)
+            # Must stop at commit boundary (len(v2_frames)), NOT skip past uncommitted/stale frames!
+            self.assertEqual(applied, len(v2_frames))
+            self.assertTrue(touched)
+
+            conn = sqlite3.connect(dst)
+            try:
+                vals = [r[0] for r in conn.execute("SELECT val FROM items ORDER BY id").fetchall()]
+            finally:
+                conn.close()
+            self.assertEqual(vals, ["v1", "v2_committed"])
+
+            # Now simulate WeChat committing v3 into the same pre-allocated WAL file (replacing stale tail).
+            raw_wal2 = bytearray(wal_hdr)
+            for idx, (pgno, enc_p) in enumerate(v2_frames):
+                commit = v2_pages if idx == len(v2_frames) - 1 else 0
+                raw_wal2.extend(self._build_wal_frame(pgno, commit, wal_salt, enc_p))
+            for idx, (pgno, enc_p) in enumerate(v3_frames):
+                commit = v3_pages if idx == len(v3_frames) - 1 else 0
+                raw_wal2.extend(self._build_wal_frame(pgno, commit, wal_salt, enc_p))
+            raw_wal2.extend(b"\x00" * 112)
+            with open(wal_path, "wb") as f:
+                f.write(raw_wal2)
+
+            applied2 = db._merge_wal(dst, wal_path, key, applied, touched_pages=touched)
+            self.assertEqual(applied2, len(v2_frames) + len(v3_frames))
+            conn = sqlite3.connect(dst)
+            try:
+                vals2 = [r[0] for r in conn.execute("SELECT val FROM items ORDER BY id").fetchall()]
+            finally:
+                conn.close()
+            self.assertEqual(vals2, ["v1", "v2_committed", "v3_later"])
+
+    def test_ephemeral_open_merges_padded_wal_and_delta_syncs_checkpoints(self):
+        import struct
+
+        key = bytes(range(20, 52))
+        salt = bytes(range(70, 86))
+        setup = "CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT);"
+        v1_plain = self._make_reserved_sqlite_bytes(setup, [("INSERT INTO items VALUES(?,?)", (1, "base"))])
+        v2_plain = self._make_reserved_sqlite_bytes(setup, [
+            ("INSERT INTO items VALUES(?,?)", (1, "base")),
+            ("INSERT INTO items VALUES(?,?)", (2, "in_wal")),
+        ])
+        v3_plain = self._make_reserved_sqlite_bytes(setup, [
+            ("INSERT INTO items VALUES(?,?)", (1, "base")),
+            ("INSERT INTO items VALUES(?,?)", (2, "in_wal")),
+            ("INSERT INTO items VALUES(?,?)", (3, "after_checkpoint")),
+        ])
+        v1_enc = self._encrypt_sqlcipher_db(v1_plain, key, salt)
+        v2_enc = self._encrypt_sqlcipher_db(v2_plain, key, salt)
+        v3_enc = self._encrypt_sqlcipher_db(v3_plain, key, salt)
+
+        wal_salt1 = b"\x01\x02\x03\x04\x05\x06\x07\x08"
+        wal_salt2 = b"\x01\x02\x03\x05\x09\x0a\x0b\x0c"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src_dir = os.path.join(tmp, "db_storage", "message")
+            workdir = os.path.join(tmp, "work")
+            os.makedirs(src_dir, exist_ok=True)
+            os.makedirs(workdir, exist_ok=True)
+            src = os.path.join(src_dir, "message_0.db")
+            wal = src + "-wal"
+            rel = os.path.join("message", "message_0.db")
+
+            with open(src, "wb") as f:
+                f.write(v1_enc)
+            v2_pages = len(v2_enc) // PAGE_SZ
+            wal_hdr1 = b"\x37\x7f\x06\x82" + struct.pack(">III", 3007000, PAGE_SZ, 1) + wal_salt1 + (b"\x00" * 8)
+            raw_wal = bytearray(wal_hdr1)
+            for p in range(1, v2_pages + 1):
+                commit = v2_pages if p == v2_pages else 0
+                raw_wal.extend(self._build_wal_frame(p, commit, wal_salt1, v2_enc[(p - 1) * PAGE_SZ: p * PAGE_SZ]))
+            raw_wal.extend(b"\x00" * 112)  # 4 MiB WCDB style non-aligned trailing padding
+            with open(wal, "wb") as f:
+                f.write(raw_wal)
+
+            db = EphemeralWeChatDB.__new__(EphemeralWeChatDB)
+            db.workdir = workdir
+            db._db_files = [(rel, src, len(v1_enc))]
+            db._keys = {rel: key}
+            db._ensure_ephemeral_state()
+
+            full_decrypt_calls = 0
+            delta_sync_calls = 0
+            orig_decrypt = db._decrypt_file
+            orig_sync = db._sync_decrypted_file
+
+            def count_decrypt(*args, **kwargs):
+                nonlocal full_decrypt_calls
+                full_decrypt_calls += 1
+                return orig_decrypt(*args, **kwargs)
+
+            def count_sync(*args, **kwargs):
+                nonlocal delta_sync_calls
+                delta_sync_calls += 1
+                return orig_sync(*args, **kwargs)
+
+            db._decrypt_file = count_decrypt
+            db._sync_decrypted_file = count_sync
+
+            # 1) First open: single full decrypt + 112B-padded WAL merge (no fallback!).
+            conn1 = db._open(rel)
+            try:
+                vals1 = [r[0] for r in conn1.execute("SELECT val FROM items ORDER BY id").fetchall()]
+            finally:
+                conn1.close()
+            self.assertEqual(vals1, ["base", "in_wal"])
+            self.assertEqual(full_decrypt_calls, 1)
+            self.assertEqual(delta_sync_calls, 0)
+
+            # 2) Simulate WeChat checkpoint writing v3 into main file and advancing WAL salt.
+            with open(src, "wb") as f:
+                f.write(v3_enc)
+            new_mtime = os.path.getmtime(src) + 5.0
+            os.utime(src, (new_mtime, new_mtime))
+            wal_hdr2 = b"\x37\x7f\x06\x82" + struct.pack(">III", 3007000, PAGE_SZ, 2) + wal_salt2 + (b"\x00" * 8)
+            with open(wal, "wb") as f:
+                f.write(wal_hdr2 + (b"\x00" * 112))
+            os.utime(wal, (new_mtime, new_mtime))
+
+            conn2 = db._open(rel)
+            try:
+                vals2 = [r[0] for r in conn2.execute("SELECT val FROM items ORDER BY id").fetchall()]
+            finally:
+                conn2.close()
+            self.assertEqual(vals2, ["base", "in_wal", "after_checkpoint"])
+            self.assertEqual(full_decrypt_calls, 1)
+            self.assertEqual(delta_sync_calls, 1)
+
+    def test_sync_decrypted_file_only_updates_changed_and_dirty_pages(self):
+        key = bytes(range(30, 62))
+        pages = [os.urandom(PAGE_SZ) for _ in range(5)]
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src.db")
+            dst = os.path.join(tmp, "dst.db")
+            with open(src, "wb") as f:
+                f.write(b"".join(pages))
+            db = WeChatDB.__new__(WeChatDB)
+            tags = bytearray()
+            db._decrypt_file(src, dst, key, page_tags_out=tags)
+            self.assertEqual(len(tags), 5 * 16)
+
+            # Mutate only page 3 in encrypted source; mark page 2 as WAL-dirty.
+            pages[2] = os.urandom(PAGE_SZ)
+            with open(src, "wb") as f:
+                f.write(b"".join(pages))
+            new_tags, updated = db._sync_decrypted_file(src, dst, key, tags, dirty_pages={2})
+            self.assertEqual(updated, 2)
+            self.assertEqual(len(new_tags), 5 * 16)
+            expected = b"".join(_decrypt_page(key, p, idx) for idx, p in enumerate(pages, 1))
+            with open(dst, "rb") as f:
+                self.assertEqual(f.read(), expected)
+
+    def test_extract_keys_stops_early_when_required_rels_found(self):
+        db = WeChatDB.__new__(WeChatDB)
+        db._db_files = [
+            ("contact/contact.db", "c", 1),
+            ("message/message_0.db", "m0", 1),
+            ("sns/sns.db", "s", 1),
+        ]
+        db._find_weixin_pids = lambda: [1001, 1002, 1003]
+        scanned = []
+
+        def fake_extract(pid, _tested, required_rels=None):
+            scanned.append((pid, set(required_rels) if required_rels is not None else None))
+            return {"contact/contact.db": b"k1", "message/message_0.db": b"k2"}
+
+        db._extract_keys_pid = fake_extract
+        keys = db.extract_keys(required_rels=["contact/contact.db", "message/message_0.db"])
+        self.assertEqual(len(scanned), 1)
+        self.assertEqual(scanned[0][0], 1001)
+        self.assertEqual(set(keys), {"contact/contact.db", "message/message_0.db"})
+
+    def test_ephemeral_latest_messages_fast_skips_older_untouched_shard_and_unchanged_polls(self):
+        from vendor.wechat4_db import _md5_hex
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_path = os.path.join(tmp, "message_0.db")
+            new_path = os.path.join(tmp, "message_1.db")
+            table = "Msg_" + _md5_hex(b"room@chatroom")
+            for p, ct, seq, body in (
+                (old_path, 1_700_000_000, 10, "old"),
+                (new_path, 1_700_010_000, 20, "wxid_a:\nnew"),
+            ):
+                c = sqlite3.connect(p)
+                c.execute(
+                    f"CREATE TABLE {table}(local_id INT, local_type INT, real_sender_id INT, "
+                    "create_time INT, message_content TEXT, source BLOB, packed_info_data BLOB, "
+                    "compress_content BLOB, server_id INT, sort_seq INT)"
+                )
+                c.execute(
+                    f"INSERT INTO {table} VALUES(1,1,7,?,?,NULL,NULL,NULL,1,?)",
+                    (ct, body, seq),
+                )
+                c.commit()
+                c.close()
+            os.utime(old_path, (1_700_000_100, 1_700_000_100))
+            os.utime(new_path, (1_700_010_100, 1_700_010_100))
+
+            db = EphemeralWeChatDB.__new__(EphemeralWeChatDB)
+            db._db_files = [
+                ("message/message_0.db", old_path, os.path.getsize(old_path)),
+                ("message/message_1.db", new_path, os.path.getsize(new_path)),
+            ]
+            db._message_dbs = lambda: ["message/message_0.db", "message/message_1.db"]
+            db._ensure_ephemeral_state()
+            opened = []
+
+            def fake_open(rel):
+                opened.append(rel)
+                path = old_path if rel.endswith("0.db") else new_path
+                conn = sqlite3.connect(path)
+                conn.row_factory = sqlite3.Row
+                return conn
+
+            db._open = fake_open
+            rows = db.get_latest_messages_fast("room@chatroom", limit=10)
+            self.assertEqual([r["sort_seq"] for r in rows], [20])
+            self.assertEqual(opened, ["message/message_1.db"])
+
+            # Subsequent live poll with no file changes opens zero shards!
+            opened.clear()
+            batch = db.get_new_messages_batch({"room@chatroom": 20})
+            self.assertEqual(batch, {"room@chatroom": []})
+            self.assertEqual(opened, [])
+
 
 if __name__ == "__main__":
     unittest.main()

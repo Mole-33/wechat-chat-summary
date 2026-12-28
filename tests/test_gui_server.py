@@ -926,6 +926,58 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertNotIn("/", cleaned)
         self.assertEqual(cleaned, "群_名_测试")
 
+    def test_connect_button_disabled_when_connected_and_disconnect_race_is_safe(self):
+        status_code, _, js_bytes = self._raw_request("GET", "/app.js")
+        self.assertEqual(status_code, 200)
+        js_text = js_bytes.decode("utf-8")
+        self.assertIn("syncConnectButtonState", js_text)
+        self.assertIn("已连接本地数据库", js_text)
+        self.assertIn("is-connected", js_text)
+
+        css_code, _, css_bytes = self._raw_request("GET", "/style.css")
+        self.assertEqual(css_code, 200)
+        self.assertIn(".btn-primary.is-connected:disabled", css_bytes.decode("utf-8"))
+
+        # Status includes `connecting` flag.
+        st_code, _, st_bytes = self._raw_request(
+            "GET", "/api/status", headers={"X-Session-Token": self.token}
+        )
+        self.assertEqual(st_code, 200)
+        self.assertIn("connecting", json.loads(st_bytes))
+
+        # refresh_stats checks reader.connected inside _db_lock and falls back to stored summary.
+        self.manager.groups = {"g1@chatroom": {"id": "g1@chatroom", "name": "测试群"}}
+        self.manager.reader = SimpleNamespace(
+            connected=False,
+            read_range=lambda *_a, **_kw: self.fail("未连接时不应调用 read_range"),
+        )
+        stats = self.manager.refresh_stats("g1@chatroom", "2026-09-17")
+        self.assertEqual(stats["group_name"], "测试群")
+        self.assertEqual(stats["total_messages"], 0)
+
+        # Startup restore exits cleanly without setting error if user disconnects mid-restore.
+        mgr = GUIStateManager.__new__(GUIStateManager)
+        mgr.settings = SimpleNamespace(
+            get=lambda k, d=None: "acct" if k == "selected_account" else [{"id": "g1@chatroom", "name": "旧名"}],
+            set=lambda *_a: setattr(mgr, "_conn_generation", mgr._conn_generation + 1),
+        )
+        mgr.reader = SimpleNamespace(connected=True)
+        mgr.groups = {}
+        mgr.should_exit = False
+        mgr.startup_state = "connecting"
+        mgr.startup_message = ""
+        mgr._conn_generation = 0
+        mgr._lock = threading.RLock()
+
+        def fake_connect(_acct):
+            mgr.groups = {"g1@chatroom": {"id": "g1@chatroom", "name": "新名"}}
+            mgr._conn_generation += 1
+
+        mgr.connect = fake_connect
+        mgr.start_monitoring = lambda: self.fail("断开后不应继续自动开启实时读取")
+        mgr._restore_saved_session_worker("acct", [{"id": "g1@chatroom", "name": "旧名"}])
+        self.assertNotEqual(mgr.startup_state, "error")
+
 
 if __name__ == "__main__":
     unittest.main()
