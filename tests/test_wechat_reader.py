@@ -1545,6 +1545,47 @@ class RangeQueryTests(unittest.TestCase):
         self.assertLessEqual(len(msg.content), 32_768)
         self.assertTrue(msg.content.endswith("…（单条过长已截断）"))
 
+    def test_read_range_retries_transient_sqlite_lock_and_surfaces_friendly_error(self):
+        attempts = {"n": 0}
+
+        class FlakyLockDB:
+            wxid = "wxid_self"
+
+            def get_messages_in_range(self, *_args, **_kwargs):
+                attempts["n"] += 1
+                if attempts["n"] < 2:
+                    raise sqlite3.OperationalError("database is locked")
+                return [{
+                    "local_id": 1, "sort_seq": 1, "type": "文本", "sender_id": 0,
+                    "sender_username": "wxid_u1", "create_time": 1789689600, "content": "恢复读取成功",
+                }]
+
+            def get_group_members(self, _g):
+                return [{"username": "wxid_u1", "display_name": "张三", "nick_name": "张三"}]
+
+            def get_nicknames(self, _u):
+                return {}
+
+            def get_self_info(self):
+                return {"username": "wxid_self", "nick_name": "我"}
+
+        reader = WeChat4Reader()
+        reader.db = FlakyLockDB()
+        with patch("listeners.wechat4_reader.time.sleep"):
+            msgs = reader.read_range("room@chatroom", "研发群", datetime(2026, 9, 17, 0, 0), datetime(2026, 9, 17, 23, 59))
+        self.assertEqual(attempts["n"], 2)
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0].content, "恢复读取成功")
+
+        class AlwaysLockedDB(FlakyLockDB):
+            def get_messages_in_range(self, *_args, **_kwargs):
+                raise sqlite3.OperationalError("database is locked")
+
+        reader.db = AlwaysLockedDB()
+        with patch("listeners.wechat4_reader.time.sleep"):
+            with self.assertRaisesRegex(RuntimeError, "短暂锁库"):
+                reader.read_range("room@chatroom", "研发群", datetime(2026, 9, 17, 0, 0), datetime(2026, 9, 17, 23, 59))
+
 
 if __name__ == "__main__":
     unittest.main()

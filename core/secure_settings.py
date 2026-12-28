@@ -195,18 +195,38 @@ class SettingsStore:
         self._secrets: Dict[str, Any] = {}
         self._secrets_load_failed = False
         self.secrets_warning = ""
+        self.settings_warning = ""
         self.reload()
+
+    def _backup_corrupted_settings(self) -> Optional[Path]:
+        if not self.settings_path.exists():
+            return None
+        import time as _time
+        backup = self.settings_path.with_name(f"{self.settings_path.name}.corrupt.{int(_time.time())}.bak")
+        try:
+            shutil.copy2(self.settings_path, backup)
+            return backup
+        except OSError as exc:
+            LOGGER.debug("备份损坏的设置文件失败：%s", exc)
+            return None
 
     def reload(self) -> None:
         with self._lock:
             self._settings = dict(DEFAULT_CONFIG)
+            self.settings_warning = ""
             if self.settings_path.exists():
                 try:
                     saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
                     if isinstance(saved, dict):
                         self._settings.update(saved)
+                    else:
+                        raise json.JSONDecodeError("root not object", "", 0)
                 except (OSError, json.JSONDecodeError) as exc:
-                    LOGGER.warning("读取设置文件失败，将使用默认配置：%s", exc)
+                    backup = self._backup_corrupted_settings()
+                    self.settings_warning = (
+                        f"配置文件损坏，已自动备份（{backup.name if backup else '无备份'}）并恢复默认配置。"
+                    )
+                    LOGGER.warning("读取设置文件失败，已备份并恢复默认配置：%s", exc)
             self._settings.setdefault("providers", [])
             if not isinstance(self._settings.get("providers"), list):
                 self._settings["providers"] = []
@@ -515,6 +535,7 @@ class SettingsStore:
                 "webhook_secret_saved": bool(self._secrets.get("webhook_secret")),
                 "mcp_token_saved": bool(self._secrets.get("mcp_token")),
                 "secrets_warning": self.secrets_warning,
+                "settings_warning": self.settings_warning,
             }
 
     def list_providers(self) -> List[Dict[str, Any]]:

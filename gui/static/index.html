@@ -1,72 +1,51 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark light">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'">
   <title>微信群聊 AI 总结助手</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%23101c42'/%3E%3Cpath d='M29 19c0-5-3-9-8-9m10 9c0-6 3-10 8-9' stroke='%237DD3FC' stroke-width='3' stroke-linecap='round' fill='none'/%3E%3Cpath d='M47 39c6-1 11-6 11-12-3 2-6 3-8 5 1-4 3-7 1-10-4 3-5 9-6 13z' fill='%234D6BFE'/%3E%3Cpath d='M10 38c0-13 9.5-20 22.5-20C45 18 52 25.5 52 36.5 52 46.5 44 52 30.5 52 18 52 10 46.5 10 38z' fill='%234D6BFE'/%3E%3Cpath d='M12.5 41.5C16.5 40 24 40 31.5 42c6 1.5 9.5 4.5 10 7.5-3.5 1.7-7 2.5-11 2.5-10 0-16.5-4-18-10.5z' fill='%23DBEAFE'/%3E%3Ccircle cx='21.5' cy='33.5' r='3.4' fill='%230F172A'/%3E%3Ccircle cx='22.6' cy='32.4' r='1.2' fill='%23FFF'/%3E%3C/svg%3E">
+  <link rel="icon" type="image/png" href="favicon.png">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <div class="ocean-aura aura-1" aria-hidden="true"></div>
   <div class="ocean-aura aura-2" aria-hidden="true"></div>
   <div class="app-shell">
-    <header class="app-header glass-card">
-      <div class="brand-section">
-        <div class="logo-badge" aria-hidden="true">
-          <svg class="q-whale-logo" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <defs>
-              <linearGradient id="dsWhaleBody" x1="10" y1="16" x2="54" y2="54" gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stop-color="#6E8BFF"/>
-                <stop offset="55%" stop-color="#4D6BFE"/>
-                <stop offset="100%" stop-color="#3050E8"/>
-              </linearGradient>
-              <linearGradient id="dsWhaleSpout" x1="28" y1="4" x2="36" y2="18" gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stop-color="#7DD3FC"/>
-                <stop offset="100%" stop-color="#4D6BFE"/>
-              </linearGradient>
-            </defs>
-            <!-- 水柱喷泉 -->
-            <path class="whale-spout" d="M29 19C29 14 26 10 21 10M31 19C31 13 34 9 39 10" stroke="url(#dsWhaleSpout)" stroke-width="2.6" stroke-linecap="round"/>
-            <circle class="whale-drop" cx="19" cy="12" r="2" fill="#7DD3FC"/>
-            <circle class="whale-drop" cx="41" cy="12" r="2" fill="#7DD3FC"/>
-            <circle class="whale-drop" cx="30" cy="7.5" r="1.8" fill="#BAE6FD"/>
-            <!-- 翘起的可爱小尾巴 -->
-            <path d="M47 39C53 38 58 33 58 27C55 29 52 30 50 32C51 28 53 25 51 22C47 25 46 31 45 35Z" fill="#4D6BFE"/>
-            <!-- 圆滚滚 Q 版大鲸鱼身体 -->
-            <path d="M10 38C10 25 19.5 18 32.5 18C45 18 52 25.5 52 36.5C52 46.5 44 52 30.5 52C18 52 10 46.5 10 38Z" fill="url(#dsWhaleBody)"/>
-            <!-- 浅蓝色圆肚皮 -->
-            <path d="M12.5 41.5C16.5 40 24 40 31.5 42C37.5 43.5 41 46.5 41.5 49.5C38 51.2 34.5 52 30.5 52C20.5 52 14 48 12.5 41.5Z" fill="#DBEAFE" fill-opacity="0.92"/>
-            <!-- 肚皮纹理 -->
-            <path d="M20 45.5H27M23 48.5H31" stroke="#93C5FD" stroke-width="1.6" stroke-linecap="round"/>
-            <!-- 小鱼鳍 -->
-            <path d="M35 41C38.5 41 42 43 42.5 46.5C38.5 46.8 35.5 45 34.5 42.5Z" fill="#3B5BFA"/>
-            <!-- Q 版大眼睛 + 高光 -->
-            <circle cx="21.5" cy="33.5" r="3.2" fill="#0F172A"/>
-            <circle cx="22.6" cy="32.4" r="1.15" fill="#FFFFFF"/>
-            <circle cx="20.6" cy="34.6" r="0.55" fill="#FFFFFF"/>
-            <!-- 害羞腮红 + 微笑 -->
-            <ellipse cx="16.2" cy="37" rx="2.7" ry="1.6" fill="#FDA4AF" fill-opacity="0.72"/>
-            <path d="M23 38.5C25.2 40.3 28.2 40.3 30 38.5" stroke="#0F172A" stroke-width="1.8" stroke-linecap="round"/>
-          </svg>
+    <header class="app-header whale-hero">
+      <div class="hero-copy">
+        <div class="hero-eyebrow">WHALE GIRL GALLERY · WECHAT AI SUMMARY</div>
+        <div class="brand-section">
+          <div class="logo-badge">
+            <img class="q-whale-logo whale-girl-avatar" src="whale-girl-avatar.webp" alt="DeepSeek 鲸鱼娘" width="52" height="52">
+          </div>
+          <div class="brand-copy">
+            <h1><span class="ds-brand-text">微信群聊 AI 总结助手</span></h1>
+            <p>DeepSeek 鲸鱼娘风格 · 本地只读微信 4.x · 聚合统计 · 多平台 AI 总结</p>
+          </div>
         </div>
-        <div class="brand-copy">
-          <h1><span class="ds-brand-text">微信群聊 AI 总结助手</span></h1>
-          <p>DeepSeek 风格 · 本地只读微信 4.x · 聚合统计 · 多平台 AI 总结</p>
+        <div class="header-actions">
+          <span id="wechatBadge" class="status-pill status-off"><i></i><span>未连接微信</span></span>
+          <button id="btnTheme" type="button" class="btn hero-btn btn-theme-pill" title="切换浅色 / 深色主题" aria-label="切换浅色或深色主题">
+            <svg class="ico ico-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+            <svg class="ico ico-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+            <span class="theme-label-dark">深色</span>
+            <span class="theme-label-light">浅色</span>
+          </button>
+          <button id="btnUpdate" type="button" class="btn hero-btn">检查更新</button>
+          <button id="btnSettings" type="button" class="btn hero-btn">AI 与代理设置</button>
+          <button id="btnExit" type="button" class="btn hero-btn hero-btn-danger">退出</button>
         </div>
       </div>
-      <div class="header-actions">
-        <span id="wechatBadge" class="status-pill status-off"><i></i><span>未连接微信</span></span>
-        <button id="btnTheme" type="button" class="btn btn-tonal btn-icon" title="切换浅色 / 深色主题" aria-label="切换浅色或深色主题">
-          <svg class="ico ico-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
-          <svg class="ico ico-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
-        </button>
-        <button id="btnUpdate" type="button" class="btn btn-secondary">检查更新</button>
-        <button id="btnSettings" type="button" class="btn btn-secondary">AI 与代理设置</button>
-        <button id="btnExit" type="button" class="btn btn-danger-ghost">退出</button>
-      </div>
+      <nav class="hero-sections" aria-label="看板快捷导航">
+        <a class="hero-nav-link is-highlight" href="#setupSection">连接配置</a>
+        <a class="hero-nav-link" href="#summaryPanel">AI 群聊总结</a>
+        <a class="hero-nav-link" href="#explorePanel">检索与问答</a>
+        <a class="hero-nav-link" href="#statsPanel">发言排行榜</a>
+        <a class="hero-nav-link" href="#livePanel">实时消息流</a>
+        <a class="hero-nav-link" href="#schedulePanel">定时自动总结</a>
+      </nav>
     </header>
 
     <div class="privacy-banner">
@@ -79,7 +58,7 @@
       </div>
     </div>
 
-    <section class="setup-grid">
+    <section id="setupSection" class="setup-grid">
       <article class="panel glass-card">
         <div class="panel-header">
           <div class="step-title"><span class="step-chip">1</span><h2>连接微信账号</h2></div>
@@ -163,17 +142,8 @@
         <article id="summaryPanel" class="panel glass-card summary-panel">
           <div class="panel-header">
             <div class="summary-heading">
-              <span class="whale-badge" aria-hidden="true">
-                <svg class="whale-bob" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
-                  <path d="M22 14C22 10.5 20 8 16.5 8M24 14C24 10 26.5 7.5 30 8.5" stroke="#7DD3FC" stroke-width="2.2" stroke-linecap="round"/>
-                  <path d="M36 29C40.5 28 44 24.5 44 20C41.5 21.5 39.5 22.5 38 24C39 21 40 18.5 38.5 16.5C35.5 19 35 23.5 34.5 26.5Z" fill="#4D6BFE"/>
-                  <path d="M7 28.5C7 19 14.5 13.5 24.5 13.5C34 13.5 39.5 19.5 39.5 27.5C39.5 35 33.5 39.5 23 39.5C13.5 39.5 7 35 7 28.5Z" fill="#4D6BFE"/>
-                  <path d="M9.5 31.5C13 30.2 18.5 30.2 24 31.8C28.5 33 31 35.2 31.5 37.5C28.8 38.8 26 39.5 23 39.5C15.5 39.5 10.5 36.2 9.5 31.5Z" fill="#DBEAFE"/>
-                  <circle cx="16" cy="25" r="2.5" fill="#0F172A"/>
-                  <circle cx="16.8" cy="24.1" r="0.9" fill="#FFFFFF"/>
-                  <ellipse cx="12" cy="27.8" rx="2.1" ry="1.2" fill="#FDA4AF" fill-opacity="0.75"/>
-                  <path d="M17.5 29.2C19.2 30.6 21.5 30.6 23 29.2" stroke="#0F172A" stroke-width="1.5" stroke-linecap="round"/>
-                </svg>
+              <span class="whale-badge">
+                <img class="whale-bob whale-girl-avatar" src="whale-girl-badge.webp" alt="DeepSeek 鲸鱼娘" width="42" height="42">
               </span>
               <div><h2>AI 群聊总结</h2><p>每个群分别生成，不混合上下文 · 支持 Ctrl+Enter 快捷开始</p></div>
             </div>
@@ -252,59 +222,19 @@
               <span class="progress-right"><em id="progressElapsed" class="progress-elapsed"></em><strong id="progressPercent">0%</strong></span>
             </div>
             <div class="progress-track"><i id="progressBar"></i></div>
+            <div id="progressStages" class="progress-stages" aria-label="总结阶段进度">
+              <span class="stage-step" data-stage="reading_db"><i>1</i>读取数据库</span>
+              <span class="stage-step" data-stage="summarizing"><i>2</i>分段总结</span>
+              <span class="stage-step" data-stage="merging"><i>3</i>合并生成</span>
+              <span class="stage-step" data-stage="exporting"><i>4</i>完成/推送</span>
+            </div>
           </div>
           <div id="summaryResults" class="summary-results">
             <div class="empty-state whale-empty">
-              <svg class="hero-q-whale" viewBox="0 0 180 128" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-                <defs>
-                  <linearGradient id="heroWhaleGrad" x1="28" y1="30" x2="148" y2="112" gradientUnits="userSpaceOnUse">
-                    <stop offset="0%" stop-color="#7695FF"/>
-                    <stop offset="48%" stop-color="#4D6BFE"/>
-                    <stop offset="100%" stop-color="#2F4DE6"/>
-                  </linearGradient>
-                  <linearGradient id="heroBellyGrad" x1="40" y1="80" x2="118" y2="114" gradientUnits="userSpaceOnUse">
-                    <stop offset="0%" stop-color="#EFF6FF"/>
-                    <stop offset="100%" stop-color="#BFDBFE"/>
-                  </linearGradient>
-                  <linearGradient id="heroWaveGrad" x1="24" y1="116" x2="156" y2="116" gradientUnits="userSpaceOnUse">
-                    <stop offset="0%" stop-color="#38BDF8" stop-opacity="0"/>
-                    <stop offset="50%" stop-color="#4D6BFE" stop-opacity="0.4"/>
-                    <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
-                  </linearGradient>
-                </defs>
-                <!-- 海面微光波浪 -->
-                <ellipse cx="86" cy="116" rx="60" ry="6" fill="url(#heroWaveGrad)"/>
-                <!-- 悬浮泡泡 -->
-                <circle class="bubble-a" cx="24" cy="48" r="4.5" fill="#7DD3FC" fill-opacity="0.45"/>
-                <circle class="bubble-b" cx="155" cy="40" r="3.5" fill="#93C5FD" fill-opacity="0.55"/>
-                <circle class="bubble-c" cx="144" cy="26" r="2.2" fill="#BAE6FD" fill-opacity="0.7"/>
-                <!-- 可爱喷泉水花 -->
-                <path class="whale-spout" d="M77 37C77 25 70 16 58 17M82 37C82 23 89 14 101 16" stroke="#7DD3FC" stroke-width="4" stroke-linecap="round"/>
-                <circle class="whale-drop" cx="53" cy="21" r="3.4" fill="#7DD3FC"/>
-                <circle class="whale-drop" cx="106" cy="20" r="3.4" fill="#7DD3FC"/>
-                <circle class="whale-drop" cx="80" cy="11" r="2.8" fill="#BAE6FD"/>
-                <!-- Q 版大鲸鱼翘尾 -->
-                <path d="M126 82C142 80 156 67 156 51C148 56 141 59 136 64C139 54 143 46 138 39C128 46 125 60 122 72Z" fill="#4D6BFE"/>
-                <!-- 圆胖胖大鲸鱼主躯干 -->
-                <path d="M26 78C26 48 50 33 83 33C115 33 135 50 135 76C135 99 114 112 80 112C48 112 26 99 26 78Z" fill="url(#heroWhaleGrad)"/>
-                <!-- 背部高光弧线 -->
-                <path d="M55 43C66 39 81 38.5 96 41.5" stroke="#BFDBFE" stroke-opacity="0.48" stroke-width="3.5" stroke-linecap="round"/>
-                <!-- 圆滚滚浅蓝白肚皮 -->
-                <path d="M32 86C44 82 65 82 85 87C101 91 109 99 110 106C101 110 91 112 80 112C54 112 36 102 32 86Z" fill="url(#heroBellyGrad)"/>
-                <!-- 肚皮萌萌横纹 -->
-                <path d="M52 96H72M60 103H82" stroke="#93C5FD" stroke-width="2.6" stroke-linecap="round"/>
-                <!-- 招手小侧鳍 -->
-                <path class="whale-fin" d="M90 84C100 84 110 89 112 98C101 99 93 95 89 88Z" fill="#3B5BFA"/>
-                <!-- 萌系水灵大眼睛 -->
-                <circle cx="54" cy="68" r="6.8" fill="#0F172A"/>
-                <circle cx="56.4" cy="65.6" r="2.4" fill="#FFFFFF"/>
-                <circle cx="52.2" cy="70.2" r="1.1" fill="#FFFFFF"/>
-                <!-- 粉嫩腮红 -->
-                <ellipse cx="42" cy="76" rx="5.8" ry="3.3" fill="#FDA4AF" fill-opacity="0.72"/>
-                <!-- 开心小微笑 -->
-                <path d="M59 78C64 82.5 71 82.5 75.5 78" stroke="#0F172A" stroke-width="3" stroke-linecap="round"/>
-              </svg>
-              <p><strong>小鲸鱼已就绪</strong> · 选择时间范围与 AI 平台，一键潜入群聊提炼核心话题、关键结论与待办事项</p>
+              <div class="hero-whale-frame">
+                <img class="hero-q-whale hero-whale-girl" src="whale-girl-chibi.webp" alt="DeepSeek 鲸鱼娘" width="144" height="144">
+              </div>
+              <p><strong>鲸鱼娘已就绪</strong> · 选择时间范围与 AI 平台，一键潜入群聊提炼核心话题、关键结论与待办事项</p>
             </div>
           </div>
         </article>
@@ -385,7 +315,7 @@
           </div>
         </article>
 
-        <article class="panel glass-card">
+        <article id="statsPanel" class="panel glass-card">
           <div class="panel-header">
             <div class="section-heading"><h2>全员发言统计排行榜</h2><span id="statsPeriodBadge" class="badge badge-cyan hidden"></span></div>
             <div class="inline-controls compact">
@@ -436,7 +366,7 @@
       </section>
 
       <aside class="dashboard-side">
-        <article class="panel glass-card live-panel">
+        <article id="livePanel" class="panel glass-card live-panel">
           <div class="panel-header">
             <div class="section-heading"><h2>实时文字消息</h2></div>
             <div class="inline-controls compact">
@@ -460,7 +390,7 @@
           <div id="liveFeed" class="live-feed"><div class="empty-state compact">启动实时读取后显示</div></div>
         </article>
 
-        <article class="panel glass-card">
+        <article id="schedulePanel" class="panel glass-card">
           <div class="panel-header">
             <div class="section-heading"><h2>定时自动总结</h2></div>
             <label class="switch" aria-label="开启每日自动总结"><input id="scheduleEnabled" type="checkbox"><span></span></label>
@@ -589,7 +519,10 @@
             <input id="importSettingsFile" type="file" accept=".json,application/json" class="hidden" aria-label="选择配置备份文件">
           </div>
           <div class="security-note">API Key、代理密码与 Webhook 地址/密钥均通过 Windows DPAPI 加密存储在本机，不会返回页面或写入日志。</div>
+          <div id="diagnosticsSummaryBar" class="diag-summary-bar">点击“打开设置”时自动检查本地数据库与缓存健康状态</div>
           <div class="action-row">
+            <button id="btnCopyDiagnostics" type="button" class="btn btn-tonal btn-xs" title="复制零密钥、零聊天正文的运行健康摘要，便于排查问题">复制诊断摘要</button>
+            <button id="btnPruneStorage" type="button" class="btn btn-secondary btn-xs" title="清理 365 天前的本地聚合统计缓存并压缩 WAL">清理过期缓存</button>
             <button id="btnOpenLogs" type="button" class="btn btn-secondary btn-xs">打开诊断日志目录</button>
           </div>
         </section>

@@ -31,6 +31,17 @@ WEBHOOK_KINDS = {
 DEFAULT_WEBHOOK_TIMEOUT = 15
 _MAX_WECOM_BYTES = 3900
 _MAX_BODY_CHARS = 3800
+_TRANSIENT_WEBHOOK_HTTP_CODES = frozenset({429, 502, 503, 504})
+_REDIRECT_WEBHOOK_HTTP_CODES = frozenset({301, 302, 303, 307, 308})
+
+
+class _WebhookNoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prevent webhook POST payloads from silently redirecting to untrusted hosts."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 class WebhookError(RuntimeError):
@@ -204,7 +215,7 @@ def build_webhook_request(
 
 
 def _build_opener(proxy_config: Optional[Dict[str, str]], target_url: str) -> urllib.request.OpenerDirector:
-    handlers = []
+    handlers: list = [_WebhookNoRedirectHandler()]
     host = urllib.parse.urlsplit(target_url).hostname or ""
     if _is_loopback_host(host):
         handlers.append(urllib.request.ProxyHandler({}))
@@ -253,8 +264,9 @@ def send_webhook(
     event: str = "summary",
     proxy_provider: Optional[Callable[[], Dict[str, str]]] = None,
     timeout: int = DEFAULT_WEBHOOK_TIMEOUT,
+    max_attempts: int = 3,
 ) -> Dict[str, Any]:
-    """Send a formatted summary or keyword alert to the configured Webhook endpoint."""
+    """Send a formatted summary or keyword alert to the configured Webhook endpoint with transient retry."""
     norm_kind = str(kind or "wecom").strip().lower()
     if norm_kind not in WEBHOOK_KINDS:
         norm_kind = "generic"
@@ -280,23 +292,48 @@ def send_webhook(
     )
     proxy_cfg = proxy_provider() if callable(proxy_provider) else None
     opener = _build_opener(proxy_cfg, target_url)
-    try:
-        with opener.open(req, timeout=max(3, min(int(timeout or DEFAULT_WEBHOOK_TIMEOUT), 60))) as resp:
-            status_code = getattr(resp, "status", 200)
-            resp_text = resp.read(65_536).decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        detail = ""
+    req_timeout = max(3, min(int(timeout or DEFAULT_WEBHOOK_TIMEOUT), 60))
+    attempts = max(1, min(int(max_attempts or 1), 3))
+    status_code = 200
+    resp_text = ""
+    for attempt in range(attempts):
         try:
-            detail = exc.read(4096).decode("utf-8", errors="replace").strip()
-        except Exception:
-            pass
-        raise WebhookError(
-            f"Webhook 推送失败（HTTP {exc.code}）" + (f"：{detail[:200]}" if detail else "")
-        ) from None
-    except urllib.error.URLError as exc:
-        raise WebhookError(f"无法连接 Webhook 地址：{exc.reason}") from None
-    except OSError as exc:
-        raise WebhookError(f"Webhook 网络请求异常：{exc}") from None
+            with opener.open(req, timeout=req_timeout) as resp:
+                status_code = getattr(resp, "status", 200)
+                resp_text = resp.read(65_536).decode("utf-8", errors="replace")
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code in _REDIRECT_WEBHOOK_HTTP_CODES:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                raise WebhookError(f"Webhook 地址返回重定向（HTTP {exc.code}），出于安全策略已拒绝跟随跳转") from None
+            if exc.code in _TRANSIENT_WEBHOOK_HTTP_CODES and attempt + 1 < attempts:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                time.sleep(0.6 * (2 ** attempt))
+                continue
+            detail = ""
+            try:
+                detail = exc.read(4096).decode("utf-8", errors="replace").strip()
+            except Exception:
+                pass
+            raise WebhookError(
+                f"Webhook 推送失败（HTTP {exc.code}）" + (f"：{detail[:200]}" if detail else "")
+            ) from None
+        except urllib.error.URLError as exc:
+            if attempt + 1 < attempts:
+                time.sleep(0.6 * (2 ** attempt))
+                continue
+            raise WebhookError(f"无法连接 Webhook 地址：{exc.reason}") from None
+        except OSError as exc:
+            if attempt + 1 < attempts:
+                time.sleep(0.6 * (2 ** attempt))
+                continue
+            raise WebhookError(f"Webhook 网络请求异常：{exc}") from None
 
     _check_platform_response(norm_kind, resp_text)
     return {

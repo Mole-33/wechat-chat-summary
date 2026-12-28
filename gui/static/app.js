@@ -90,8 +90,10 @@ function applyTheme(theme) {
 function initTheme() {
   try {
     const saved = localStorage.getItem("ds_theme");
-    if (saved === "light") applyTheme("light");
-  } catch (_) {}
+    applyTheme(saved === "dark" ? "dark" : "light");
+  } catch (_) {
+    applyTheme("light");
+  }
 }
 
 function renderSafeValue(value) {
@@ -352,6 +354,9 @@ async function loadSettings() {
   updateGroupTemplateHint();
   if (state.settings.secrets_warning) {
     toast(state.settings.secrets_warning, "error");
+  }
+  if (state.settings.settings_warning) {
+    toast(state.settings.settings_warning, "error");
   }
   renderProviders();
   refreshGroupSelects();
@@ -1297,6 +1302,34 @@ async function saveProvider(silent = false) {
   if (isCustom && baseUrl && !/^https?:\/\//i.test(baseUrl)) {
     throw new Error("自定义 API 地址必须以 http:// 或 https:// 开头");
   }
+  const timeoutRaw = ($("providerTimeout")?.value || "").trim();
+  if (timeoutRaw !== "") {
+    const tVal = Number(timeoutRaw);
+    if (!Number.isFinite(tVal) || tVal < 10 || tVal > 600) {
+      throw new Error("请求超时必须在 10–600 秒之间");
+    }
+  }
+  const chunkRaw = ($("providerChunkLimit")?.value || "").trim();
+  if (chunkRaw !== "") {
+    const cVal = Number(chunkRaw);
+    if (!Number.isFinite(cVal) || cVal < 1000 || cVal > 200000) {
+      throw new Error("单段 Token 上限必须在 1000–200000 之间");
+    }
+  }
+  const concRaw = ($("providerConcurrency")?.value || "").trim();
+  if (concRaw !== "") {
+    const wVal = Number(concRaw);
+    if (!Number.isInteger(wVal) || wVal < 1 || wVal > 8) {
+      throw new Error("最大并发段数必须为 1–8 之间的整数");
+    }
+  }
+  const tempRaw = ($("providerTemperature")?.value || "").trim();
+  if (tempRaw !== "") {
+    const tpVal = Number(tempRaw);
+    if (!Number.isFinite(tpVal) || tpVal < 0 || tpVal > 2) {
+      throw new Error("采样温度必须在 0–2 之间");
+    }
+  }
   const btn = $("btnSaveProvider");
   btn.disabled = true;
   try {
@@ -1364,6 +1397,10 @@ async function testProvider() {
 }
 
 async function saveProxy() {
+  const rawUrl = ($("proxyUrl")?.value || "").trim();
+  if (rawUrl && !/^https?:\/\/\S+/i.test(rawUrl) && !/^[a-zA-Z0-9.\-]+:\d{1,5}$/.test(rawUrl)) {
+    return toast("代理地址格式无效，请输入例如 http://127.0.0.1:7890", "error");
+  }
   const btn = $("btnSaveProxy");
   btn.disabled = true;
   try {
@@ -1533,6 +1570,13 @@ async function runSummary() {
   const end = $("summaryEnd").value;
   if (!start || !end) return toast("请选择开始和结束时间", "error");
   if (new Date(end) <= new Date(start)) return toast("结束时间必须晚于开始时间", "error");
+  const recentCheckRaw = ($("summaryRecentLimit")?.value || "").trim();
+  if (recentCheckRaw !== "") {
+    const rVal = Number(recentCheckRaw);
+    if (!Number.isInteger(rVal) || rVal < 10 || rVal > 50000) {
+      return toast("仅总结最近 N 条须为 10–50000 之间的整数", "error");
+    }
+  }
 
   const btn = $("btnRunSummary");
   setSummaryRunningUI(true);
@@ -1541,8 +1585,9 @@ async function runSummary() {
   $("progressText").textContent = "正在创建总结任务";
   $("progressPercent").textContent = "0%";
   $("progressBar").style.width = "0%";
+  updateProgressStages("reading_db", "queued");
   setSummaryStatusBadge("queued", "准备中");
-  $("summaryResults").innerHTML = '<div class="empty-state whale-empty"><p><strong>小鲸鱼正在潜海提炼</strong> · 正在读取聊天记录并调用 AI 生成结构化总结…</p></div>';
+  $("summaryResults").innerHTML = '<div class="empty-state whale-empty"><p><strong>鲸鱼娘正在潜海提炼</strong> · 正在读取聊天记录并调用 AI 生成结构化总结…</p></div>';
   try {
     const templateId = $("summaryTemplate")?.value || "general";
     const customPrompt = ($("summaryCustomPrompt")?.value || "").trim();
@@ -1613,6 +1658,30 @@ async function loadSummaryHistory(selectedId = "") {
   } catch (_) {}
 }
 
+const SUMMARY_STAGE_ORDER = ["reading_db", "summarizing", "merging", "exporting"];
+
+function updateProgressStages(stage, status) {
+  const wrap = $("progressStages");
+  if (!wrap) return;
+  const st = String(status || "");
+  const effectiveStage =
+    st === "completed"
+      ? "completed"
+      : SUMMARY_STAGE_ORDER.includes(stage)
+      ? stage
+      : st === "queued"
+      ? "reading_db"
+      : "";
+  const activeIdx = effectiveStage === "completed" ? SUMMARY_STAGE_ORDER.length : SUMMARY_STAGE_ORDER.indexOf(effectiveStage);
+  wrap.querySelectorAll(".stage-step").forEach((el) => {
+    const idx = SUMMARY_STAGE_ORDER.indexOf(el.dataset.stage || "");
+    const done = idx >= 0 && idx < activeIdx;
+    const active = effectiveStage !== "completed" && idx === activeIdx && !["failed", "cancelled"].includes(st);
+    el.classList.toggle("is-done", done);
+    el.classList.toggle("is-active", active);
+  });
+}
+
 async function viewSummaryHistoryJob(jobId) {
   if (!jobId) return;
   if (state.jobId && jobId !== state.jobId) {
@@ -1628,6 +1697,7 @@ async function viewSummaryHistoryJob(jobId) {
     $("progressText").textContent = job.message || "";
     $("progressPercent").textContent = `${job.progress || 0}%`;
     $("progressBar").style.width = `${job.progress || 0}%`;
+    updateProgressStages(job.stage, job.status);
     const labels = {
       queued: "准备中",
       running: "总结中",
@@ -1660,6 +1730,7 @@ async function pollJob() {
     $("progressText").textContent = job.message;
     $("progressPercent").textContent = `${job.progress}%`;
     $("progressBar").style.width = `${job.progress}%`;
+    updateProgressStages(job.stage, job.status);
     const labels = {
       queued: "准备中",
       running: "总结中",
@@ -1897,6 +1968,16 @@ function renderSummaryResults(job) {
       : Number(s.reused_chunks) > 0
       ? `<span class="meta-pill dedup-pill" title="已复用先前已完成的分段缓存">⚡ 断点复用 ${fmt(s.reused_chunks)} 段</span>`
       : "";
+    const partialFailList = Array.isArray(s.partial_failures) ? s.partial_failures : [];
+    const canResumePartial =
+      partialFailList.length > 0 && job.id && gid !== "__combined__" && gid !== "__paste__";
+    const partialBadge = partialFailList.length
+      ? `<span class="meta-pill" title="部分分段接口异常已降级跳过，其余已完成分段已缓存">⚠️ 降级跳过 ${partialFailList.length} 段</span>${
+          canResumePartial
+            ? `<button type="button" class="btn btn-tonal btn-xs resume-partial-group" title="复用已完成分段缓存，仅补跑失败分段">⚡ 一键断点补全</button>`
+            : ""
+        }`
+      : "";
     const tplBadge = s.template_name ? `<span class="meta-pill">${escapeHtml(s.template_name)}</span>` : "";
     const kwBadge = s.keyword ? `<span class="meta-pill">关键词：${escapeHtml(s.keyword)}</span>` : "";
     const atmo = s.atmosphere && typeof s.atmosphere === "object" ? s.atmosphere : null;
@@ -1966,7 +2047,7 @@ function renderSummaryResults(job) {
     card.className = `summary-card${isCombined ? " is-combined" : ""}`;
     card.dataset.groupName = s.group_name || "群聊";
     card.dataset.cardIndex = String(cardIndex);
-    card.innerHTML = `<header><div><h3>${isCombined ? "🐳 " : ""}${escapeHtml(s.group_name)}${modelBadge}${dedupBadge}${tplBadge}${moodBadge}${kwBadge}</h3><p>${escapeHtml(s.start)} 至 ${escapeHtml(
+    card.innerHTML = `<header><div><h3>${isCombined ? "🐳 " : ""}${escapeHtml(s.group_name)}${modelBadge}${dedupBadge}${partialBadge}${tplBadge}${moodBadge}${kwBadge}</h3><p>${escapeHtml(s.start)} 至 ${escapeHtml(
       s.end
     )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button type="button" class="btn btn-tonal btn-xs ask-about-summary" title="带上此总结作为上下文继续向群聊追问细节">🔍 追问</button><button type="button" class="btn btn-tonal btn-xs copy-wechat" title="无星号纯文本排版，适合直接粘贴发到微信群">复制微信纯文本</button><button type="button" class="btn btn-tonal btn-xs copy-anon-wechat" title="将真实昵称替换为成员A/B并遮蔽手机号/密钥后复制到剪贴板，适合对外安全分享">🛡 复制脱敏版</button><button type="button" class="btn btn-tonal btn-xs copy-poster" title="渲染 2x 高清长图海报并复制到剪贴板，可直接 Ctrl+V 发群">复制长图</button><button type="button" class="btn btn-secondary btn-xs save-poster" title="保存 2x 高清 PNG 长图海报">保存长图</button><button type="button" class="btn btn-secondary btn-xs push-webhook" title="推送此总结到已配置的企业微信 / 钉钉 / 飞书 Webhook">推送 Webhook</button><button type="button" class="btn btn-secondary btn-xs save-vault" title="归档为带 YAML 属性的 Obsidian Markdown 笔记">归档笔记库</button><button type="button" class="btn btn-secondary btn-xs copy-summary">复制 MD</button><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
@@ -2006,6 +2087,10 @@ function renderSummaryResults(job) {
       } else {
         askAboutBtn.onclick = () => seedFollowupAskFromSummary(s);
       }
+    }
+    const resumePartialBtn = card.querySelector(".resume-partial-group");
+    if (resumePartialBtn) {
+      resumePartialBtn.onclick = () => retrySummaryGroup(job.id, gid, resumePartialBtn);
     }
     card.querySelector(".copy-wechat").onclick = async () => {
       try {
@@ -2835,7 +2920,7 @@ function renderAskThread(loadingQuestion = "") {
     pending.className = "ask-turn";
     pending.innerHTML = `<div class="ask-q-bubble"><strong>Q：</strong>${escapeHtml(
       loadingQuestion
-    )}</div><div class="empty-state compact">小鲸鱼正在结合上下文检索相关聊天记录并整理回答…</div>`;
+    )}</div><div class="empty-state compact">鲸鱼娘正在结合上下文检索相关聊天记录并整理回答…</div>`;
     thread.appendChild(pending);
   }
   box.appendChild(thread);
@@ -3163,6 +3248,15 @@ async function pushSummaryToWebhook(jobId, groupId, btn) {
 }
 
 async function saveWebhook() {
+  const rawWhUrl = ($("webhookUrl")?.value || "").trim();
+  if (rawWhUrl) {
+    if (!/^https?:\/\/\S+/i.test(rawWhUrl)) {
+      return toast("Webhook 地址必须以 https:// 开头", "error");
+    }
+    if (/^http:\/\//i.test(rawWhUrl) && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(rawWhUrl)) {
+      return toast("远程 Webhook 必须使用 https://（仅本机允许 http://）", "error");
+    }
+  }
   const btn = $("btnSaveWebhook");
   if (btn) btn.disabled = true;
   try {
@@ -3491,6 +3585,27 @@ async function copyMcpConfig() {
   }
 }
 
+async function loadDiagnosticsSummary() {
+  const bar = $("diagnosticsSummaryBar");
+  if (!bar) return;
+  bar.textContent = "正在读取本地数据库与缓存健康状态…";
+  try {
+    const d = await api("/api/diagnostics");
+    const st = d.storage || {};
+    const dbKb = Math.round(((Number(st.db_size_bytes) || 0) + (Number(st.wal_size_bytes) || 0)) / 1024);
+    const dbOk = st.integrity_ok === false ? "⚠️ 需修复" : "✅ 正常";
+    const parts = [
+      `v${d.app_version || ""}`,
+      `SQLite ${dbOk} (${dbKb} KB · ${fmt(st.cached_days_count || 0)} 天缓存 · ${fmt(st.cached_topic_terms_count || 0)} 热词)`,
+      `内存断点 ${fmt(d.chunk_checkpoint_entries || 0)} 段 · 去重 ${fmt(d.dedup_cache_entries || 0)} 份`,
+    ];
+    if (d.schedule_last_error) parts.push(`⚠️ 定时异常：${d.schedule_last_error}`);
+    bar.textContent = parts.join(" · ");
+  } catch (e) {
+    bar.textContent = `诊断状态读取失败：${e.message || "未知错误"}`;
+  }
+}
+
 function bind() {
   $("btnReloadAccounts").onclick = loadAccounts;
   $("accountSelect").onchange = syncConnectButtonState;
@@ -3744,7 +3859,10 @@ function bind() {
       }
     }
   });
-  $("btnSettings").onclick = () => $("settingsDialog").showModal();
+  $("btnSettings").onclick = () => {
+    $("settingsDialog").showModal();
+    loadDiagnosticsSummary();
+  };
   if ($("btnCloseSettings")) $("btnCloseSettings").onclick = () => $("settingsDialog").close();
   if ($("settingsDialog")) {
     $("settingsDialog").addEventListener("click", (e) => {
@@ -3845,6 +3963,42 @@ function bind() {
   };
   $("btnReports").onclick = () =>
     api("/api/report/open-folder", { method: "POST", body: "{}" }).catch((e) => toast(e.message, "error"));
+  if ($("btnCopyDiagnostics")) $("btnCopyDiagnostics").onclick = async () => {
+    const btn = $("btnCopyDiagnostics");
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "读取中…";
+    try {
+      const diag = await api("/api/diagnostics");
+      await copyText(JSON.stringify(diag, null, 2));
+      toast("已复制隐私安全诊断摘要（不含密钥与聊天正文）", "success");
+    } catch (e) {
+      toast(e.message || "复制诊断摘要失败", "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  };
+  if ($("btnPruneStorage")) $("btnPruneStorage").onclick = async () => {
+    if (!confirm("确定清理 365 天前的旧聚合统计缓存并压缩数据库 WAL 吗？")) return;
+    const btn = $("btnPruneStorage");
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "清理中…";
+    try {
+      const res = await api("/api/storage/prune", {
+        method: "POST",
+        body: JSON.stringify({ keep_days: 365 }),
+      });
+      toast(res.message || "已清理过期缓存", "success");
+      loadDiagnosticsSummary();
+    } catch (e) {
+      toast(e.message || "清理失败", "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  };
   if ($("btnOpenLogs")) $("btnOpenLogs").onclick = () =>
     api("/api/logs/open-folder", { method: "POST", body: "{}" }).catch((e) => toast(e.message, "error"));
   $("btnExit").onclick = async () => {

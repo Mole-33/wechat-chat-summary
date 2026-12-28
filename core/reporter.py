@@ -4,12 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+import re
 from typing import List, Optional
-
-import openpyxl
-from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
 
 from config import REPORTS_DIR
 from core.models import ChatMessage, GroupDailySummary
@@ -19,11 +15,13 @@ MAX_COL_WIDTH = 60
 MIN_COL_WIDTH = 12
 MAX_EXCEL_CELL_CHARS = 32_767
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+# Equivalent to openpyxl.cell.cell.ILLEGAL_CHARACTERS_RE without importing openpyxl on startup.
+_ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
 def _sanitize_excel_text(value: object, *, allow_dash_placeholder: bool = False) -> str:
     """Remove illegal XML control characters, neutralize Excel formulas, and enforce cell char limit."""
-    text = ILLEGAL_CHARACTERS_RE.sub("", "" if value is None else str(value))
+    text = _ILLEGAL_XML_CHARS_RE.sub("", "" if value is None else str(value))
     if allow_dash_placeholder and text == "-":
         return text
     if text and text[0] in _FORMULA_PREFIXES:
@@ -141,7 +139,11 @@ class ReportGenerator:
         messages: Optional[List[ChatMessage]] = None,
         output_path: Optional[Path] = None,
     ) -> Path:
-        """导出专业格式的 Excel 工作簿，含公式注入防护、非法字符清洗与列宽上限"""
+        """导出专业格式的 Excel 工作簿，含公式注入防护、非法字符清洗与列宽上限（按需延迟加载 openpyxl）"""
+        import openpyxl
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+        from openpyxl.utils import get_column_letter
+
         auto_named = output_path is None
         if output_path is None:
             safe_group = "".join(c for c in summary.group_name if c.isalnum() or c in ("_", "-")).strip("_-")
@@ -286,6 +288,7 @@ class ReportGenerator:
                 cell.alignment = center_align
                 cell.border = thin_border
 
+            fast_mode = len(messages) > 2000
             for idx, msg in enumerate(messages, 1):
                 ws3.append([
                     idx,
@@ -295,41 +298,46 @@ class ReportGenerator:
                     _sanitize_excel_text(msg.content),
                     msg.word_count,
                 ])
-                curr_row = ws3.max_row
-                ws3.cell(row=curr_row, column=1).alignment = center_align
-                ws3.cell(row=curr_row, column=2).alignment = center_align
-                ws3.cell(row=curr_row, column=3).alignment = left_align
-                ws3.cell(row=curr_row, column=4).alignment = center_align
-                ws3.cell(row=curr_row, column=5).alignment = left_wrap_align
-                ws3.cell(row=curr_row, column=6).alignment = right_align
-                for col_idx in range(1, len(headers3) + 1):
-                    c = ws3.cell(row=curr_row, column=col_idx)
-                    c.font = regular_font
-                    c.border = thin_border
+                if not fast_mode:
+                    curr_row = ws3.max_row
+                    ws3.cell(row=curr_row, column=1).alignment = center_align
+                    ws3.cell(row=curr_row, column=2).alignment = center_align
+                    ws3.cell(row=curr_row, column=3).alignment = left_align
+                    ws3.cell(row=curr_row, column=4).alignment = center_align
+                    ws3.cell(row=curr_row, column=5).alignment = left_wrap_align
+                    ws3.cell(row=curr_row, column=6).alignment = right_align
+                    for col_idx in range(1, len(headers3) + 1):
+                        c = ws3.cell(row=curr_row, column=col_idx)
+                        c.font = regular_font
+                        c.border = thin_border
             ws3.auto_filter.ref = f"A1:F{ws3.max_row}"
 
-        # 自动调整各列宽度（跳过合并单元格、达到上限即提前终止以加速大表导出）
+        # 自动调整各列宽度（限制抽样前 500 行、达到上限即提前终止以大幅加速数万行大表导出）
+        width_sample_limit = 500
         for ws in wb.worksheets:
             merged_coords = {
                 coord for rng in ws.merged_cells.ranges for coord in rng.cells
             }
-            for col in ws.columns:
-                max_len = 0
-                col_idx = col[0].column
-                col_letter = get_column_letter(col_idx)
-                for cell in col:
-                    if (cell.row, cell.column) in merged_coords:
+            col_max: dict[int, int] = {}
+            for row_idx, row in enumerate(ws.iter_rows(min_row=1, max_row=min(ws.max_row, width_sample_limit)), 1):
+                for cell in row:
+                    col_idx = cell.column
+                    if col_max.get(col_idx, 0) >= MAX_COL_WIDTH:
+                        continue
+                    if (row_idx, col_idx) in merged_coords:
                         continue
                     val_str = str(cell.value or "")
                     if not val_str:
                         continue
                     first_line = val_str.splitlines()[0]
                     w = sum(2 if ord(ch) > 127 else 1 for ch in first_line[:MAX_COL_WIDTH])
-                    if w > max_len:
-                        max_len = w
-                        if max_len >= MAX_COL_WIDTH:
-                            break
-                ws.column_dimensions[col_letter].width = min(max(max_len + 3, MIN_COL_WIDTH), MAX_COL_WIDTH)
+                    if w > col_max.get(col_idx, 0):
+                        col_max[col_idx] = min(w, MAX_COL_WIDTH)
+            for col_idx in range(1, ws.max_column + 1):
+                col_letter = get_column_letter(col_idx)
+                ws.column_dimensions[col_letter].width = min(
+                    max(col_max.get(col_idx, 0) + 3, MIN_COL_WIDTH), MAX_COL_WIDTH
+                )
 
         try:
             try:

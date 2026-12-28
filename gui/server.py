@@ -10,6 +10,7 @@ import hmac
 import json
 import logging
 import mimetypes
+mimetypes.add_type("image/webp", ".webp")
 import os
 import re
 import secrets
@@ -34,9 +35,7 @@ except ImportError:  # pragma: no cover
         pass
 from core.ai_client import APIClientCancelledError, APIClientError, CompatibleAIClient
 from core.autostart import autostart_status, set_autostart
-from core.mcp_server import handle_mcp_payload, handle_mcp_request
 from core.notifications import notify
-from core.reporter import ReportGenerator
 from core.secure_settings import SettingsStore
 from core.stats_engine import StatsEngine, extract_hot_words, extract_interactions
 from core.storage import StorageManager
@@ -60,7 +59,6 @@ from core.summarizer import (
     summary_to_obsidian_markdown,
     summary_to_wechat_text,
 )
-from core.updater import UpdateManager
 from core.webhook import WEBHOOK_KINDS, WebhookError, send_webhook
 from listeners.wechat4_reader import WeChat4Reader
 
@@ -73,6 +71,23 @@ except ImportError:  # pragma: no cover - backwards compatibility with older ai_
 
 LOGGER = logging.getLogger("wechat_ai_summary")
 SESSION_COOKIE_NAME = "wechat_ai_session"
+_SENSITIVE_SCRUB_PATTERNS = (
+    (re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b"), "[已脱敏密钥]"),
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-~+/=]{8,}"), r"\1[已脱敏令牌]"),
+    (re.compile(r"(?i)(/hook/)[A-Za-z0-9._\-]{8,}"), r"\1[已脱敏令牌]"),
+    (re.compile(r"(?i)([?&](?:token|key|sign|access_token|secret)=)[^&\s\"']+"), r"\1[已脱敏]"),
+    (re.compile(r"(https?://)([^:@\s/]+):([^@\s/]+)@"), r"\1\2:[已脱敏]@"),
+    (re.compile(r"(?i)[A-Za-z]:\\Users\\[^\\/\s\"']+"), "%USERPROFILE%"),
+    (re.compile(r"(?i)(?:/Users|/home)/[^/\s\"']+"), "~"),
+)
+
+
+def _scrub_sensitive_text(value: object) -> str:
+    """Redact secrets, webhook tokens, proxy passwords, and local user profile paths from API/diagnostics output."""
+    text = str(value or "")
+    for pattern, repl in _SENSITIVE_SCRUB_PATTERNS:
+        text = pattern.sub(repl, text)
+    return text
 SESSION_HEADER_NAME = "X-Session-Token"
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _PUBLIC_API_PATHS = {"/api/heartbeat"}
@@ -289,7 +304,7 @@ class GUIStateManager:
         ensure_app_dirs()
         self.settings = SettingsStore()
         self.storage = StorageManager()
-        self.reporter = ReportGenerator()
+        self._reporter = None
         self.engine = StatsEngine(filter_system_messages=True)
         self.reader = WeChat4Reader()
         self.account_info: Dict[str, Any] = {}
@@ -318,10 +333,36 @@ class GUIStateManager:
         self._summary_cancel_events: Dict[str, threading.Event] = {}
         self._summary_job_lock = threading.RLock()
         self._current_summary_job_id = ""
-        self.updater = UpdateManager(proxy_provider=self.settings.proxy_config)
+        self._updater = None
         self._scheduler_thread: Optional[threading.Thread] = None
         if start_scheduler:
             self.ensure_scheduler_started()
+
+    @property
+    def reporter(self):
+        rep = getattr(self, "_reporter", None)
+        if rep is None:
+            from core.reporter import ReportGenerator
+            rep = ReportGenerator()
+            self._reporter = rep
+        return rep
+
+    @reporter.setter
+    def reporter(self, value) -> None:
+        self._reporter = value
+
+    @property
+    def updater(self):
+        upd = getattr(self, "_updater", None)
+        if upd is None:
+            from core.updater import UpdateManager
+            upd = UpdateManager(proxy_provider=self.settings.proxy_config)
+            self._updater = upd
+        return upd
+
+    @updater.setter
+    def updater(self, value) -> None:
+        self._updater = value
 
     def ensure_scheduler_started(self) -> None:
         with self._lock:
@@ -345,7 +386,7 @@ class GUIStateManager:
             "connecting": bool(getattr(self, "_connecting", False)),
             "account": account,
             "is_monitoring": is_monitoring,
-            "monitor_error": monitor_error,
+            "monitor_error": _scrub_sensitive_text(monitor_error),
             "startup_state": self.startup_state,
             "startup_message": self.startup_message,
             "selected_groups": selected,
@@ -370,6 +411,8 @@ class GUIStateManager:
             self._chunk_checkpoint_lock = threading.Lock()
         if not hasattr(self, "_summary_dedup_cache"):
             self._summary_dedup_cache: Dict[str, Dict[str, Any]] = {}
+        if not hasattr(self, "_preflight_ok_cache"):
+            self._preflight_ok_cache: Dict[str, float] = {}
 
     def get_summary_job(self, job_id: str) -> Optional[Dict[str, Any]]:
         self._ensure_summary_job_state()
@@ -653,6 +696,12 @@ class GUIStateManager:
             self.live_messages.clear()
             self.live_version = getattr(self, "live_version", 0) + 1
             self.monitor_error = ""
+        if hasattr(self, "_summary_job_lock") and hasattr(self, "_summary_dedup_cache"):
+            with self._summary_job_lock:
+                self._summary_dedup_cache.clear()
+        if hasattr(self, "_chunk_checkpoint_lock") and hasattr(self, "_chunk_checkpoint_cache"):
+            with self._chunk_checkpoint_lock:
+                self._chunk_checkpoint_cache.clear()
 
     def select_groups(self, groups: List[Dict[str, str]]) -> None:
         clean = []
@@ -743,7 +792,9 @@ class GUIStateManager:
 
     def stop_monitoring(self) -> Dict[str, Any]:
         with self._lock:
-            self._stop_monitor.set()
+            stop_ev = getattr(self, "_stop_monitor", None)
+            if stop_ev is not None:
+                stop_ev.set()
             self.is_monitoring = False
         return {"success": True, "message": "实时读取已停止"}
 
@@ -995,6 +1046,7 @@ class GUIStateManager:
             if not self.reader.connected:
                 raise RuntimeError("微信数据库已断开，请重新连接")
             messages = self.reader.read_range(gid, group["name"], start_dt, end_dt)
+            self_names = self._self_names_for_group(gid)
         try:
             engine = getattr(self, "engine", None)
             if engine is not None:
@@ -1012,7 +1064,7 @@ class GUIStateManager:
                 keyword=str(job.get("keyword") or ""),
                 recent_limit=job.get("recent_limit"),
                 redact_pii=bool(job.get("redact_pii", False)),
-                self_names=self._self_names_for_group(gid),
+                self_names=self_names,
                 custom_templates=custom_tpls,
                 chunk_cache=self._chunk_checkpoint_cache,
                 chunk_cache_lock=self._chunk_checkpoint_lock,
@@ -1028,11 +1080,17 @@ class GUIStateManager:
         with self._summary_job_lock:
             live_job = self.summary_jobs.get(job_id)
             if live_job is not None:
+                prev_partial = bool(
+                    ((live_job.get("results") or {}).get(gid) or {})
+                    .get("summary", {})
+                    .get("partial_failures")
+                )
                 live_job.setdefault("results", {})[gid] = entry
                 if isinstance(live_job.get("errors"), dict):
                     live_job["errors"].pop(gid, None)
                 live_job["status"] = "completed"
-                live_job["message"] = "单群重试完成"
+                live_job["stage"] = "completed"
+                live_job["message"] = "断点补全完成" if prev_partial else "单群重试完成"
                 updated_snapshot = copy.deepcopy(live_job)
             else:
                 updated_snapshot = copy.deepcopy(job)
@@ -1734,7 +1792,7 @@ class GUIStateManager:
                 raise ValueError("已有总结任务正在运行，请等待当前任务完成")
             self._prune_summary_jobs()
             self.summary_jobs[job_id] = {
-                "id": job_id, "status": "queued", "progress": 0,
+                "id": job_id, "status": "queued", "stage": "queued", "progress": 0,
                 "message": "任务已创建，准备读取聊天记录", "results": {}, "errors": {},
                 "group_names": resolved_group_names,
                 "provider_id": provider_id,
@@ -1759,6 +1817,7 @@ class GUIStateManager:
                 job = self.summary_jobs[job_id]
                 result_count = len(job.get("results") or {})
                 job["status"] = "cancelled"
+                job["stage"] = "cancelled"
                 job["progress"] = 100
                 job["message"] = (
                     f"总结任务已取消（已完成 {result_count} 个群）"
@@ -1774,60 +1833,87 @@ class GUIStateManager:
                 return
             with self._summary_job_lock:
                 job["status"] = "running"
+                job["stage"] = "reading_db"
             provider_kind = getattr(client, "profile", {}).get("kind")
             if provider_kind in {"siliconflow", "minimax"}:
                 provider_name = "MiniMax" if provider_kind == "minimax" else "硅基流动"
+                key_digest = hashlib.sha256(str(getattr(client, "api_key", "") or "").encode("utf-8")).hexdigest()[:12]
+                preflight_key = f"{provider_id}:{provider_kind}:{getattr(client, 'profile', {}).get('base_url', '')}:{key_digest}"
                 with self._summary_job_lock:
-                    job["progress"] = 1
-                    job["message"] = f"正在检查 {provider_name} API、Key 与网络连接"
-                try:
-                    if isinstance(client, CompatibleAIClient):
-                        client.list_models(cancel_event=cancel_event)
-                    else:
-                        client.list_models()
-                except (APIClientCancelledError, SummaryCancelledError):
-                    mark_cancelled()
-                    return
-                except Exception as exc:
+                    last_ok_ts = self._preflight_ok_cache.get(preflight_key)
+                need_preflight = (last_ok_ts is None) or ((time.monotonic() - float(last_ok_ts)) > 600.0)
+                if need_preflight:
                     with self._summary_job_lock:
-                        for group_id in group_ids:
-                            job["errors"][group_id] = str(exc)
-                        job["status"] = "failed"
-                        job["progress"] = 100
-                        job["message"] = "AI 平台连接检查失败，尚未读取微信消息"
-                        job["finished_at"] = datetime.now().isoformat(timespec="seconds")
-                    notify("群聊总结失败", f"{provider_name} 连接检查失败：{exc}")
-                    return
-            completed = 0
-            for group_id in group_ids:
+                        job["progress"] = 1
+                        job["message"] = f"正在检查 {provider_name} API、Key 与网络连接"
+                    try:
+                        if isinstance(client, CompatibleAIClient):
+                            client.list_models(cancel_event=cancel_event)
+                        else:
+                            client.list_models()
+                        with self._summary_job_lock:
+                            self._preflight_ok_cache[preflight_key] = time.monotonic()
+                    except (APIClientCancelledError, SummaryCancelledError):
+                        mark_cancelled()
+                        return
+                    except Exception as exc:
+                        with self._summary_job_lock:
+                            safe_err = _scrub_sensitive_text(exc)
+                            for group_id in group_ids:
+                                job["errors"][group_id] = safe_err
+                            job["status"] = "failed"
+                            job["stage"] = "failed"
+                            job["progress"] = 100
+                            job["message"] = "AI 平台连接检查失败，尚未读取微信消息"
+                            job["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                        notify("群聊总结失败", f"{provider_name} 连接检查失败：{exc}")
+                        return
+            completed_count = 0
+            group_total = len(group_ids)
+            group_progress_map: Dict[str, float] = {gid: 0.0 for gid in group_ids}
+
+            def update_overall_progress(gid: str, frac: float, text: str, *, stage: Optional[str] = None) -> None:
+                clamped = max(0.0, min(1.0, float(frac)))
+                with self._summary_job_lock:
+                    if job.get("status") == "cancelling":
+                        return
+                    if clamped > group_progress_map.get(gid, 0.0):
+                        group_progress_map[gid] = clamped
+                    pct = round(sum(group_progress_map.values()) / max(group_total, 1) * 100)
+                    job["progress"] = max(job["progress"], pct)
+                    job["message"] = text
+                    if stage:
+                        job["stage"] = stage
+
+            def process_one_group(group_number: int, group_id: str) -> None:
+                nonlocal completed_count
                 if is_cancelled():
-                    mark_cancelled()
                     return
                 messages = []
                 try:
                     group = self._group(group_id)
-                    group_number = completed + 1
-                    group_total = len(group_ids)
-                    with self._summary_job_lock:
-                        job["progress"] = round(completed / group_total * 100)
-                        job["message"] = f"正在读取【{group['name']}】聊天记录（{group_number}/{group_total} 群）"
+                    update_overall_progress(
+                        group_id, 0.02, f"正在读取【{group['name']}】聊天记录（{group_number}/{group_total} 群）",
+                        stage="reading_db",
+                    )
 
                     def read_progress(percent, text):
                         if is_cancelled():
                             raise SummaryCancelledError("总结任务已取消")
-                        group_base = completed / group_total
-                        read_part = max(0, min(percent / 100, 1)) * 0.25 / group_total
-                        pct = round((group_base + read_part) * 100)
-                        with self._summary_job_lock:
-                            if job.get("status") == "cancelling":
-                                return
-                            job["progress"] = max(job["progress"], pct)
-                            job["message"] = f"【{group['name']}】{text}（{group_number}/{group_total} 群）"
+                        update_overall_progress(
+                            group_id,
+                            max(0.0, min(percent / 100.0, 1.0)) * 0.25,
+                            f"【{group['name']}】{text}（{group_number}/{group_total} 群）",
+                            stage="reading_db",
+                        )
 
                     with self._db_lock:
+                        if is_cancelled():
+                            raise SummaryCancelledError("总结任务已取消")
                         messages = self.reader.read_range(
                             group_id, group["name"], start, end, progress=read_progress,
                         )
+                        self_names = self._self_names_for_group(group_id)
                     engine = getattr(self, "engine", None)
                     if engine is not None:
                         messages = [
@@ -1836,30 +1922,27 @@ class GUIStateManager:
                         ]
                     messages = self._apply_noise_filters(messages)
                     if is_cancelled():
-                        mark_cancelled()
                         return
-                    with self._summary_job_lock:
-                        if job.get("status") != "cancelling":
-                            job["progress"] = max(job["progress"], round((completed + 0.25) / group_total * 100))
-                            job["message"] = f"【{group['name']}】已读取 {len(messages)} 条，准备调用 AI"
+                    update_overall_progress(
+                        group_id, 0.25, f"【{group['name']}】已读取 {len(messages)} 条，准备调用 AI（{group_number}/{group_total} 群）",
+                        stage="summarizing",
+                    )
 
                     def progress(call_index, total_calls, text):
-                        group_base = completed / len(group_ids)
-                        call_ratio = max(0, min(call_index / max(total_calls, 1), 1))
-                        group_part = (0.25 + call_ratio * 0.70) / len(group_ids)
-                        pct = round((group_base + group_part) * 100)
-                        with self._summary_job_lock:
-                            if job.get("status") == "cancelling":
-                                return
-                            job["progress"] = max(job["progress"], pct)
-                            job["message"] = f"【{group['name']}】{text}（{group_number}/{group_total} 群）"
+                        call_ratio = max(0.0, min(call_index / max(total_calls, 1), 1.0))
+                        next_stage = "merging" if "合并" in str(text or "") else "summarizing"
+                        update_overall_progress(
+                            group_id,
+                            0.25 + call_ratio * 0.70,
+                            f"【{group['name']}】{text}（{group_number}/{group_total} 群）",
+                            stage=next_stage,
+                        )
 
                     per_group_tpl = effective_template
                     if use_per_group_templates:
                         bound = str(group_templates.get(group_id) or "").strip().lower()
                         if bound in valid_tpl_ids:
                             per_group_tpl = bound
-                    self_names = self._self_names_for_group(group_id)
                     model_name = str((getattr(client, "profile", {}) or {}).get("model") or "").strip()
                     dedup_key = compute_summary_fingerprint(
                         group_id,
@@ -1907,33 +1990,71 @@ class GUIStateManager:
                         }
                         with self._summary_job_lock:
                             job["results"][group_id] = fresh_entry
-                            self._summary_dedup_cache[dedup_key] = copy.deepcopy(fresh_entry)
-                            while len(self._summary_dedup_cache) > 64:
-                                oldest_fp = next(iter(self._summary_dedup_cache))
-                                self._summary_dedup_cache.pop(oldest_fp, None)
+                            if not result.get("partial_failures"):
+                                self._summary_dedup_cache[dedup_key] = copy.deepcopy(fresh_entry)
+                                while len(self._summary_dedup_cache) > 64:
+                                    oldest_fp = next(iter(self._summary_dedup_cache))
+                                    self._summary_dedup_cache.pop(oldest_fp, None)
                     storage = getattr(self, "storage", None)
                     if storage is not None:
                         storage.set_meta(f"last_manual_summary_end:{group_id}", end.isoformat())
                         if automatic:
                             storage.set_meta(f"last_summary_success:{group_id}", end.isoformat())
                 except SummaryCancelledError:
-                    mark_cancelled()
                     return
                 except Exception as exc:
                     if is_cancelled():
-                        mark_cancelled()
                         return
                     with self._summary_job_lock:
-                        job["errors"][group_id] = str(exc)
+                        job["errors"][group_id] = _scrub_sensitive_text(exc)
                 finally:
                     messages.clear()
-                completed += 1
                 with self._summary_job_lock:
-                    job["progress"] = round(completed / len(group_ids) * 100)
+                    completed_count += 1
+                    group_progress_map[group_id] = 1.0
+                    job["progress"] = max(job["progress"], round(completed_count / group_total * 100))
+
+            group_workers = 2 if (not automatic and group_total >= 2) else 1
+            if group_workers == 1:
+                for idx, gid in enumerate(group_ids, 1):
+                    if is_cancelled():
+                        mark_cancelled()
+                        return
+                    process_one_group(idx, gid)
+                    if is_cancelled():
+                        mark_cancelled()
+                        return
+            else:
+                pool = concurrent.futures.ThreadPoolExecutor(max_workers=group_workers)
+                pending = {pool.submit(process_one_group, idx, gid) for idx, gid in enumerate(group_ids, 1)}
+                cancelled_midway = False
+                try:
+                    while pending:
+                        if is_cancelled():
+                            cancelled_midway = True
+                            break
+                        done, pending = concurrent.futures.wait(
+                            pending,
+                            timeout=0.15,
+                            return_when=concurrent.futures.FIRST_COMPLETED,
+                        )
+                        for fut in done:
+                            fut.result()
+                finally:
+                    if cancelled_midway or is_cancelled():
+                        for fut in pending:
+                            fut.cancel()
+                        pool.shutdown(wait=False, cancel_futures=True)
+                    else:
+                        pool.shutdown(wait=True)
+                if cancelled_midway or is_cancelled():
+                    mark_cancelled()
+                    return
             with self._summary_job_lock:
                 has_results = bool(job["results"])
                 result_count = len(job["results"])
                 error_count = len(job["errors"])
+                job["stage"] = "exporting" if (automatic and has_results) else ("completed" if has_results else "failed")
                 job["status"] = "completed" if has_results else "failed"
                 job["message"] = "总结完成" if has_results else "总结失败"
                 job["finished_at"] = datetime.now().isoformat(timespec="seconds")
@@ -1976,6 +2097,9 @@ class GUIStateManager:
                         self.save_summary_to_vault(job_id, done_gid)
                     except Exception as exc:
                         LOGGER.warning("定时总结自动归档笔记库失败（已忽略）：%s", exc)
+            if automatic and has_results:
+                with self._summary_job_lock:
+                    job["stage"] = "completed"
 
         def worker():
             try:
@@ -1984,8 +2108,9 @@ class GUIStateManager:
                 LOGGER.exception("总结任务意外失败：%s", job_id)
                 with self._summary_job_lock:
                     job = self.summary_jobs[job_id]
-                    job["errors"]["_global"] = str(exc)
+                    job["errors"]["_global"] = _scrub_sensitive_text(exc)
                     job["status"] = "failed"
+                    job["stage"] = "failed"
                     job["progress"] = 100
                     job["message"] = "总结任务意外失败"
                     job["finished_at"] = datetime.now().isoformat(timespec="seconds")
@@ -2068,6 +2193,9 @@ class GUIStateManager:
             return bool(self.should_exit)
 
         def dispatch_scheduled_jobs():
+            today_key = now.strftime("%Y-%m-%d")
+            succeeded_any = False
+            last_error_text = ""
             for group_id, start in runnable:
                 if self.should_exit:
                     return
@@ -2079,14 +2207,29 @@ class GUIStateManager:
                 try:
                     job_id = self.start_summary_job([group_id], start, now, provider_id, automatic=True)
                 except Exception as exc:
+                    last_error_text = str(exc)
                     LOGGER.exception("定时总结启动失败：%s", exc)
                     continue
                 while True:
                     job = self.get_summary_job(job_id) or {}
                     if job.get("status") not in {"queued", "running", "cancelling"} or self.should_exit:
+                        if job.get("status") == "completed":
+                            succeeded_any = True
+                        elif job.get("errors"):
+                            last_error_text = "; ".join(str(v) for v in job["errors"].values())[:200]
                         break
                     if wait_tick():
                         return
+            storage = getattr(self, "storage", None)
+            if storage is not None:
+                if succeeded_any:
+                    storage.set_meta("schedule_last_error", "")
+                elif last_error_text:
+                    storage.set_meta("schedule_last_error", f"{today_key}: {last_error_text}")
+                    # Allow one bounded automatic retry within the catch-up window if every group failed.
+                    if storage.get_meta("schedule_retry_day", "") != today_key:
+                        storage.set_meta("schedule_retry_day", today_key)
+                        storage.set_meta("schedule_last_fired_day", "")
 
         threading.Thread(target=dispatch_scheduled_jobs, daemon=True).start()
 
@@ -2103,6 +2246,7 @@ class GUIStateManager:
             self._summary_cancel_events.clear()
             self.summary_jobs.clear()
             self._summary_dedup_cache.clear()
+            self._preflight_ok_cache.clear()
             self._current_summary_job_id = ""
         with self._chunk_checkpoint_lock:
             self._chunk_checkpoint_cache.clear()
@@ -2265,7 +2409,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
         else:
             LOGGER.exception("本地接口处理失败：%s", self.path)
             code = 500
-        self._json({"success": False, "message": str(exc)}, code)
+        self._json({"success": False, "message": _scrub_sensitive_text(exc)}, code)
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -2322,6 +2466,51 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 pub = manager.settings.public_settings()
                 pub["autostart"] = autostart_status()
                 return self._json(pub)
+            if path == "/api/diagnostics":
+                pub = manager.settings.public_settings()
+                storage = getattr(manager, "storage", None)
+                storage_info = (
+                    storage.get_storage_stats()
+                    if storage is not None and callable(getattr(storage, "get_storage_stats", None))
+                    else {}
+                )
+                manager._ensure_summary_job_state()
+                with manager._summary_job_lock:
+                    jobs_count = len(manager.summary_jobs)
+                    dedup_count = len(manager._summary_dedup_cache)
+                with manager._chunk_checkpoint_lock:
+                    chunk_cache_count = len(manager._chunk_checkpoint_cache)
+                with manager._lock:
+                    groups_loaded = len(manager.groups)
+                    live_buffered = len(manager.live_messages)
+                return self._json({
+                    "app_name": APP_NAME,
+                    "app_version": APP_VERSION,
+                    "python_version": sys.version.split()[0],
+                    "platform": sys.platform,
+                    "frozen": bool(getattr(sys, "frozen", False)),
+                    "wechat_connected": bool(getattr(manager.reader, "connected", False)),
+                    "is_monitoring": bool(getattr(manager, "is_monitoring", False)),
+                    "monitor_error": _scrub_sensitive_text(getattr(manager, "monitor_error", "") or ""),
+                    "groups_loaded": groups_loaded,
+                    "selected_groups_count": len(pub.get("selected_groups") or []),
+                    "live_buffered": live_buffered,
+                    "providers_count": len(pub.get("providers") or []),
+                    "custom_templates_count": len(pub.get("custom_templates") or []),
+                    "noise_filters_count": len(pub.get("ignored_senders") or []) + len(pub.get("ignored_keywords") or []),
+                    "mcp_enabled": bool(pub.get("mcp_enabled")),
+                    "webhook_configured": bool(pub.get("webhook_url_saved")),
+                    "schedule_enabled": bool(pub.get("schedule_enabled")),
+                    "schedule_mode": str(pub.get("schedule_mode") or "daily"),
+                    "schedule_last_error": _scrub_sensitive_text(storage.get_meta("schedule_last_error", "") or "") if storage is not None else "",
+                    "settings_warning": _scrub_sensitive_text(pub.get("settings_warning") or ""),
+                    "secrets_warning": _scrub_sensitive_text(pub.get("secrets_warning") or ""),
+                    "autostart_enabled": bool(autostart_status().get("enabled")),
+                    "summary_jobs_in_memory": jobs_count,
+                    "chunk_checkpoint_entries": chunk_cache_count,
+                    "dedup_cache_entries": dedup_count,
+                    "storage": storage_info,
+                })
             if path == "/api/settings/export":
                 pub = manager.settings.public_settings()
                 export_payload = {
@@ -2591,6 +2780,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 mcp_cfg = self._check_mcp_auth(manager, req_id=req_id)
                 if mcp_cfg is None:
                     return
+                from core.mcp_server import handle_mcp_payload
                 rpc_resp = handle_mcp_payload(manager, raw_payload, redact_pii=bool(mcp_cfg.get("redact_pii", True)))
                 if rpc_resp is None:
                     self.send_response(202)
@@ -2679,9 +2869,15 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 provider = manager.settings.upsert_provider(payload)
                 if not manager.settings.get("active_provider_id"):
                     manager.settings.set("active_provider_id", provider["id"])
+                manager._ensure_summary_job_state()
+                with manager._summary_job_lock:
+                    manager._preflight_ok_cache.clear()
                 return self._json({"success": True, "provider": provider})
             if path == "/api/providers/delete":
                 manager.settings.delete_provider(str(payload.get("id") or ""))
+                manager._ensure_summary_job_state()
+                with manager._summary_job_lock:
+                    manager._preflight_ok_cache.clear()
                 return self._json({"success": True})
             if path == "/api/providers/models":
                 models = manager._client(str(payload.get("id") or "")).list_models()
@@ -3194,6 +3390,24 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("当前系统不支持自动打开目录")
                 os.startfile(LOGS_DIR.resolve())
                 return self._json({"success": True})
+            if path == "/api/storage/prune":
+                try:
+                    keep_days = int(payload.get("keep_days") or 365)
+                except (TypeError, ValueError):
+                    keep_days = 365
+                removed = (
+                    manager.storage.prune_old_stats(keep_days=keep_days)
+                    if hasattr(manager.storage, "prune_old_stats")
+                    else 0
+                )
+                if hasattr(manager.storage, "checkpoint_wal"):
+                    manager.storage.checkpoint_wal("TRUNCATE")
+                return self._json({
+                    "success": True,
+                    "removed_days": removed,
+                    "keep_days": max(7, min(keep_days, 3650)),
+                    "message": f"已清理 {removed} 条过期聚合统计缓存并压缩 WAL 日志",
+                })
             if path == "/api/shutdown":
                 manager.should_exit = True
                 return self._json({"success": True})

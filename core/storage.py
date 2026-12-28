@@ -9,6 +9,7 @@ import os
 import random
 import shutil
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -40,6 +41,7 @@ class StorageManager:
     def __init__(self, db_path: Optional[Path] = None):
         self.db_path = Path(db_path or DB_PATH)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._write_lock = threading.RLock()
         self.recovered_from_corruption = False
         self.corrupt_backup_path: Optional[Path] = None
         self.init_db()
@@ -76,34 +78,35 @@ class StorageManager:
 
     @contextlib.contextmanager
     def _write_transaction(self):
-        """Acquire a write lock upfront with BEGIN IMMEDIATE and bounded transient busy retries."""
-        conn = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        began = False
-        try:
-            conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
-            conn.execute("PRAGMA foreign_keys = ON")
-            for attempt in range(_WRITE_MAX_RETRIES):
-                try:
-                    conn.execute("BEGIN IMMEDIATE")
-                    began = True
-                    break
-                except sqlite3.OperationalError as exc:
-                    if not _is_busy_error(exc) or attempt + 1 >= _WRITE_MAX_RETRIES:
-                        raise
-                    time.sleep(0.05 * (2 ** attempt) * random.uniform(0.8, 1.2))
-            yield conn
-            conn.execute("COMMIT")
+        """Serialize intra-process writes with RLock + BEGIN IMMEDIATE + transient busy retry."""
+        with self._write_lock:
+            conn = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
+            conn.row_factory = sqlite3.Row
             began = False
-        except Exception:
-            if began:
-                try:
-                    conn.execute("ROLLBACK")
-                except sqlite3.DatabaseError:
-                    pass
-            raise
-        finally:
-            conn.close()
+            try:
+                conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+                conn.execute("PRAGMA foreign_keys = ON")
+                for attempt in range(_WRITE_MAX_RETRIES):
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        began = True
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if not _is_busy_error(exc) or attempt + 1 >= _WRITE_MAX_RETRIES:
+                            raise
+                        time.sleep(0.05 * (2 ** attempt) * random.uniform(0.8, 1.2))
+                yield conn
+                conn.execute("COMMIT")
+                began = False
+            except Exception:
+                if began:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except sqlite3.DatabaseError:
+                        pass
+                raise
+            finally:
+                conn.close()
 
     def _quarantine_corrupted_db(self) -> Optional[Path]:
         """Move a malformed SQLite database aside and clear orphan WAL/SHM sidecars for clean rebuild."""
@@ -150,6 +153,45 @@ class StorageManager:
             return True
         except sqlite3.DatabaseError:
             return False
+
+    def get_storage_stats(self) -> Dict[str, Any]:
+        """Return privacy-safe SQLite health & aggregate row metrics for diagnostics."""
+        db_bytes = self.db_path.stat().st_size if self.db_path.exists() else 0
+        wal_path = Path(f"{self.db_path}-wal")
+        wal_bytes = wal_path.stat().st_size if wal_path.exists() else 0
+        days_count = 0
+        topic_count = 0
+        integrity_ok = self.check_integrity()
+        if integrity_ok:
+            try:
+                with self._read_snapshot() as conn:
+                    days_count = int(conn.execute("SELECT COUNT(*) FROM daily_group_stats").fetchone()[0] or 0)
+                    topic_count = int(conn.execute("SELECT COUNT(*) FROM daily_topic_index").fetchone()[0] or 0)
+            except sqlite3.DatabaseError:
+                pass
+        return {
+            "db_size_bytes": db_bytes,
+            "wal_size_bytes": wal_bytes,
+            "integrity_ok": integrity_ok,
+            "recovered_from_corruption": bool(self.recovered_from_corruption),
+            "cached_days_count": days_count,
+            "cached_topic_terms_count": topic_count,
+        }
+
+    def prune_old_stats(self, keep_days: int = 365) -> int:
+        """Trim aggregate stats and topic rows older than keep_days to keep long-running DBs compact."""
+        from datetime import date, timedelta
+
+        days = max(7, min(int(keep_days or 365), 3650))
+        cutoff = (date.today() - timedelta(days=days)).isoformat()
+        with self._write_transaction() as conn:
+            deleted = conn.execute(
+                "DELETE FROM daily_group_stats WHERE date_str < ?", (cutoff,)
+            ).rowcount
+            conn.execute("DELETE FROM daily_member_stats WHERE date_str < ?", (cutoff,))
+            conn.execute("DELETE FROM daily_hour_stats WHERE date_str < ?", (cutoff,))
+            conn.execute("DELETE FROM daily_topic_index WHERE date_str < ?", (cutoff,))
+        return int(deleted or 0)
 
     def init_db(self) -> None:
         if self.db_path.exists() and self.db_path.stat().st_size > 0 and not self.check_integrity():

@@ -590,6 +590,7 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
             connected=False,
             accounts=lambda: [],
             is_wechat_running=lambda: False,
+            close=lambda: None,
         )
         self.manager.account_info = {}
         self.manager.groups = {}
@@ -600,6 +601,8 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.manager.monitor_retry_after = {}
         self.manager.monitor_error = ""
         self.manager.is_monitoring = False
+        self.manager._stop_monitor = threading.Event()
+        self.manager._monitor_thread = None
         self.manager.should_exit = False
         self.manager.startup_state = "idle"
         self.manager.startup_message = ""
@@ -1315,7 +1318,7 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
                 }
 
         self.manager._client = lambda _pid, require_model=False: StubClient()
-        with patch("gui.server.threading.Thread") as thread_cls, patch("gui.server.notify"):
+        with patch("gui.server.threading.Thread") as thread_cls:
             job_id = self.manager.start_summary_job(
                 ["g1@chatroom", "g2@chatroom"],
                 datetime(2026, 9, 17, 9, 0),
@@ -1323,10 +1326,12 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
                 "p1",
                 template_id="auto",
             )
-            thread_cls.call_args.kwargs["target"]()
+            worker_fn = thread_cls.call_args.kwargs["target"]
+        with patch("gui.server.notify"):
+            worker_fn()
 
-        self.assertIn("技术研发", seen_sys_prompts[0])
-        self.assertIn("工作协作", seen_sys_prompts[1])
+        self.assertTrue(any("技术研发" in p for p in seen_sys_prompts))
+        self.assertTrue(any("工作协作" in p for p in seen_sys_prompts))
         self.assertEqual(self.manager.summary_jobs[job_id]["results"]["g1@chatroom"]["summary"]["template_id"], "tech")
         self.assertEqual(self.manager.summary_jobs[job_id]["results"]["g2@chatroom"]["summary"]["template_id"], "work")
 
@@ -2075,6 +2080,376 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         js_text = js_bytes.decode("utf-8")
         for needle in ("LIST_PAGE_SIZE", "anonymize=1", "searchOfflineTopicHistory", "renderSearchResultsPage"):
             self.assertIn(needle, js_text)
+
+    def test_diagnostics_endpoint_is_privacy_safe_and_exposes_health_metrics(self):
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+        self.manager.settings.upsert_provider({
+            "kind": "deepseek",
+            "name": "DeepSeek",
+            "model": "deepseek-chat",
+            "api_key": "sk-diag-never-leak-this",
+        })
+        st, _, body = self._raw_request("GET", "/api/diagnostics", headers=auth)
+        self.assertEqual(st, 200)
+        raw = body.decode("utf-8")
+        self.assertNotIn("sk-diag-never-leak-this", raw)
+        diag = json.loads(raw)
+        self.assertIn("app_version", diag)
+        self.assertIn("storage", diag)
+        self.assertTrue(diag["storage"]["integrity_ok"])
+        self.assertEqual(diag["providers_count"], 1)
+
+        _, _, html_bytes = self._raw_request("GET", "/")
+        self.assertIn('id="btnCopyDiagnostics"', html_bytes.decode("utf-8"))
+        self.assertIn('id="btnPruneStorage"', html_bytes.decode("utf-8"))
+        _, _, js_bytes = self._raw_request("GET", "/app.js")
+        js_text = js_bytes.decode("utf-8")
+        self.assertIn("/api/diagnostics", js_text)
+        self.assertIn("/api/storage/prune", js_text)
+
+        # Storage prune endpoint trims old stats & disconnect purges in-memory summary caches.
+        self.manager._ensure_summary_job_state()
+        self.manager._chunk_checkpoint_cache["k1"] = {"core_summary": "temp"}
+        self.manager._summary_dedup_cache["f1"] = {"summary": {"core_summary": "temp"}}
+        self.manager.disconnect()
+        self.assertEqual(self.manager._chunk_checkpoint_cache, {})
+        self.assertEqual(self.manager._summary_dedup_cache, {})
+
+        st_p, _, body_p = self._raw_request(
+            "POST", "/api/storage/prune", body=json.dumps({"keep_days": 365}).encode("utf-8"), headers=auth,
+        )
+        self.assertEqual(st_p, 200)
+        self.assertTrue(json.loads(body_p)["success"])
+
+        # Diagnostics bar & frontend validation hooks present.
+        self.assertIn('id="diagnosticsSummaryBar"', html_bytes.decode("utf-8"))
+        self.assertIn("loadDiagnosticsSummary", js_text)
+        self.assertIn("请求超时必须在 10–600 秒之间", js_text)
+
+    def test_v19_preflight_cache_multigroup_parallel_and_scheduler_retry_on_total_failure(self):
+        from core.models import ChatMessage
+
+        # 1. SiliconFlow preflight succeeds once and is cached on the second run (faster repeat summary).
+        preflight_calls = {"n": 0}
+        chat_calls = {"n": 0}
+
+        class FastPreflightClient:
+            profile = {"kind": "siliconflow", "base_url": "https://api.siliconflow.cn/v1", "model": "Qwen/Test"}
+
+            def list_models(self):
+                preflight_calls["n"] += 1
+                return ["Qwen/Test"]
+
+            def chat(self, _s, _u):
+                chat_calls["n"] += 1
+                return {"content": json.dumps({"core_summary": f"摘要{chat_calls['n']}"}, ensure_ascii=False), "usage": {"total_tokens": 10}}
+
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "群1", "member_count": 3}
+        self.manager.groups["g2@chatroom"] = {"id": "g2@chatroom", "name": "群2", "member_count": 3}
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda gid, gname, _s, _e, progress=None: [
+                ChatMessage(datetime(2026, 9, 17, 10, 0), gname, "张三", f"{gname} 讨论内容", sender_id="u1")
+            ],
+            self_display_names=lambda _gid: [],
+        )
+        with patch.object(self.manager, "_client", return_value=FastPreflightClient()):
+            jid1 = self.manager.start_summary_job(
+                ["g1@chatroom", "g2@chatroom"], datetime(2026, 9, 17, 0, 0), datetime(2026, 9, 17, 23, 59), "p1", force_refresh=True,
+            )
+            for _ in range(80):
+                j1 = self.manager.get_summary_job(jid1)
+                if j1 and j1.get("status") in {"completed", "failed"}:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(j1["status"], "completed")
+            self.assertEqual(set(j1["results"].keys()), {"g1@chatroom", "g2@chatroom"})
+            self.assertEqual(preflight_calls["n"], 1)
+
+            # Second job reuses the 10-minute preflight cache without calling list_models() again!
+            jid2 = self.manager.start_summary_job(
+                ["g1@chatroom"], datetime(2026, 9, 17, 0, 0), datetime(2026, 9, 17, 23, 59), "p1", force_refresh=True,
+            )
+            for _ in range(80):
+                j2 = self.manager.get_summary_job(jid2)
+                if j2 and j2.get("status") in {"completed", "failed"}:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(j2["status"], "completed")
+            self.assertEqual(preflight_calls["n"], 1)
+
+        # 2. Scheduler records error & unlocks one bounded automatic retry when all groups fail.
+        meta = {}
+        values = {
+            "schedule_enabled": True,
+            "daily_summary_time": "23:30",
+            "schedule_mode": "daily",
+            "active_provider_id": "p1",
+            "selected_groups": [{"id": "g1@chatroom", "name": "群1"}],
+            "first_backfill": {"g1@chatroom": "2026-09-17T00:00"},
+        }
+        mgr = GUIStateManager.__new__(GUIStateManager)
+        mgr.reader = SimpleNamespace(connected=True)
+        mgr.settings = SimpleNamespace(get=lambda k, d=None: values.get(k, d))
+        mgr.storage = SimpleNamespace(
+            get_meta=lambda k, d=None: meta.get(k, d),
+            set_meta=lambda k, v: meta.__setitem__(k, v),
+        )
+        mgr.should_exit = False
+        mgr._stop_scheduler = threading.Event()
+        mgr.active_summary_job_id = lambda: ""
+        mgr.start_summary_job = lambda *_a, **_kw: "fail-job"
+        mgr.get_summary_job = lambda _jid: {"status": "failed", "errors": {"g1@chatroom": "临时超时"}}
+
+        with patch("gui.server.threading.Thread") as t_cls:
+            mgr._scheduler_tick(now=datetime(2026, 9, 17, 23, 31, 0))
+            t_cls.call_args.kwargs["target"]()
+
+        self.assertIn("临时超时", meta.get("schedule_last_error", ""))
+        self.assertEqual(meta.get("schedule_retry_day"), "2026-09-17")
+        self.assertEqual(meta.get("schedule_last_fired_day"), "")
+
+    def test_v19_multigroup_cancel_stops_queued_groups_and_preflight_invalidates_on_key_change(self):
+        from core.models import ChatMessage
+
+        # 1. Preflight cache key incorporates api_key digest so changing API key forces fresh preflight.
+        preflight_calls = {"n": 0}
+
+        class KeyAwareClient:
+            def __init__(self, key):
+                self.api_key = key
+                self.profile = {"kind": "siliconflow", "base_url": "https://api.siliconflow.cn/v1", "model": "Qwen/Test"}
+
+            def list_models(self):
+                preflight_calls["n"] += 1
+                return ["Qwen/Test"]
+
+            def chat(self, _s, _u):
+                return {"content": json.dumps({"core_summary": "ok"}, ensure_ascii=False), "usage": {"total_tokens": 5}}
+
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "群1", "member_count": 3}
+        self.manager.groups["g2@chatroom"] = {"id": "g2@chatroom", "name": "群2", "member_count": 3}
+        self.manager.groups["g3@chatroom"] = {"id": "g3@chatroom", "name": "群3", "member_count": 3}
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda gid, gname, _s, _e, progress=None: [
+                ChatMessage(datetime(2026, 9, 17, 10, 0), gname, "张三", f"{gname} 消息", sender_id="u1")
+            ],
+            self_display_names=lambda _gid: [],
+        )
+        for key_val in ("sk-key-one", "sk-key-two"):
+            with patch.object(self.manager, "_client", return_value=KeyAwareClient(key_val)):
+                jid = self.manager.start_summary_job(
+                    ["g1@chatroom"], datetime(2026, 9, 17, 0, 0), datetime(2026, 9, 17, 23, 59), "p1", force_refresh=True,
+                )
+                for _ in range(80):
+                    j = self.manager.get_summary_job(jid)
+                    if j and j.get("status") in {"completed", "failed"}:
+                        break
+                    time.sleep(0.02)
+        self.assertEqual(preflight_calls["n"], 2)
+
+        # 2. Cancelling a multi-group job mid-flight cancels unstarted queued groups cleanly.
+        started_groups = []
+        cancel_triggered = threading.Event()
+
+        class SlowCancelClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat"}
+
+            def chat(self, _s, user):
+                started_groups.append(user[:20])
+                cancel_triggered.wait(timeout=1.5)
+                return {"content": json.dumps({"core_summary": "done"}, ensure_ascii=False), "usage": {"total_tokens": 5}}
+
+        with patch.object(self.manager, "_client", return_value=SlowCancelClient()):
+            jid_c = self.manager.start_summary_job(
+                ["g1@chatroom", "g2@chatroom", "g3@chatroom"],
+                datetime(2026, 9, 17, 0, 0),
+                datetime(2026, 9, 17, 23, 59),
+                "p1",
+                force_refresh=True,
+            )
+            time.sleep(0.08)
+            self.manager.cancel_summary_job(jid_c)
+            cancel_triggered.set()
+            for _ in range(80):
+                jc = self.manager.get_summary_job(jid_c)
+                if jc and jc.get("status") in {"cancelled", "completed", "failed"}:
+                    break
+                time.sleep(0.02)
+        self.assertEqual(jc["status"], "cancelled")
+
+    def test_whale_girl_gallery_theme_and_static_assets(self):
+        for asset_path, expected_mime in (
+            ("/whale-girl-avatar.webp", "image/webp"),
+            ("/whale-girl-badge.webp", "image/webp"),
+            ("/whale-girl-chibi.webp", "image/webp"),
+            ("/whale-girl-banner.jpg", "image/jpeg"),
+            ("/favicon.png", "image/png"),
+        ):
+            status, headers, body = self._raw_request("GET", asset_path)
+            self.assertEqual(status, 200, asset_path)
+            self.assertIn(expected_mime, headers.get("Content-Type", ""))
+            self.assertGreater(len(body), 1000, asset_path)
+
+        status, _, html_bytes = self._raw_request("GET", "/")
+        self.assertEqual(status, 200)
+        html_text = html_bytes.decode("utf-8")
+        for needle in (
+            'data-theme="light"',
+            'href="favicon.png"',
+            "whale-girl-avatar.webp",
+            "whale-girl-badge.webp",
+            "whale-girl-chibi.webp",
+            "whale-hero",
+            "hero-sections",
+        ):
+            self.assertIn(needle, html_text)
+
+        _, _, css_bytes = self._raw_request("GET", "/style.css")
+        css_text = css_bytes.decode("utf-8")
+        self.assertIn('url("whale-girl-banner.jpg")', css_text)
+        self.assertIn(".btn.hero-btn", css_text)
+
+    def test_v19_lazy_manager_props_stage_progress_and_partial_resume_ui(self):
+        from core.models import ChatMessage
+
+        # 1. GUIStateManager lazily initializes reporter & updater on first access.
+        self.assertIsNone(getattr(self.manager, "_updater", None))
+        _ = self.manager.reporter
+        self.assertIsNotNone(self.manager._reporter)
+
+        # 2. Summary job exposes explicit stage progression and partial-failure resume via retry_summary_group.
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "研发群", "member_count": 3}
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 9, i), "研发群", "张三", f"第 {i} 段讨论 " * 60, sender_id="u1")
+            for i in range(1, 10)
+        ]
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda _gid, _gname, _s, _e, progress=None: (
+                progress(100, "读取完成") if progress else None,
+                list(msgs),
+            )[1],
+            self_display_names=lambda _gid: [],
+        )
+        fail_chunk2 = {"enabled": True}
+
+        class ResumeClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat", "chunk_token_limit": 1000, "max_concurrency": 1}
+
+            def chat(self, _s, user):
+                if fail_chunk2["enabled"] and "第 2/" in user:
+                    raise RuntimeError("模拟第 2 段上游超时")
+                return {
+                    "content": json.dumps({"core_summary": "整理完成", "topics": []}, ensure_ascii=False),
+                    "usage": {"total_tokens": 20},
+                }
+
+        with patch.object(self.manager, "_client", return_value=ResumeClient()):
+            jid = self.manager.start_summary_job(
+                ["g1@chatroom"], datetime(2026, 9, 17, 0, 0), datetime(2026, 9, 17, 23, 59), "p1",
+            )
+            for _ in range(100):
+                job = self.manager.get_summary_job(jid)
+                if job and job.get("status") in {"completed", "failed"}:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(job["status"], "completed")
+            self.assertEqual(job.get("stage"), "completed")
+            self.assertEqual(len(job["results"]["g1@chatroom"]["summary"].get("partial_failures") or []), 1)
+
+            # One-click resume reuses cached succeeded chunks and completes without partial_failures!
+            fail_chunk2["enabled"] = False
+            resumed = self.manager.retry_summary_group(jid, "g1@chatroom")
+            self.assertEqual(resumed["job"]["message"], "断点补全完成")
+            resumed_summary = resumed["job"]["results"]["g1@chatroom"]["summary"]
+            self.assertFalse(resumed_summary.get("partial_failures"))
+            self.assertGreaterEqual(int(resumed_summary.get("reused_chunks") or 0), 1)
+
+        # 3. Frontend contains 4-stage progress bar & one-click partial resume button hooks.
+        _, _, html_b = self._raw_request("GET", "/")
+        html_t = html_b.decode("utf-8")
+        self.assertIn('id="progressStages"', html_t)
+        self.assertIn('data-stage="reading_db"', html_t)
+        self.assertIn('data-stage="merging"', html_t)
+        _, _, js_b = self._raw_request("GET", "/app.js")
+        js_t = js_b.decode("utf-8")
+        self.assertIn("updateProgressStages", js_t)
+        self.assertIn("resume-partial-group", js_t)
+        self.assertIn("一键断点补全", js_t)
+
+    def test_v19_security_redaction_temp_cleanup_and_pyinstaller_slimming(self):
+        import tempfile
+        from pathlib import Path
+        from gui.server import _scrub_sensitive_text
+
+        # 1. Error responses & /api/diagnostics scrub API keys, webhook tokens, proxy passwords & Windows user paths.
+        leaky = (
+            r"读取 C:\Users\Alice\Documents\secret.db 失败: "
+            "sk-proj-1234567890abcdef Bearer supersecrettoken "
+            "https://open.feishu.cn/open-apis/bot/v2/hook/abc123456789 "
+            "https://oapi.dingtalk.com/robot/send?access_token=ding999888 "
+            "http://bob:p4ssw0rd@127.0.0.1:7890"
+        )
+        scrubbed = _scrub_sensitive_text(leaky)
+        for secret in ("Alice", "sk-proj-1234567890abcdef", "supersecrettoken", "abc123456789", "ding999888", "p4ssw0rd"):
+            self.assertNotIn(secret, scrubbed)
+        self.assertIn("%USERPROFILE%", scrubbed)
+
+        self.manager.monitor_error = leaky
+        self.manager.storage.set_meta("schedule_last_error", leaky)
+        status, _, body = self._raw_request("GET", "/api/diagnostics", headers={"X-Session-Token": self.token})
+        self.assertEqual(status, 200)
+        diag_text = body.decode("utf-8")
+        for secret in ("Alice", "sk-proj-1234567890abcdef", "supersecrettoken", "abc123456789", "ding999888", "p4ssw0rd"):
+            self.assertNotIn(secret, diag_text)
+        self.assertIn("%USERPROFILE%", diag_text)
+
+        # Log filter also masks local user profile paths & webhook /hook/ tokens.
+        log_clean = gui_app._redact_log_text(leaky)
+        for secret in ("Alice", "sk-proj-1234567890abcdef", "abc123456789", "p4ssw0rd"):
+            self.assertNotIn(secret, log_clean)
+        self.assertIn("%USERPROFILE%", log_clean)
+
+        # 2. cleanup_stale_temp_artifacts reclaims orphan .tmp files and crashed wechat-ai-summary-* temp dirs
+        #    while preserving active non-temp files and unrelated temp directories.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            logs_dir = root / "logs"
+            runtime_dir = root / "runtime"
+            temp_root = root / "sys_temp"
+            for d in (data_dir, logs_dir, runtime_dir, temp_root):
+                d.mkdir(parents=True, exist_ok=True)
+            orphan_tmp = data_dir / "settings.json.tmp"
+            orphan_tmp.write_text("partial", encoding="utf-8")
+            real_cfg = data_dir / "settings.json"
+            real_cfg.write_text("{}", encoding="utf-8")
+            crashed_dir = temp_root / "wechat-ai-summary-dead123"
+            crashed_dir.mkdir()
+            (crashed_dir / "decrypted.db").write_bytes(b"db")
+            unrelated_dir = temp_root / "other-app-temp"
+            unrelated_dir.mkdir()
+
+            stats = gui_app.cleanup_stale_temp_artifacts(
+                data_dir=data_dir,
+                logs_dir=logs_dir,
+                runtime_dir=runtime_dir,
+                temp_root=temp_root,
+                max_age_seconds=0.0,
+            )
+            self.assertEqual(stats["removed_files"], 1)
+            self.assertEqual(stats["removed_dirs"], 1)
+            self.assertFalse(orphan_tmp.exists())
+            self.assertTrue(real_cfg.exists())
+            self.assertFalse(crashed_dir.exists())
+            self.assertTrue(unrelated_dir.exists())
+
+        # 3. PyInstaller packaging script excludes heavy unused stdlib/test modules to keep EXE lean.
+        build_ps1 = (Path(__file__).resolve().parent.parent / "tools" / "build_portable.ps1").read_text(encoding="utf-8")
+        for mod in ("unittest", "pydoc", "doctest", "pdb", "xmlrpc", "pip", "setuptools", "test"):
+            self.assertIn(f'"{mod}"', build_ps1)
 
 
 if __name__ == "__main__":

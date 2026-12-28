@@ -1065,7 +1065,7 @@ class TestStatsAndPrivacy(unittest.TestCase):
                     "usage": {"total_tokens": 50},
                 }
 
-        # Run 1 fails on chunk 2, but chunk 1 is preserved in checkpoint_cache!
+        # Run 1 fails on chunk 2 (strict mode), preserving chunk 1 in checkpoint_cache!
         with self.assertRaisesRegex(RuntimeError, "模拟第 2 段"):
             summarize_messages(
                 FlakyThenOkClient(fail_second=True),
@@ -1076,6 +1076,7 @@ class TestStatsAndPrivacy(unittest.TestCase):
                 chunk_token_limit=1000,
                 max_workers=1,
                 chunk_cache=checkpoint_cache,
+                tolerate_partial_failures=False,
             )
         self.assertEqual(len(checkpoint_cache), 1)
 
@@ -1146,6 +1147,271 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertIn("周期统计简报", brief)
         self.assertIn("累计发言总量", brief)
         self.assertNotIn("今日发言总量", brief)
+
+    def test_hot_words_strip_quoted_blocks_and_storage_stats_and_prune(self):
+        from core.stats_engine import extract_hot_words, extract_interactions
+
+        # Quoted text inside [引用 ...] must NOT inflate hot-word counts.
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", "发版流程确认 [引用 李四: 干扰词测试干扰词测试]", sender_id="u1", msg_type="quote"),
+            ChatMessage(datetime(2026, 9, 17, 10, 1), "研发群", "李四", "发版流程收到 [引用 张三: 干扰词测试干扰词测试]", sender_id="u2", msg_type="quote"),
+            ChatMessage(datetime(2026, 9, 17, 10, 2), "研发群", "王五", "@张三你好，确认发版流程", sender_id="u3"),
+        ]
+        words = [w["word"] for w in extract_hot_words(msgs, top_n=10)]
+        self.assertFalse(any("干扰" in w or "引用" in w for w in words))
+
+        # O(1) first-char prefix match resolves @张三你好 -> 张三 cleanly.
+        inter = extract_interactions(msgs, top_n=5)
+        self.assertTrue(any(p["from"] == "王五" and p["to"] == "张三" for p in inter))
+
+        # StorageManager.get_storage_stats & prune_old_stats trim ancient rows cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StorageManager(Path(tmp) / "prune.db")
+            old_summary = self.engine.compute_daily_summary(self.messages(), "研发群", "2020-01-01")
+            fresh_summary = self.engine.compute_daily_summary(self.messages(), "研发群", "2099-01-01")
+            store.replace_daily_summary("g1@chatroom", old_summary)
+            store.replace_daily_summary("g1@chatroom", fresh_summary)
+            store.replace_daily_topics("g1@chatroom", "2020-01-01", [{"word": "旧词", "count": 5}])
+            store.replace_daily_topics("g1@chatroom", "2099-01-01", [{"word": "新词", "count": 5}])
+
+            stats_before = store.get_storage_stats()
+            self.assertTrue(stats_before["integrity_ok"])
+            self.assertEqual(stats_before["cached_days_count"], 2)
+            self.assertEqual(stats_before["cached_topic_terms_count"], 2)
+
+            removed = store.prune_old_stats(keep_days=365)
+            self.assertEqual(removed, 1)
+            stats_after = store.get_storage_stats()
+            self.assertEqual(stats_after["cached_days_count"], 1)
+            self.assertEqual(stats_after["cached_topic_terms_count"], 1)
+            self.assertEqual(store.search_topic_history("旧词"), [])
+            self.assertEqual(len(store.search_topic_history("新词")), 1)
+
+    def test_v19_compact_chunking_cloud_24k_window_corrupt_settings_backup_and_fast_excel(self):
+        import json
+        from core.reporter import ReportGenerator
+        from core.summarizer import CLOUD_LONG_CONTEXT_CHUNK_LIMIT
+
+        # 1. Compact same-day chunking emits a single date banner and saves tokens.
+        same_day_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, i % 60), "研发群", "张三", f"同步第 {i} 项进度")
+            for i in range(1, 8)
+        ]
+        chunks = chunk_messages(same_day_msgs, limit=2000)
+        self.assertEqual(len(chunks), 1)
+        self.assertIn("--- 2026-09-17 ---", chunks[0])
+        self.assertEqual(chunks[0].count("2026-09-17"), 1)
+
+        # 2. Cloud long-context providers default to 24K chunk window (~18K tokens fits in 1 chunk vs 2 on 12K).
+        medium_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 9, i % 60), "研发群", "张三", f"讨论细节 {i} " * 45, sender_id="u1")
+            for i in range(80)
+        ]
+        cloud_calls = {"n": 0}
+
+        class CloudClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat"}
+
+            def chat(self, _s, _u):
+                cloud_calls["n"] += 1
+                return {"content": json.dumps({"core_summary": "快速单段完成"}, ensure_ascii=False), "usage": {"total_tokens": 100}}
+
+        res_cloud = summarize_messages(
+            CloudClient(), "研发群", datetime(2026, 9, 17, 9, 0), datetime(2026, 9, 17, 10, 0), medium_msgs,
+        )
+        self.assertEqual(CLOUD_LONG_CONTEXT_CHUNK_LIMIT, 24_000)
+        self.assertEqual(res_cloud["chunk_count"], 1)
+        self.assertEqual(cloud_calls["n"], 1)
+
+        # 3. Corrupted settings.json is backed up (.corrupt.*.bak) instead of silently lost.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "settings.json"
+            cfg.write_text("{broken json...", encoding="utf-8")
+            st = SettingsStore(cfg, root / "secrets.bin")
+            self.assertTrue(bool(st.settings_warning))
+            self.assertTrue(any(p.name.startswith("settings.json.corrupt.") for p in root.iterdir()))
+
+            # 4. Large-message (>2000) fast Excel export completes cleanly with valid workbook.
+            many_msgs = [
+                ChatMessage(datetime(2026, 9, 17, 10, i % 60), "大群", "成员", f"消息 {i}")
+                for i in range(2100)
+            ]
+            summary = self.engine.compute_daily_summary(many_msgs[:5], "大群", "2026-09-17")
+            out_xlsx = ReportGenerator(root).export_to_excel(summary, many_msgs, output_path=root / "fast.xlsx")
+            self.assertTrue(out_xlsx.exists())
+            self.assertGreater(out_xlsx.stat().st_size, 1000)
+
+    def test_v19_partial_chunk_graceful_degradation_and_midflight_cancel_stops_tokens(self):
+        import json
+        import threading
+        from core.summarizer import SummaryCancelledError
+
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 9, i % 60), "研发群", "张三", f"第 {i} 段讨论记录 " * 60, sender_id="u1")
+            for i in range(1, 10)
+        ]
+
+        # 1. Single persistent chunk failure on >=3 chunks degrades gracefully instead of failing the whole group.
+        class OneBadChunkClient:
+            profile = {"model": "deepseek-chat"}
+
+            def chat(self, _s, user):
+                if "第 2/" in user:
+                    raise RuntimeError("第 2 段内容触发上游临时错误")
+                return {
+                    "content": json.dumps({"core_summary": "成功分段整理完毕", "topics": []}, ensure_ascii=False),
+                    "usage": {"total_tokens": 20},
+                }
+
+        cache = {}
+        degraded = summarize_messages(
+            OneBadChunkClient(),
+            "研发群",
+            datetime(2026, 9, 17, 9, 0),
+            datetime(2026, 9, 17, 10, 0),
+            msgs,
+            chunk_token_limit=1000,
+            max_workers=2,
+            chunk_cache=cache,
+            tolerate_partial_failures=True,
+        )
+        self.assertEqual(len(degraded.get("partial_failures") or []), 1)
+        self.assertEqual(degraded["partial_failures"][0]["chunk"], 2)
+        self.assertIn("已降级跳过", degraded["core_summary"])
+        self.assertGreaterEqual(len(cache), degraded["chunk_count"] - 1)
+
+        # 2. Mid-flight cancel stops subsequent chunks immediately without wasting Tokens.
+        cancel_ev = threading.Event()
+        calls_seen = {"n": 0}
+
+        class CancelAfterFirstClient:
+            profile = {"model": "deepseek-chat"}
+
+            def chat(self, _s, _u):
+                calls_seen["n"] += 1
+                cancel_ev.set()
+                return {
+                    "content": json.dumps({"core_summary": "第一段", "topics": []}, ensure_ascii=False),
+                    "usage": {"total_tokens": 10},
+                }
+
+        with self.assertRaises(SummaryCancelledError):
+            summarize_messages(
+                CancelAfterFirstClient(),
+                "研发群",
+                datetime(2026, 9, 17, 9, 0),
+                datetime(2026, 9, 17, 10, 0),
+                msgs,
+                chunk_token_limit=1000,
+                max_workers=1,
+                cancel_event=cancel_ev,
+            )
+        self.assertEqual(calls_seen["n"], 1)
+
+    def test_v19_noise_folding_quote_compression_topic_dedup_and_output_sanitization(self):
+        import json
+        from core.summarizer import (
+            _dedup_merged_summary,
+            _sanitize_summary_output,
+            _try_parse_json,
+            chunk_messages,
+        )
+
+        # 1. Cross-sender ack pile-ups ("收到", "+1") fold with count & representative senders;
+        #    verbose/repeated [引用 ...] blocks are shortened and deduplicated within a chunk.
+        long_quote = "这是一段非常非常冗长的引用原文内容，用来验证在送入大模型前会自动截断并去重以节省输入 Token 预算"
+        noisy_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", "今晚 8 点发布 v1.9", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 1), "研发群", "李四", "收到", sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 10, 2), "研发群", "王五", "收到！", sender_id="u3"),
+            ChatMessage(datetime(2026, 9, 17, 10, 3), "研发群", "赵六", "收到", sender_id="u4"),
+            ChatMessage(datetime(2026, 9, 17, 10, 4), "研发群", "张三", f"赞成 [引用 李四: {long_quote}]", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 5), "研发群", "王五", f"补充一点 [引用 李四: {long_quote}]", sender_id="u3"),
+        ]
+        chunks = chunk_messages(noisy_msgs, limit=4000)
+        self.assertEqual(len(chunks), 1)
+        body = chunks[0]
+        self.assertIn("等 3 人: 收到 (×3)", body)
+        self.assertIn("[引用 李四: 同前文]", body)
+        self.assertNotIn(long_quote, body)
+
+        # 2. Truncated JSON response salvages core_summary & complete topic entries instead of raw braces.
+        truncated = (
+            '{"core_summary": "今晚八点发布并完成回归验证", '
+            '"topics": [{"title": "发版排期", "summary": "确认八点上线", "evidence": []}, {"title": "截断话题'
+        )
+        salvaged, ok = _try_parse_json(truncated)
+        self.assertFalse(ok)
+        self.assertEqual(salvaged["core_summary"], "今晚八点发布并完成回归验证")
+        self.assertEqual(len(salvaged["topics"]), 1)
+        self.assertEqual(salvaged["topics"][0]["title"], "发版排期")
+
+        # 3. Cross-chunk topic/task/member deduplication + placeholder & hallucinated speaker sanitization.
+        dirty = {
+            "core_summary": "汇总完成",
+            "topics": [
+                {"title": "发版排期", "summary": "上午确认需求冻结", "evidence": [{"sender": "张三", "time": "10:00", "quote": "需求冻结"}]},
+                {"title": "发版排期确认", "summary": "下午确认今晚八点上线", "evidence": [{"sender": "群成员A", "time": "15:00", "quote": "八点上线"}]},
+                {"title": "暂无", "summary": "无", "evidence": []},
+            ],
+            "decisions": [
+                {"text": "今晚八点发版", "evidence": []},
+                {"text": "今晚八点发版。", "evidence": []},
+                {"text": "无结论", "evidence": []},
+            ],
+            "action_items": [
+                {"task": "提交测试报告", "owner": "未明确", "deadline": "未明确", "evidence": []},
+                {"task": "提交测试报告", "owner": "李四", "deadline": "今晚 7 点", "evidence": []},
+                {"task": "跟进工单", "owner": "发送人", "deadline": "暂无", "evidence": []},
+            ],
+            "highlights": [{"quote": "N/A", "sender": "张三", "time": "10:00"}],
+            "open_questions": [{"question": "暂无相关内容", "evidence": []}],
+            "active_members": [
+                {"name": "张三", "contribution": "同步排期"},
+                {"name": "张三", "contribution": "推进测试"},
+                {"name": "群成员A", "contribution": "幻觉占位发言人"},
+            ],
+        }
+        cleaned = _sanitize_summary_output(_dedup_merged_summary(dirty), known_senders={"张三", "李四"})
+        self.assertEqual(len(cleaned["topics"]), 1)
+        self.assertIn("上午确认需求冻结", cleaned["topics"][0]["summary"])
+        self.assertIn("下午确认今晚八点上线", cleaned["topics"][0]["summary"])
+        self.assertEqual(cleaned["topics"][0]["evidence"][1]["sender"], "未明确")
+        self.assertEqual(len(cleaned["decisions"]), 1)
+        self.assertEqual(len(cleaned["action_items"]), 2)
+        self.assertEqual(cleaned["action_items"][0]["owner"], "李四")
+        self.assertEqual(cleaned["action_items"][0]["deadline"], "今晚 7 点")
+        self.assertEqual(cleaned["action_items"][1]["owner"], "未明确")
+        self.assertEqual(cleaned["action_items"][1]["deadline"], "未明确")
+        self.assertEqual(cleaned["highlights"], [])
+        self.assertEqual(cleaned["open_questions"], [])
+        self.assertEqual(len(cleaned["active_members"]), 1)
+        self.assertEqual(cleaned["active_members"][0]["name"], "张三")
+        self.assertIn("推进测试", cleaned["active_members"][0]["contribution"])
+
+    def test_v19_reporter_lazy_imports_openpyxl_for_fast_cold_start(self):
+        import importlib
+        import sys
+        from unittest.mock import patch
+
+        saved_reporter = sys.modules.pop("core.reporter", None)
+        saved_openpyxl = sys.modules.pop("openpyxl", None)
+        try:
+            # Importing core.reporter and formatting text briefs must NOT import openpyxl.
+            with patch.dict(sys.modules, {"openpyxl": None}):
+                mod = importlib.import_module("core.reporter")
+                self.assertEqual(mod._sanitize_excel_text("=1+1\x00"), "'=1+1")
+                summary = self.engine.compute_daily_summary(self.messages(), "研发群", "2026-09-17")
+                brief = mod.ReportGenerator(Path(self.tmp.name)).generate_text_brief(summary)
+                self.assertIn("研发群", brief)
+        finally:
+            if saved_openpyxl is not None:
+                sys.modules["openpyxl"] = saved_openpyxl
+            else:
+                sys.modules.pop("openpyxl", None)
+            if saved_reporter is not None:
+                sys.modules["core.reporter"] = saved_reporter
 
 
 if __name__ == "__main__":

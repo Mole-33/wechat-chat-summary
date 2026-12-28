@@ -19,8 +19,16 @@ from core.models import ChatMessage
 
 
 CHUNK_TOKEN_LIMIT = 12_000
-DEFAULT_MAX_WORKERS = 3
+CLOUD_LONG_CONTEXT_CHUNK_LIMIT = 24_000
+DEFAULT_MAX_WORKERS = 5
 MAX_ALLOWED_WORKERS = 8
+_LONG_CONTEXT_PROVIDER_KINDS = frozenset({
+    "openai", "deepseek", "kimi", "gemini", "qwen",
+    "zhipu", "doubao", "siliconflow", "minimax", "openrouter",
+})
+_JSON_MODE_FRIENDLY_KINDS = frozenset({
+    "openai", "deepseek", "kimi", "gemini", "qwen", "zhipu", "siliconflow",
+})
 
 _CJK_RE = re.compile(r"[\u3400-\u9fff]+")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
@@ -40,6 +48,30 @@ _RICH_NOTICE_RE = re.compile(r"^\[群公告\]\s+(.+)$", re.S)
 _RICH_FORWARD_RE = re.compile(r"^\[转发聊天记录\]\s+(.+)$")
 _RICH_LINK_RE = re.compile(r"^\[链接\]\s+(.+?)\s+\((https?://[^)\s]+)\)$", re.I)
 _ASK_TOKEN_RE = re.compile(r"[A-Za-z0-9_.\-]{2,}|[\u4e00-\u9fff]{2,}")
+_QUOTE_BLOCK_RE = re.compile(r"\[引用\s+([^:\]\n]{1,40}):\s*([^\]]+)\]")
+_LOW_SIGNAL_ACK_RE = re.compile(
+    r"^(?:"
+    r"[+＋]1|收到|好的|好|好滴|好哒|好嘞|ok|okay|copy|roger|noted|"
+    r"谢谢|感谢|多谢|辛苦|辛苦了|同意|赞|赞同|支持|附议|同感|没问题|可以|行|"
+    r"了解|明白|知道了|懂了|哈哈+|呵呵+|嘿嘿+|666+|nb|"
+    r"[👍👌🙏👏🎉🤝❤️😊😄😂]+"
+    r")[!！。.~～、，,\s]*$",
+    re.I,
+)
+_DEDUP_STRIP_RE = re.compile(r"[\s\W_]+")
+_PLACEHOLDER_VALUES = frozenset({
+    "", "无", "暂无", "暂无内容", "暂无相关内容", "无相关内容", "无内容",
+    "无待办", "暂无待办", "无结论", "暂无结论", "无决策", "暂无决策",
+    "无话题", "暂无话题", "无问题", "暂无问题", "无金句", "暂无金句",
+    "未提及", "没有", "待补充", "略", "n/a", "na", "none", "null", "nil", "-", "—", "--",
+})
+_HALLUCINATED_SPEAKER_RE = re.compile(
+    r"^(?:发送人|发送者|发言人|群成员\s*[A-Z0-9一二三四五]?|成员\s*[0-9一二三四五]|"
+    r"用户\s*[A-Z0-9一二三四五]?|某成员|某某|未知成员|测试用户|"
+    r"sender|speaker|user\s*\d*|member\s*\d*)$",
+    re.I,
+)
+_SALVAGE_CORE_SUMMARY_RE = re.compile(r'"core_summary"\s*:\s*"((?:[^"\\]|\\.)*)"', re.S)
 
 
 class SummaryCancelledError(RuntimeError):
@@ -344,15 +376,29 @@ def filter_noise_messages(
     return kept
 
 
+def _normalize_ack_key(text: str) -> str:
+    stripped = (text or "").strip()
+    if not stripped or len(stripped) > 12 or not _LOW_SIGNAL_ACK_RE.match(stripped):
+        return ""
+    core = re.sub(r"[!！。.~～、，,\s]+$", "", stripped).casefold()
+    if core in {"＋1", "+1"}:
+        return "+1"
+    if core.startswith("哈哈"):
+        return "哈哈"
+    if core.startswith("666"):
+        return "666"
+    return core
+
+
 def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[ChatMessage, int]]:
-    """Collapse back-to-back identical short messages (<=12 chars) from the same sender within 120s."""
-    collapsed: List[Tuple[ChatMessage, int]] = []
+    """Collapse back-to-back short duplicates (same sender <=120s) and cross-sender ack pile-ups (<=600s)."""
+    same_sender_collapsed: List[Tuple[ChatMessage, int]] = []
     for message in messages:
         clean = _MULTI_NEWLINE_RE.sub("\n\n", (message.content or "").replace("\x00", "").strip())
         if not clean:
             continue
-        if collapsed and len(clean) <= 12:
-            prev_msg, prev_count = collapsed[-1]
+        if same_sender_collapsed and len(clean) <= 12:
+            prev_msg, prev_count = same_sender_collapsed[-1]
             prev_clean = _MULTI_NEWLINE_RE.sub(
                 "\n\n", (prev_msg.content or "").replace("\x00", "").strip()
             )
@@ -365,10 +411,97 @@ def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[Ch
             except Exception:
                 gap = 9999.0
             if same_sender and clean == prev_clean and gap <= 120.0:
-                collapsed[-1] = (prev_msg, prev_count + 1)
+                same_sender_collapsed[-1] = (prev_msg, prev_count + 1)
                 continue
-        collapsed.append((message, 1))
-    return collapsed
+        same_sender_collapsed.append((message, 1))
+
+    # Second pass: fold cross-sender pile-ups of identical low-signal acks ("+1", "收到", "好的", etc.).
+    result: List[Tuple[ChatMessage, int]] = []
+    idx = 0
+    total = len(same_sender_collapsed)
+    while idx < total:
+        msg, cnt = same_sender_collapsed[idx]
+        clean = _MULTI_NEWLINE_RE.sub("\n\n", (msg.content or "").replace("\x00", "").strip())
+        ack_key = _normalize_ack_key(clean)
+        if not ack_key:
+            result.append((msg, cnt))
+            idx += 1
+            continue
+        run_end = idx + 1
+        senders: List[str] = [str(msg.sender_nickname or "群友")]
+        total_hits = cnt
+        last_ts = msg.timestamp
+        while run_end < total:
+            next_msg, next_cnt = same_sender_collapsed[run_end]
+            next_clean = _MULTI_NEWLINE_RE.sub(
+                "\n\n", (next_msg.content or "").replace("\x00", "").strip()
+            )
+            if _normalize_ack_key(next_clean) != ack_key:
+                break
+            try:
+                gap = abs((next_msg.timestamp - last_ts).total_seconds())
+            except Exception:
+                gap = 9999.0
+            if gap > 600.0:
+                break
+            nick = str(next_msg.sender_nickname or "群友")
+            if nick not in senders:
+                senders.append(nick)
+            total_hits += next_cnt
+            last_ts = next_msg.timestamp
+            run_end += 1
+        if run_end - idx >= 2 and len(senders) >= 2:
+            head_names = "、".join(senders[:2])
+            group_sender = f"{head_names} 等 {len(senders)} 人"
+            display_ack = re.sub(r"[!！。.~～、，,\s]+$", "", clean) or clean
+            folded_msg = ChatMessage(
+                timestamp=msg.timestamp,
+                group_name=msg.group_name,
+                sender_nickname=group_sender,
+                content=f"{display_ack} (×{total_hits})",
+                id=msg.id,
+                sender_id=msg.sender_id,
+                msg_type=msg.msg_type,
+            )
+            result.append((folded_msg, 1))
+        else:
+            result.append((msg, cnt))
+        idx = run_end
+    return result
+
+
+def _compress_quotes_in_text(text: str, seen_quotes: set) -> str:
+    """Shorten long [引用 X: ...] payloads and collapse repeated quotes within the same chunk."""
+    if "[引用 " not in text:
+        return text
+
+    def _repl(match: re.Match) -> str:
+        quoted_sender = match.group(1).strip()
+        quoted_body = " ".join(match.group(2).split())
+        q_key = (quoted_sender.casefold(), quoted_body[:60].casefold())
+        if q_key in seen_quotes:
+            return f"[引用 {quoted_sender}: 同前文]"
+        seen_quotes.add(q_key)
+        if len(quoted_body) > 44:
+            return f"[引用 {quoted_sender}: {quoted_body[:38]}…]"
+        return f"[引用 {quoted_sender}: {quoted_body}]"
+
+    return _QUOTE_BLOCK_RE.sub(_repl, text)
+
+
+def format_message_compact(
+    message: ChatMessage,
+    *,
+    redact_pii: bool = False,
+    seen_quotes: Optional[set] = None,
+) -> str:
+    """Compact same-day format omitting repeated YYYY-MM-DD prefix to save 12-18% prompt tokens."""
+    clean = _MULTI_NEWLINE_RE.sub("\n\n", message.content.replace("\x00", "").strip())
+    if redact_pii:
+        clean = redact_sensitive_text(clean)
+    if seen_quotes is not None:
+        clean = _compress_quotes_in_text(clean, seen_quotes)
+    return f"[{message.timestamp:%H:%M:%S}] {message.sender_nickname}: {clean}"
 
 
 def chunk_messages(
@@ -382,6 +515,8 @@ def chunk_messages(
     chunks: List[str] = []
     current: List[str] = []
     current_tokens = 0
+    current_day = ""
+    chunk_seen_quotes: set = set()
     prepared = (
         _collapse_consecutive_spam(messages)
         if deduplicate_spam
@@ -392,14 +527,30 @@ def chunk_messages(
         ]
     )
     for message, repeat_count in prepared:
-        formatted = format_message(message, redact_pii=redact_pii)
+        msg_day = f"{message.timestamp:%Y-%m-%d}"
+        formatted = format_message_compact(
+            message,
+            redact_pii=redact_pii,
+            seen_quotes=chunk_seen_quotes if deduplicate_spam else None,
+        )
         if repeat_count > 1:
             formatted = f"{formatted} (连续发送×{repeat_count})"
-        for line in _split_oversized_line(formatted, safe_limit):
+        line_budget = max(1, safe_limit - 12) if safe_limit >= 220 else safe_limit
+        for line in _split_oversized_line(formatted, line_budget):
+            day_header = f"--- {msg_day} ---" if msg_day != current_day else ""
+            header_cost = (estimate_tokens(day_header) + 2) if day_header else 0
             cost = estimate_tokens(line) + 2
-            if current and current_tokens + cost > safe_limit:
+            if current and current_tokens + header_cost + cost > safe_limit:
                 chunks.append("\n".join(current))
                 current, current_tokens = [], 0
+                chunk_seen_quotes.clear()
+                # Re-emit date banner at the top of the new chunk so every chunk is self-contained.
+                day_header = f"--- {msg_day} ---"
+                header_cost = estimate_tokens(day_header) + 2
+            if day_header:
+                current.append(day_header)
+                current_tokens += header_cost
+                current_day = msg_day
             current.append(line)
             current_tokens += cost
     if current:
@@ -439,17 +590,275 @@ _LIST_ITEM_TEXT_KEYS = {
 }
 
 
+def _is_placeholder_text(value: object) -> bool:
+    text = str(value or "").strip()
+    if not text:
+        return True
+    return text.casefold().strip("。.!！?？:：;；") in _PLACEHOLDER_VALUES
+
+
 def _is_meaningful_item(key: str, item) -> bool:
     if item is None:
         return False
     if isinstance(item, str):
-        return bool(item.strip())
+        return not _is_placeholder_text(item)
     if isinstance(item, dict):
         primary_keys = _LIST_ITEM_TEXT_KEYS.get(key)
         if primary_keys:
-            return any(str(item.get(k) or "").strip() for k in primary_keys)
-        return any(str(v or "").strip() for v in item.values())
+            return any(not _is_placeholder_text(item.get(k)) for k in primary_keys)
+        return any(not _is_placeholder_text(v) for v in item.values())
     return True
+
+
+def _salvage_truncated_json(text: str) -> Optional[Dict]:
+    """Extract partial structured fields from a truncated LLM JSON response instead of dumping raw braces."""
+    if not text or "{" not in text:
+        return None
+    salvaged: Dict[str, Any] = {}
+    m_core = _SALVAGE_CORE_SUMMARY_RE.search(text)
+    if m_core:
+        try:
+            salvaged["core_summary"] = json.loads(f'"{m_core.group(1)}"')
+        except json.JSONDecodeError:
+            salvaged["core_summary"] = m_core.group(1).replace("\\n", "\n").replace('\\"', '"')
+    decoder = json.JSONDecoder()
+    for field in ("topics", "decisions", "action_items", "open_questions", "highlights", "links_files", "active_members"):
+        key_match = re.search(rf'"{field}"\s*:\s*\[', text)
+        if not key_match:
+            continue
+        pos = key_match.end()
+        items: List[Dict] = []
+        while pos < len(text):
+            while pos < len(text) and text[pos] in " \t\r\n,":
+                pos += 1
+            if pos >= len(text) or text[pos] == "]":
+                break
+            if text[pos] != "{":
+                break
+            try:
+                obj, end_pos = decoder.raw_decode(text, pos)
+                if isinstance(obj, dict):
+                    items.append(obj)
+                pos = end_pos
+            except json.JSONDecodeError:
+                break
+        if items:
+            salvaged[field] = items
+    return salvaged if salvaged else None
+
+
+def _norm_dedup_key(text: object) -> str:
+    return _DEDUP_STRIP_RE.sub("", str(text or "").casefold())
+
+
+def _merge_evidence_lists(base: List[Dict], extra: List[Dict], cap: int = 4) -> List[Dict]:
+    merged: List[Dict] = []
+    seen: set = set()
+    for ev in list(base or []) + list(extra or []):
+        if not isinstance(ev, dict):
+            continue
+        q = str(ev.get("quote") or "").strip()
+        s = str(ev.get("sender") or "").strip()
+        t = str(ev.get("time") or "").strip()
+        if not (q or s):
+            continue
+        key = (s.casefold(), q[:24].casefold())
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append({"sender": s, "time": t, "quote": q[:120]})
+        if len(merged) >= cap:
+            break
+    return merged
+
+
+def _dedup_merged_summary(result: Dict) -> Dict:
+    """Deterministically consolidate near-duplicate cross-chunk topics, decisions, tasks, and members."""
+    if not isinstance(result, dict):
+        return result
+
+    # 1. Topics: merge duplicate or closely overlapping titles while preserving richer summary & timeline evidence.
+    raw_topics = result.get("topics") or []
+    dedup_topics: List[Dict] = []
+    topic_keys: List[str] = []
+    for item in raw_topics:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        summary = str(item.get("summary") or "").strip()
+        key = _norm_dedup_key(title) or _norm_dedup_key(summary[:24])
+        if not key:
+            continue
+        match_idx = -1
+        for i, existing_key in enumerate(topic_keys):
+            if key == existing_key or (len(key) >= 4 and len(existing_key) >= 4 and (key in existing_key or existing_key in key)):
+                match_idx = i
+                break
+        if match_idx >= 0:
+            prev = dedup_topics[match_idx]
+            prev_sum = str(prev.get("summary") or "").strip()
+            if summary and _norm_dedup_key(summary) not in _norm_dedup_key(prev_sum):
+                prev["summary"] = f"{prev_sum}；{summary}" if prev_sum else summary
+            prev["evidence"] = _merge_evidence_lists(prev.get("evidence") or [], item.get("evidence") or [])
+        else:
+            copied = dict(item)
+            copied["title"] = title
+            copied["summary"] = summary
+            copied["evidence"] = _merge_evidence_lists(copied.get("evidence") or [], [])
+            dedup_topics.append(copied)
+            topic_keys.append(key)
+    result["topics"] = dedup_topics
+
+    # 2. Decisions & open questions & highlights: deduplicate by normalized core text.
+    for list_key, text_field in (
+        ("decisions", "text"),
+        ("open_questions", "question"),
+        ("highlights", "quote"),
+    ):
+        seen_k: set = set()
+        kept: List[Dict] = []
+        for item in (result.get(list_key) or []):
+            if not isinstance(item, dict):
+                continue
+            k = _norm_dedup_key(item.get(text_field))
+            if not k or k in seen_k:
+                continue
+            seen_k.add(k)
+            kept.append(item)
+        result[list_key] = kept
+
+    # 3. Action items: deduplicate by normalized task and retain concrete owner/deadline over "未明确".
+    task_map: Dict[str, Dict] = {}
+    task_order: List[str] = []
+    for item in (result.get("action_items") or []):
+        if not isinstance(item, dict):
+            continue
+        task = str(item.get("task") or "").strip()
+        k = _norm_dedup_key(task)
+        if not k:
+            continue
+        owner = str(item.get("owner") or "").strip() or "未明确"
+        deadline = str(item.get("deadline") or "").strip() or "未明确"
+        if k in task_map:
+            prev = task_map[k]
+            if prev.get("owner") in {"", "未明确"} and owner not in {"", "未明确"}:
+                prev["owner"] = owner
+            if prev.get("deadline") in {"", "未明确"} and deadline not in {"", "未明确"}:
+                prev["deadline"] = deadline
+            prev["evidence"] = _merge_evidence_lists(prev.get("evidence") or [], item.get("evidence") or [])
+        else:
+            entry = dict(item)
+            entry["task"] = task
+            entry["owner"] = owner
+            entry["deadline"] = deadline
+            entry["evidence"] = _merge_evidence_lists(entry.get("evidence") or [], [])
+            task_map[k] = entry
+            task_order.append(k)
+    result["action_items"] = [task_map[k] for k in task_order]
+
+    # 4. Active members: deduplicate by member name and combine unique contributions.
+    member_map: Dict[str, Dict] = {}
+    member_order: List[str] = []
+    for item in (result.get("active_members") or []):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        k = _norm_dedup_key(name)
+        if not k:
+            continue
+        contrib = str(item.get("contribution") or "").strip()
+        if k in member_map:
+            prev_c = str(member_map[k].get("contribution") or "").strip()
+            if contrib and _norm_dedup_key(contrib) not in _norm_dedup_key(prev_c):
+                member_map[k]["contribution"] = f"{prev_c}；{contrib}" if prev_c else contrib
+        else:
+            member_map[k] = {"name": name, "contribution": contrib}
+            member_order.append(k)
+    result["active_members"] = [member_map[k] for k in member_order]
+    return result
+
+
+def _is_hallucinated_speaker(name: object, known_senders_folded: set) -> bool:
+    clean = str(name or "").strip()
+    if not clean:
+        return False
+    if clean.casefold() in known_senders_folded:
+        return False
+    return bool(_HALLUCINATED_SPEAKER_RE.match(clean))
+
+
+def _sanitize_summary_output(result: Dict, known_senders: Optional[Iterable[str]] = None) -> Dict:
+    """Clean placeholder items, normalize evidence/task fields, and scrub hallucinated speaker names."""
+    if not isinstance(result, dict):
+        return _normalize_summary_dict(None)
+    known_folded = {
+        str(s).strip().casefold()
+        for s in (known_senders or [])
+        if str(s or "").strip()
+    }
+    enforce_speakers = bool(known_folded)
+
+    def _clean_evidence(ev_list: Any) -> List[Dict]:
+        if not isinstance(ev_list, list):
+            return []
+        cleaned: List[Dict] = []
+        for ev in ev_list:
+            if not isinstance(ev, dict):
+                continue
+            sender = str(ev.get("sender") or "").strip()
+            ts = str(ev.get("time") or "").strip()
+            quote = str(ev.get("quote") or "").strip()[:120]
+            if _is_placeholder_text(quote) and _is_placeholder_text(sender):
+                continue
+            if enforce_speakers and _is_hallucinated_speaker(sender, known_folded):
+                sender = "未明确"
+            cleaned.append({"sender": sender or "未明确", "time": ts, "quote": quote})
+        return cleaned
+
+    for list_key in ("about_me", "topics", "decisions", "action_items", "open_questions"):
+        items = result.get(list_key) or []
+        valid: List[Dict] = []
+        for item in items:
+            if not isinstance(item, dict) or not _is_meaningful_item(list_key, item):
+                continue
+            entry = dict(item)
+            entry["evidence"] = _clean_evidence(entry.get("evidence"))
+            if list_key == "action_items":
+                owner = str(entry.get("owner") or "").strip()
+                if _is_placeholder_text(owner) or (enforce_speakers and _is_hallucinated_speaker(owner, known_folded)):
+                    owner = "未明确"
+                deadline = str(entry.get("deadline") or "").strip()
+                if _is_placeholder_text(deadline):
+                    deadline = "未明确"
+                entry["owner"] = owner
+                entry["deadline"] = deadline
+            valid.append(entry)
+        result[list_key] = valid
+
+    cleaned_hl: List[Dict] = []
+    for item in (result.get("highlights") or []):
+        if not isinstance(item, dict) or _is_placeholder_text(item.get("quote")):
+            continue
+        entry = dict(item)
+        sender = str(entry.get("sender") or "").strip()
+        if enforce_speakers and _is_hallucinated_speaker(sender, known_folded):
+            entry["sender"] = "未明确"
+        cleaned_hl.append(entry)
+    result["highlights"] = cleaned_hl
+
+    cleaned_members: List[Dict] = []
+    for item in (result.get("active_members") or []):
+        if not isinstance(item, dict) or _is_placeholder_text(item.get("name")):
+            continue
+        name = str(item.get("name") or "").strip()
+        if enforce_speakers and _is_hallucinated_speaker(name, known_folded):
+            continue
+        cleaned_members.append({
+            "name": name,
+            "contribution": str(item.get("contribution") or "").strip(),
+        })
+    result["active_members"] = cleaned_members
+    return result
 
 
 def _normalize_summary_dict(parsed: Dict | None, fallback_text: str = "") -> Dict:
@@ -546,6 +955,11 @@ def _try_parse_json(content: str) -> Tuple[Dict, bool]:
         if candidate is not None:
             return _normalize_summary_dict(candidate), True
 
+    # Salvage partial fields from truncated JSON (e.g. max_tokens cutoff) so fallback stays structured.
+    salvaged = _salvage_truncated_json(text)
+    if salvaged is not None:
+        return _normalize_summary_dict(salvaged), False
+
     return _normalize_summary_dict(None, fallback_text=cleaned), False
 
 
@@ -571,12 +985,21 @@ def _invoke_chat(
     system_prompt: str,
     user_prompt: str,
     cancel_event: Optional[threading.Event] = None,
+    *,
+    prefer_json_mode: bool = False,
 ) -> Dict:
     if cancel_event is not None and cancel_event.is_set():
         raise SummaryCancelledError("总结任务已取消")
     try:
-        if cancel_event is not None and isinstance(client, CompatibleAIClient):
-            return client.chat(system_prompt, user_prompt, cancel_event=cancel_event)
+        if isinstance(client, CompatibleAIClient):
+            kwargs: Dict[str, Any] = {}
+            if cancel_event is not None:
+                kwargs["cancel_event"] = cancel_event
+            if prefer_json_mode:
+                kind = str((getattr(client, "profile", {}) or {}).get("kind") or "").strip().lower()
+                if kind in _JSON_MODE_FRIENDLY_KINDS:
+                    kwargs["json_mode"] = True
+            return client.chat(system_prompt, user_prompt, **kwargs)
         return client.chat(system_prompt, user_prompt)
     except APIClientCancelledError as exc:
         raise SummaryCancelledError("总结任务已取消") from exc
@@ -591,7 +1014,9 @@ def _call_and_parse(
     *,
     system_prompt: str = SYSTEM_PROMPT,
 ) -> Dict:
-    response = _invoke_chat(client, system_prompt, user_prompt, cancel_event=cancel_event)
+    response = _invoke_chat(
+        client, system_prompt, user_prompt, cancel_event=cancel_event, prefer_json_mode=True,
+    )
     with usage_lock:
         _accumulate_usage(usage_totals, response.get("usage"))
     content = str(response.get("content") or "")
@@ -670,22 +1095,30 @@ def _run_parallel_indexed(
     items: List[Any],
     max_workers: int,
     cancel_event: Optional[threading.Event],
-) -> List[Dict]:
-    """Run indexed worker tasks concurrently with responsive cancel and sibling abort."""
+    *,
+    tolerate_partial_failures: bool = False,
+    max_failed_chunks: int = 0,
+) -> Tuple[List[Dict], List[Dict[str, Any]]]:
+    """Run indexed worker tasks concurrently with responsive cancel and optional partial-chunk tolerance."""
     results: List[Optional[Dict]] = [None] * len(items)
+    failures: List[Dict[str, Any]] = []
+    first_error: Optional[BaseException] = None
     worker_cancel = threading.Event()
     if cancel_event is not None and cancel_event.is_set():
         worker_cancel.set()
         raise SummaryCancelledError("总结任务已取消")
 
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
-    pending = {executor.submit(fn, item, worker_cancel) for item in items}
+    future_to_idx: Dict[concurrent.futures.Future, int] = {
+        executor.submit(fn, item, worker_cancel): idx for idx, item in enumerate(items, 1)
+    }
+    pending = set(future_to_idx.keys())
     try:
         while pending:
             if cancel_event is not None and cancel_event.is_set():
                 worker_cancel.set()
                 raise SummaryCancelledError("总结任务已取消")
-            wait_timeout = 0.2 if cancel_event is not None else None
+            wait_timeout = 0.15 if cancel_event is not None else None
             done, pending = concurrent.futures.wait(
                 pending,
                 timeout=wait_timeout,
@@ -695,15 +1128,35 @@ def _run_parallel_indexed(
                 if cancel_event is not None and cancel_event.is_set():
                     worker_cancel.set()
                     raise SummaryCancelledError("总结任务已取消")
-                slot, value = future.result()
-                results[slot] = value
+                chunk_no = future_to_idx.get(future, 0)
+                try:
+                    slot, value = future.result()
+                    results[slot] = value
+                except SummaryCancelledError:
+                    worker_cancel.set()
+                    raise
+                except Exception as exc:
+                    if not tolerate_partial_failures:
+                        worker_cancel.set()
+                        raise
+                    failures.append({"chunk": chunk_no, "error": str(exc)[:200]})
+                    if first_error is None:
+                        first_error = exc
+                    if len(failures) > max_failed_chunks:
+                        worker_cancel.set()
+                        raise first_error
     except BaseException:
         worker_cancel.set()
+        for f in pending:
+            f.cancel()
         executor.shutdown(wait=False, cancel_futures=True)
         raise
     else:
         executor.shutdown(wait=True)
-    return [item for item in results if item is not None]
+    succeeded = [item for item in results if item is not None]
+    if not succeeded and first_error is not None:
+        raise first_error
+    return succeeded, failures
 
 
 def _extract_direct_self_mentions(
@@ -1059,6 +1512,7 @@ def summarize_messages(
     custom_templates: Optional[Iterable[Dict[str, Any]]] = None,
     chunk_cache: Optional[Dict[str, Dict]] = None,
     chunk_cache_lock: Optional[threading.Lock] = None,
+    tolerate_partial_failures: bool = True,
 ) -> Dict:
     non_empty = [m for m in (messages or []) if (m.content or "").replace("\x00", "").strip()]
     clean_keyword = str(keyword or "").replace("\x00", "").strip()
@@ -1083,8 +1537,14 @@ def summarize_messages(
 
     started_at = time.monotonic()
     profile = getattr(client, "profile", {}) or {}
+    provider_kind = str(profile.get("kind") or "").strip().lower()
+    default_chunk_limit = (
+        CLOUD_LONG_CONTEXT_CHUNK_LIMIT
+        if provider_kind in _LONG_CONTEXT_PROVIDER_KINDS
+        else CHUNK_TOKEN_LIMIT
+    )
     effective_chunk_limit = _resolve_int_setting(
-        chunk_token_limit, profile, "chunk_token_limit", CHUNK_TOKEN_LIMIT, low=1_000, high=200_000
+        chunk_token_limit, profile, "chunk_token_limit", default_chunk_limit, low=1_000, high=200_000
     )
     effective_merge_limit = _resolve_int_setting(
         merge_token_limit, profile, "merge_token_limit", effective_chunk_limit, low=1_000, high=200_000
@@ -1093,7 +1553,21 @@ def summarize_messages(
         max_workers, profile, "max_concurrency", DEFAULT_MAX_WORKERS, low=1, high=MAX_ALLOWED_WORKERS
     )
 
+    # Pre-extract deterministic signals and release raw message list early to lower peak RAM during LLM waits.
+    message_count = len(non_empty)
+    known_senders = {
+        str(m.sender_nickname or "").strip()
+        for m in non_empty
+        if str(m.sender_nickname or "").strip()
+    }
+    deterministic_hits = (
+        _extract_direct_self_mentions(non_empty, list(self_names), redact_pii=bool(redact_pii))
+        if self_names
+        else []
+    )
+    det_resources = _extract_deterministic_links_files(non_empty, redact_pii=bool(redact_pii))
     chunks = chunk_messages(non_empty, limit=effective_chunk_limit, redact_pii=bool(redact_pii))
+    non_empty = []
     total_chunks = len(chunks)
     total_calls = total_chunks + (1 if total_chunks > 1 else 0)
     completed_calls = 0
@@ -1173,19 +1647,56 @@ def summarize_messages(
             emit_progress(completed_calls, total_calls, f"已完成第 {index}/{total_chunks} 段")
         return index - 1, parsed
 
+    partial_failures: List[Dict[str, Any]] = []
+    allow_partial = bool(tolerate_partial_failures) and total_chunks >= 3
+    max_allowed_chunk_failures = max(1, total_chunks // 4) if allow_partial else 0
+
+    def summarize_chunk_with_local_retry(
+        index: int, chunk: str, active_cancel: Optional[threading.Event] = None,
+    ) -> Tuple[int, Dict]:
+        try:
+            return summarize_chunk(index, chunk, active_cancel)
+        except SummaryCancelledError:
+            raise
+        except Exception:
+            if not allow_partial:
+                raise
+            if active_cancel is not None and active_cancel.is_set():
+                raise SummaryCancelledError("总结任务已取消")
+            if cancel_event is not None and cancel_event.is_set():
+                raise SummaryCancelledError("总结任务已取消")
+            return summarize_chunk(index, chunk, active_cancel)
+
     if total_chunks == 1 or workers == 1:
         partials: List[Optional[Dict]] = [None] * total_chunks
+        first_err: Optional[Exception] = None
         for index, chunk in enumerate(chunks, 1):
-            slot, parsed = summarize_chunk(index, chunk, cancel_event)
-            partials[slot] = parsed
+            check_cancelled()
+            try:
+                slot, parsed = summarize_chunk_with_local_retry(index, chunk, cancel_event)
+                partials[slot] = parsed
+            except SummaryCancelledError:
+                raise
+            except Exception as exc:
+                if not allow_partial:
+                    raise
+                partial_failures.append({"chunk": index, "error": str(exc)[:200]})
+                if first_err is None:
+                    first_err = exc
+                if len(partial_failures) > max_allowed_chunk_failures:
+                    raise first_err
         current_level: List[Dict] = [item for item in partials if item is not None]
+        if not current_level and first_err is not None:
+            raise first_err
     else:
         pool_size = min(workers, total_chunks)
-        current_level = _run_parallel_indexed(
-            lambda item, ev: summarize_chunk(item[0], item[1], ev),
+        current_level, partial_failures = _run_parallel_indexed(
+            lambda item, ev: summarize_chunk_with_local_retry(item[0], item[1], ev),
             list(enumerate(chunks, 1)),
             pool_size,
             cancel_event,
+            tolerate_partial_failures=allow_partial,
+            max_failed_chunks=max_allowed_chunk_failures,
         )
 
     # Hierarchical reduce: keep every merge payload within effective_merge_limit.
@@ -1220,6 +1731,8 @@ def summarize_messages(
                 emit_progress(completed_calls, total_calls, label)
             merge_prompt = (
                 f"请将以下 {len(batch)} 份分段结果合并为一份去重后的群聊总结。"
+                "要求：跨段讨论的同一话题必须合并为一条（切勿拆分成多条重复话题），"
+                "按时间演进顺序梳理前因后果与最终结论，去重合并重复的待办、决策与未决问题；"
                 "不得新增分段结果中不存在的事实，保留原文依据。\n"
                 f"群聊：{group_name}\n时间范围：{start:%Y-%m-%d %H:%M:%S} 至 {end:%Y-%m-%d %H:%M:%S}\n"
                 f"{SCHEMA_INSTRUCTION}\n\n分段结果：\n"
@@ -1248,27 +1761,24 @@ def summarize_messages(
             current_level = [item for item in next_level if item is not None]
         else:
             pool_size = min(workers, mergeable_count)
-            current_level = _run_parallel_indexed(
+            current_level, _ = _run_parallel_indexed(
                 lambda item, ev: merge_batch(item[0], item[1], ev),
                 list(enumerate(batches)),
                 pool_size,
                 cancel_event,
             )
 
-    result = current_level[0]
-    if self_names:
-        deterministic_hits = _extract_direct_self_mentions(non_empty, list(self_names), redact_pii=bool(redact_pii))
-        if deterministic_hits:
-            existing_about = list(result.get("about_me") or [])
-            existing_blob = json.dumps(existing_about, ensure_ascii=False)
-            for hit in deterministic_hits:
-                ev_quote = (hit.get("evidence") or [{}])[0].get("quote", "")
-                if ev_quote and ev_quote[:16] in existing_blob:
-                    continue
-                existing_about.append(hit)
-                existing_blob += " " + ev_quote
-            result["about_me"] = existing_about[:16]
-    det_resources = _extract_deterministic_links_files(non_empty, redact_pii=bool(redact_pii))
+    result = _sanitize_summary_output(_dedup_merged_summary(current_level[0]), known_senders=known_senders)
+    if deterministic_hits:
+        existing_about = list(result.get("about_me") or [])
+        existing_blob = json.dumps(existing_about, ensure_ascii=False)
+        for hit in deterministic_hits:
+            ev_quote = (hit.get("evidence") or [{}])[0].get("quote", "")
+            if ev_quote and ev_quote[:16] in existing_blob:
+                continue
+            existing_about.append(hit)
+            existing_blob += " " + ev_quote
+        result["about_me"] = existing_about[:16]
     if det_resources:
         existing_links = list(result.get("links_files") or [])
         existing_vals = {
@@ -1287,7 +1797,7 @@ def summarize_messages(
     result["group_name"] = group_name
     result["start"] = start.isoformat(sep=" ", timespec="seconds")
     result["end"] = end.isoformat(sep=" ", timespec="seconds")
-    result["message_count"] = len(non_empty)
+    result["message_count"] = message_count
     result["chunk_count"] = total_chunks
     result["elapsed_seconds"] = round(max(0.0, time.monotonic() - started_at), 1)
     result["usage"] = usage_totals
@@ -1297,6 +1807,18 @@ def summarize_messages(
         result["model"] = model_name
     if reused_chunks > 0:
         result["reused_chunks"] = reused_chunks
+    if partial_failures:
+        result["partial_failures"] = sorted(partial_failures, key=lambda x: x.get("chunk", 0))
+        note = (
+            f"⚠️ 注：共 {total_chunks} 段中有 {len(partial_failures)} 段因接口异常已降级跳过"
+            "（已保留其余分段缓存），以下基于成功分段整理。\n"
+        )
+        result["core_summary"] = note + str(result.get("core_summary") or "")
+    gate = getattr(client, "_concurrency_gate", None)
+    if gate is not None and callable(getattr(gate, "snapshot", None)):
+        snap = gate.snapshot()
+        if int(snap.get("rate_limit_hits") or 0) > 0:
+            result["rate_limit_hits"] = int(snap["rate_limit_hits"])
     if clean_keyword:
         result["keyword"] = clean_keyword
     if redact_pii:
@@ -1941,8 +2463,12 @@ def summary_to_html(summary: Dict) -> str:
         f"时间：{esc(summary.get('start', ''))} 至 {esc(summary.get('end', ''))}",
         f"{int(summary.get('message_count') or 0):,} 条文字消息",
     ]
+    if summary.get("model"):
+        meta_parts.append(f"模型：{esc(summary['model'])}")
     if summary.get("template_name"):
         meta_parts.append(f"模板：{esc(summary['template_name'])}")
+    if summary.get("anonymized"):
+        meta_parts.append("🛡 已脱敏分享版")
     if summary.get("keyword"):
         meta_parts.append(f"关键词：{esc(summary['keyword'])}")
     usage = summary.get("usage")

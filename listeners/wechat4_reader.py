@@ -974,10 +974,23 @@ class WeChat4Reader:
         start_ts, end_ts = int(start.timestamp()), int(end.timestamp())
         if progress:
             progress(5, "正在打开并校验微信消息数据库")
-        rows = db.get_messages_in_range(
-            group_id, start_ts, end_ts,
-            text_only=text_only, max_rows=max_messages + 1,
-        )
+        rows = None
+        for attempt in range(3):
+            try:
+                rows = db.get_messages_in_range(
+                    group_id, start_ts, end_ts,
+                    text_only=text_only, max_rows=max_messages + 1,
+                )
+                break
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if ("locked" in msg or "busy" in msg) and attempt < 2:
+                    time.sleep(0.2 * (attempt + 1))
+                    continue
+                if "locked" in msg or "busy" in msg:
+                    raise RuntimeError("微信数据库正在同步写入（短暂锁库），请稍后重试") from None
+                raise
+        rows = rows or []
         if len(rows) > max_messages:
             rows.clear()
             raise RuntimeError("所选范围超过 25 万条文字消息，请缩短时间范围")
