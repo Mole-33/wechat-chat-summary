@@ -457,6 +457,7 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertIn("暂无群员发言记录", brief)
 
     def test_summary_templates_spam_collapse_keyword_filter_and_wechat_text(self):
+        import json
         from core.summarizer import (
             SUMMARY_TEMPLATES,
             build_system_prompt,
