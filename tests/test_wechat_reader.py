@@ -1058,25 +1058,32 @@ class RangeQueryTests(unittest.TestCase):
     @staticmethod
     def _make_reserved_sqlite_bytes(setup_sql, rows):
         """Create a real SQLite DB with 80-byte SQLCipher-compatible page reserve."""
+        import struct
+
         with tempfile.TemporaryDirectory() as tmp:
             p = os.path.join(tmp, "plain.db")
             conn = sqlite3.connect(p)
-            conn.execute("PRAGMA page_size=4096")
-            conn.execute("CREATE TABLE _init(x INT)")
-            conn.commit()
-            conn.close()
+            try:
+                conn.execute("PRAGMA page_size=4096")
+                conn.execute("PRAGMA user_version=1")
+                conn.commit()
+            finally:
+                conn.close()
             with open(p, "rb") as handle:
                 raw = bytearray(handle.read())
             raw[20] = 80  # reserve_bytes = 80 (SQLCipher 4 IV + HMAC)
+            # Update empty page-1 B-tree header cell_content_area to usable_size (4096 - 80).
+            struct.pack_into(">H", raw, 105, PAGE_SZ - 80)
             with open(p, "wb") as handle:
                 handle.write(raw)
             conn = sqlite3.connect(p)
-            conn.execute("DROP TABLE _init")
-            conn.executescript(setup_sql)
-            for sql, params in rows:
-                conn.execute(sql, params)
-            conn.commit()
-            conn.close()
+            try:
+                conn.executescript(setup_sql)
+                for sql, params in rows:
+                    conn.execute(sql, params)
+                conn.commit()
+            finally:
+                conn.close()
             with open(p, "rb") as handle:
                 return handle.read()
 
