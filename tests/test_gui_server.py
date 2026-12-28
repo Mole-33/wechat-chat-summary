@@ -761,6 +761,74 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertEqual(self.manager.monitor_failures, {})
         self.assertEqual(self.manager.monitor_error, "")
 
+    def test_unknown_api_route_returns_json_404_and_schedule_validates_backfill(self):
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+        status, headers, body = self._raw_request("GET", "/api/nonexistent", headers=auth)
+        self.assertEqual(status, 404)
+        self.assertIn("application/json", headers.get("Content-Type", ""))
+        self.assertFalse(json.loads(body)["success"])
+
+        status, _, body = self._raw_request(
+            "POST",
+            "/api/settings/schedule",
+            body=json.dumps({
+                "enabled": True,
+                "time": "23:30",
+                "first_backfill": {"g1@chatroom": "not-a-datetime"},
+            }).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("格式无效", json.loads(body)["message"])
+
+    def test_scheduler_tick_skips_corrupted_backfill_without_blocking_valid_groups(self):
+        meta = {}
+        values = {
+            "schedule_enabled": True,
+            "daily_summary_time": "23:30",
+            "active_provider_id": "provider-1",
+            "selected_groups": [
+                {"id": "bad@chatroom", "name": "异常群"},
+                {"id": "good@chatroom", "name": "正常群"},
+            ],
+            "first_backfill": {
+                "bad@chatroom": "invalid-date",
+                "good@chatroom": "2026-09-17T00:00",
+            },
+        }
+        manager = GUIStateManager.__new__(GUIStateManager)
+        manager.reader = SimpleNamespace(connected=True)
+        manager.settings = SimpleNamespace(get=lambda key, default=None: values.get(key, default))
+        manager.storage = SimpleNamespace(
+            get_meta=lambda key, default=None: meta.get(key, default),
+            set_meta=lambda key, val: meta.__setitem__(key, val),
+        )
+        manager.should_exit = False
+        manager._stop_scheduler = threading.Event()
+        manager.active_summary_job_id = lambda: ""
+        manager.get_summary_job = lambda _jid: {"status": "completed"}
+        started = []
+        manager.start_summary_job = lambda gids, start, end, pid, automatic=False: (
+            started.append((gids, start, end, pid, automatic)) or "job-1"
+        )
+
+        with patch("gui.server.threading.Thread") as thread_cls:
+            manager._scheduler_tick(now=datetime(2026, 9, 17, 23, 32, 0))
+            thread_cls.call_args.kwargs["target"]()
+
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0][0], ["good@chatroom"])
+
+    def test_windows_server_uses_exclusive_port_binding(self):
+        import sys
+        from gui.server import create_gui_server
+
+        if sys.platform != "win32":
+            self.skipTest("SO_EXCLUSIVEADDRUSE check applies to Windows")
+        with self.assertRaises(OSError):
+            dup = create_gui_server(self.port, session_token=self.token, state_manager=self.manager)
+            dup.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,7 @@ import re
 import threading
 import time
 from datetime import datetime
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from core.ai_client import APIClientCancelledError, CompatibleAIClient
 from core.models import ChatMessage
@@ -336,6 +336,47 @@ def _resolve_int_setting(
     return max(low, min(value, high))
 
 
+def _run_parallel_indexed(
+    fn: Callable[[Any, Optional[threading.Event]], Tuple[int, Dict]],
+    items: List[Any],
+    max_workers: int,
+    cancel_event: Optional[threading.Event],
+) -> List[Dict]:
+    """Run indexed worker tasks concurrently with responsive cancel and sibling abort."""
+    results: List[Optional[Dict]] = [None] * len(items)
+    worker_cancel = threading.Event()
+    if cancel_event is not None and cancel_event.is_set():
+        worker_cancel.set()
+        raise SummaryCancelledError("总结任务已取消")
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+    pending = {executor.submit(fn, item, worker_cancel) for item in items}
+    try:
+        while pending:
+            if cancel_event is not None and cancel_event.is_set():
+                worker_cancel.set()
+                raise SummaryCancelledError("总结任务已取消")
+            wait_timeout = 0.2 if cancel_event is not None else None
+            done, pending = concurrent.futures.wait(
+                pending,
+                timeout=wait_timeout,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            for future in done:
+                if cancel_event is not None and cancel_event.is_set():
+                    worker_cancel.set()
+                    raise SummaryCancelledError("总结任务已取消")
+                slot, value = future.result()
+                results[slot] = value
+    except BaseException:
+        worker_cancel.set()
+        executor.shutdown(wait=False, cancel_futures=True)
+        raise
+    else:
+        executor.shutdown(wait=True)
+    return [item for item in results if item is not None]
+
+
 def summarize_messages(
     client: CompatibleAIClient,
     group_name: str,
@@ -379,53 +420,48 @@ def summarize_messages(
         "api_calls": 0, "repair_calls": 0,
     }
 
-    def check_cancelled() -> None:
-        if cancel_event is not None and cancel_event.is_set():
+    def check_cancelled(active_cancel: Optional[threading.Event] = None) -> None:
+        if (cancel_event is not None and cancel_event.is_set()) or (
+            active_cancel is not None and active_cancel.is_set()
+        ):
             raise SummaryCancelledError("总结任务已取消")
 
     def emit_progress(step: int, total: int, text: str) -> None:
         if progress:
             progress(min(step, total), total, text)
 
-    def summarize_chunk(index: int, chunk: str) -> Tuple[int, Dict]:
+    def summarize_chunk(
+        index: int, chunk: str, active_cancel: Optional[threading.Event] = None,
+    ) -> Tuple[int, Dict]:
         nonlocal completed_calls
-        check_cancelled()
+        effective_cancel = active_cancel if active_cancel is not None else cancel_event
+        check_cancelled(effective_cancel)
         with progress_lock:
             emit_progress(completed_calls, total_calls, f"正在调用 AI 总结第 {index}/{total_chunks} 段")
         prompt = (
             f"群聊：{group_name}\n时间范围：{start:%Y-%m-%d %H:%M:%S} 至 {end:%Y-%m-%d %H:%M:%S}\n"
             f"这是第 {index}/{total_chunks} 段消息。\n{SCHEMA_INSTRUCTION}\n\n消息：\n{chunk}"
         )
-        parsed = _call_and_parse(client, prompt, usage_totals, usage_lock, cancel_event=cancel_event)
+        parsed = _call_and_parse(client, prompt, usage_totals, usage_lock, cancel_event=effective_cancel)
         with progress_lock:
             completed_calls += 1
             emit_progress(completed_calls, total_calls, f"已完成第 {index}/{total_chunks} 段")
         return index - 1, parsed
 
-    partials: List[Optional[Dict]] = [None] * total_chunks
     if total_chunks == 1 or workers == 1:
+        partials: List[Optional[Dict]] = [None] * total_chunks
         for index, chunk in enumerate(chunks, 1):
-            slot, parsed = summarize_chunk(index, chunk)
+            slot, parsed = summarize_chunk(index, chunk, cancel_event)
             partials[slot] = parsed
+        current_level: List[Dict] = [item for item in partials if item is not None]
     else:
         pool_size = min(workers, total_chunks)
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=pool_size)
-        futures = [
-            executor.submit(summarize_chunk, index, chunk)
-            for index, chunk in enumerate(chunks, 1)
-        ]
-        try:
-            for future in concurrent.futures.as_completed(futures):
-                check_cancelled()
-                slot, parsed = future.result()
-                partials[slot] = parsed
-        except BaseException:
-            executor.shutdown(wait=False, cancel_futures=True)
-            raise
-        else:
-            executor.shutdown(wait=True)
-
-    current_level: List[Dict] = [item for item in partials if item is not None]
+        current_level = _run_parallel_indexed(
+            lambda item, ev: summarize_chunk(item[0], item[1], ev),
+            list(enumerate(chunks, 1)),
+            pool_size,
+            cancel_event,
+        )
 
     # Hierarchical reduce: keep every merge payload within effective_merge_limit.
     round_num = 0
@@ -442,11 +478,14 @@ def summarize_messages(
 
         is_final_merge = len(batches) == 1
 
-        def merge_batch(batch_index: int, batch: List[Dict]) -> Tuple[int, Dict]:
+        def merge_batch(
+            batch_index: int, batch: List[Dict], active_cancel: Optional[threading.Event] = None,
+        ) -> Tuple[int, Dict]:
             nonlocal completed_calls
             if len(batch) == 1:
                 return batch_index, batch[0]
-            check_cancelled()
+            effective_cancel = active_cancel if active_cancel is not None else cancel_event
+            check_cancelled(effective_cancel)
             label = (
                 "正在调用 AI 合并分段总结"
                 if is_final_merge
@@ -461,7 +500,7 @@ def summarize_messages(
                 f"{SCHEMA_INSTRUCTION}\n\n分段结果：\n"
                 f"{json.dumps(batch, ensure_ascii=False, separators=(',', ':'))}"
             )
-            merged = _call_and_parse(client, merge_prompt, usage_totals, usage_lock, cancel_event=cancel_event)
+            merged = _call_and_parse(client, merge_prompt, usage_totals, usage_lock, cancel_event=effective_cancel)
             done_label = (
                 "分段总结合并完成"
                 if is_final_merge
@@ -472,31 +511,21 @@ def summarize_messages(
                 emit_progress(completed_calls, total_calls, done_label)
             return batch_index, merged
 
-        next_level: List[Optional[Dict]] = [None] * len(batches)
         mergeable_count = sum(1 for b in batches if len(b) > 1)
         if mergeable_count <= 1 or workers == 1:
+            next_level: List[Optional[Dict]] = [None] * len(batches)
             for idx, batch in enumerate(batches):
-                slot, merged = merge_batch(idx, batch)
+                slot, merged = merge_batch(idx, batch, cancel_event)
                 next_level[slot] = merged
+            current_level = [item for item in next_level if item is not None]
         else:
             pool_size = min(workers, mergeable_count)
-            executor = concurrent.futures.ThreadPoolExecutor(max_workers=pool_size)
-            futures = [
-                executor.submit(merge_batch, idx, batch)
-                for idx, batch in enumerate(batches)
-            ]
-            try:
-                for future in concurrent.futures.as_completed(futures):
-                    check_cancelled()
-                    slot, merged = future.result()
-                    next_level[slot] = merged
-            except BaseException:
-                executor.shutdown(wait=False, cancel_futures=True)
-                raise
-            else:
-                executor.shutdown(wait=True)
-
-        current_level = [item for item in next_level if item is not None]
+            current_level = _run_parallel_indexed(
+                lambda item, ev: merge_batch(item[0], item[1], ev),
+                list(enumerate(batches)),
+                pool_size,
+                cancel_event,
+            )
 
     result = current_level[0]
     result["group_name"] = group_name

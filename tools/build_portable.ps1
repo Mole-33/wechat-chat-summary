@@ -1,7 +1,6 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $Python = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
-$Version = (& $Python -c "import config; print(config.APP_VERSION)").Trim()
 $Name = "WeChatAISummary"
 
 if (-not (Test-Path -LiteralPath $Python)) {
@@ -10,6 +9,8 @@ if (-not (Test-Path -LiteralPath $Python)) {
 
 Push-Location $ProjectRoot
 try {
+    $Version = (& $Python -c "import config; print(config.APP_VERSION)").Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $Version) { throw "无法读取应用版本号" }
     & $Python -m PyInstaller --noconfirm --clean --onedir --windowed `
         --name $Name `
         --add-data "gui\static;gui\static" `

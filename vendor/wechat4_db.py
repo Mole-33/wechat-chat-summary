@@ -37,6 +37,7 @@ import threading
 import time
 import unicodedata
 from ctypes import wintypes
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -186,6 +187,11 @@ def _sqlite_text_factory(data: bytes):
         return data.decode("utf-8")
     except UnicodeDecodeError:
         return data
+
+
+def _sqlite_ro_uri(path: str) -> str:
+    """Build a percent-encoded SQLite read-only URI safe for #, ?, and % in paths."""
+    return Path(path).resolve().as_uri() + "?mode=ro"
 
 
 def _protobuf_fields(data: bytes) -> List[Tuple[int, int, object]]:
@@ -1610,7 +1616,7 @@ class WeChatDB:
                 raise RuntimeError("数据库合并失败(文件被微信并发改写): %s" % rel)
             else:
                 old = None  # 合并结果损坏 → 全量重建重试
-        conn = sqlite3.connect(f"file:{dst}?mode=ro", uri=True)
+        conn = sqlite3.connect(_sqlite_ro_uri(dst), uri=True)
         conn.row_factory = sqlite3.Row
         conn.text_factory = _sqlite_text_factory
         return conn
@@ -1625,7 +1631,7 @@ class WeChatDB:
         全库校验（含数据页与索引页），损坏时返回 False，触发全量重建重试。
         """
         try:
-            conn = sqlite3.connect(f"file:{dst}?mode=ro", uri=True)
+            conn = sqlite3.connect(_sqlite_ro_uri(dst), uri=True)
             try:
                 # 大型消息库逐页 quick_check 会额外完整扫描数百 MB，让用户在
                 # “正在读取”阶段等待数分钟。先验证 schema 可读；实际范围查询
@@ -1657,6 +1663,8 @@ class WeChatDB:
         """
         if not os.path.exists(dst):
             return 0
+        raw_key = key[:32] if len(key) == 48 else key
+        aes_alg = algorithms.AES(raw_key)
         out = open(dst, "r+b")
         try:
             db_pages = (os.path.getsize(dst) + 4095) // PAGE_SZ
@@ -1678,7 +1686,7 @@ class WeChatDB:
                     last = i + 1
                     if hdr[8:16] != wal_salt:
                         continue
-                    pt = _decrypt_page(key, page, pgno)
+                    pt = _decrypt_page(key, page, pgno, aes_alg=aes_alg)
                     if pgno == 1:
                         # 明文头模式（48B key）页 1 解密后保留明文头，
                         # 头部 magic 可能不是标准 SQLite；用版本字节兜底校验。
@@ -1696,12 +1704,13 @@ class WeChatDB:
             db_pages = (os.path.getsize(dst) + 4095) // PAGE_SZ
             out.seek(0)
             page1 = out.read(PAGE_SZ)
-            hdr_pages = struct.unpack(">I", page1[28:32])[0]
-            new_pages = max(hdr_pages, max_pgno, db_pages)
-            if new_pages != hdr_pages:
-                page1 = page1[:28] + struct.pack(">I", new_pages) + page1[32:]
-                out.seek(0)
-                out.write(page1)
+            if len(page1) >= 32:
+                hdr_pages = struct.unpack(">I", page1[28:32])[0]
+                new_pages = max(hdr_pages, max_pgno, db_pages)
+                if new_pages != hdr_pages:
+                    page1 = page1[:28] + struct.pack(">I", new_pages) + page1[32:]
+                    out.seek(0)
+                    out.write(page1)
             out.flush()
         finally:
             out.close()
@@ -1731,7 +1740,7 @@ class WeChatDB:
             src_size = os.path.getsize(src)
         except OSError:
             src_size = 0
-        tmp_dst = f"{dst}.decrypt.{os.getpid()}.tmp"
+        tmp_dst = f"{dst}.decrypt.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
             if src_size <= _SMALL_DECRYPT_THRESHOLD:
                 with open(src, "rb") as fin, open(tmp_dst, "wb") as fout:
@@ -2535,6 +2544,13 @@ class WeChatDB:
     @staticmethod
     def _table_name(conn: sqlite3.Connection, *candidates: str) -> str:
         """Resolve table spelling/casing used by a particular WeChat build."""
+        if len(candidates) == 1:
+            exact = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+                (str(candidates[0]),),
+            ).fetchone()
+            if exact:
+                return str(exact[0])
         rows = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'"
         ).fetchall()
@@ -2569,7 +2585,14 @@ class WeChatDB:
     @classmethod
     def _table_columns(cls, conn: sqlite3.Connection, table: str) -> set:
         """Return a table's columns without assuming one WeChat 4.x schema."""
-        actual = cls._table_name(conn, table)
+        table_str = str(table or "")
+        if re.fullmatch(r"[A-Za-z0-9_]+", table_str):
+            direct = conn.execute(
+                f"PRAGMA table_info({cls._quote_identifier(table_str)})"
+            ).fetchall()
+            if direct:
+                return {row[1] for row in direct}
+        actual = cls._table_name(conn, table_str)
         if not actual:
             return set()
         quoted = cls._quote_identifier(actual)
@@ -2636,8 +2659,12 @@ class WeChatDB:
                 )
         return translated
 
-    def get_groups(self) -> List[dict]:
+    def get_groups(self, *, include_members: bool = True) -> List[dict]:
         """列出所有群聊。
+
+        Args:
+            include_members: 为 False 时仅聚合各群成员数，跳过加载全量联系人详情，
+                适合仅展示群列表和成员数量的连接阶段。
 
         Returns:
             List[dict]，每条：username(群 wxid), name(群名), owner(群主 wxid),
@@ -2645,6 +2672,7 @@ class WeChatDB:
         """
         room_by_id = {}
         members = []
+        member_counts_by_room: Dict[object, int] = {}
         contact = {}
         room_names = {}
         conn = self._contact_conn()
@@ -2720,44 +2748,56 @@ class WeChatDB:
                     member_table_q = self._quote_identifier(member_table)
                     member_room_q = self._quote_identifier(member_room_col)
                     member_id_q = self._quote_identifier(member_id_col)
-                    for start in range(0, len(room_ids), 500):
-                        chunk = room_ids[start:start + 500]
-                        placeholders = ",".join("?" * len(chunk))
-                        members.extend(
-                            conn.execute(
-                                f"SELECT {member_room_q} AS room_id, "
-                                f"{member_id_q} AS member_id "
-                                f"FROM {member_table_q} WHERE "
-                                f"{member_room_q} IN ({placeholders})",
+                    if not include_members:
+                        for start in range(0, len(room_ids), 500):
+                            chunk = room_ids[start:start + 500]
+                            placeholders = ",".join("?" * len(chunk))
+                            for row in conn.execute(
+                                f"SELECT {member_room_q} AS room_id, COUNT(*) AS cnt "
+                                f"FROM {member_table_q} WHERE {member_room_q} IN ({placeholders}) "
+                                f"GROUP BY {member_room_q}",
                                 tuple(chunk),
-                            ).fetchall()
-                        )
-                    member_ids = sorted({item["member_id"] for item in members})
-                    if member_ids and contact_table and contact_id_col and contact_username_col:
-                        nick_expr = (
-                            f"{self._quote_identifier(contact_nick_col)} AS nick_name"
-                            if contact_nick_col else "'' AS nick_name"
-                        )
-                        remark_expr = (
-                            f"{self._quote_identifier(contact_remark_col)} AS remark"
-                            if contact_remark_col else "'' AS remark"
-                        )
-                        contact_table_q = self._quote_identifier(contact_table)
-                        contact_id_q = self._quote_identifier(contact_id_col)
-                        contact_user_q = self._quote_identifier(contact_username_col)
-                        for start in range(0, len(member_ids), 500):
-                            chunk = member_ids[start:start + 500]
-                            mp = ",".join("?" * len(chunk))
-                            rows = conn.execute(
-                                f"SELECT {contact_id_q} AS id, "
-                                f"{contact_user_q} AS username, "
-                                f"{nick_expr}, {remark_expr} FROM "
-                                f"{contact_table_q} WHERE "
-                                f"{contact_id_q} IN ({mp})",
-                                tuple(chunk),
-                            ).fetchall()
-                            for row in rows:
-                                contact[row["id"]] = row
+                            ).fetchall():
+                                member_counts_by_room[row["room_id"]] = int(row["cnt"] or 0)
+                    else:
+                        for start in range(0, len(room_ids), 500):
+                            chunk = room_ids[start:start + 500]
+                            placeholders = ",".join("?" * len(chunk))
+                            members.extend(
+                                conn.execute(
+                                    f"SELECT {member_room_q} AS room_id, "
+                                    f"{member_id_q} AS member_id "
+                                    f"FROM {member_table_q} WHERE "
+                                    f"{member_room_q} IN ({placeholders})",
+                                    tuple(chunk),
+                                ).fetchall()
+                            )
+                        member_ids = sorted({item["member_id"] for item in members})
+                        if member_ids and contact_table and contact_id_col and contact_username_col:
+                            nick_expr = (
+                                f"{self._quote_identifier(contact_nick_col)} AS nick_name"
+                                if contact_nick_col else "'' AS nick_name"
+                            )
+                            remark_expr = (
+                                f"{self._quote_identifier(contact_remark_col)} AS remark"
+                                if contact_remark_col else "'' AS remark"
+                            )
+                            contact_table_q = self._quote_identifier(contact_table)
+                            contact_id_q = self._quote_identifier(contact_id_col)
+                            contact_user_q = self._quote_identifier(contact_username_col)
+                            for start in range(0, len(member_ids), 500):
+                                chunk = member_ids[start:start + 500]
+                                mp = ",".join("?" * len(chunk))
+                                rows = conn.execute(
+                                    f"SELECT {contact_id_q} AS id, "
+                                    f"{contact_user_q} AS username, "
+                                    f"{nick_expr}, {remark_expr} FROM "
+                                    f"{contact_table_q} WHERE "
+                                    f"{contact_id_q} IN ({mp})",
+                                    tuple(chunk),
+                                ).fetchall()
+                                for row in rows:
+                                    contact[row["id"]] = row
             finally:
                 conn.close()
 
@@ -2793,27 +2833,35 @@ class WeChatDB:
             break
 
         members_by_room: Dict[object, List[object]] = {}
-        for m in members:
-            members_by_room.setdefault(m["room_id"], []).append(m["member_id"])
+        if include_members:
+            for m in members:
+                members_by_room.setdefault(m["room_id"], []).append(m["member_id"])
 
         groups = []
         for rid, room in room_by_id.items():
             ms = []
-            for member_id in members_by_room.get(rid, ()):
-                c = contact.get(member_id)
-                if c is None:
-                    continue
-                ms.append({
-                    "username": c["username"],
-                    "nick_name": c["nick_name"],
-                    "remark": c["remark"],
-                    "is_owner": bool(room["owner"] and c["username"] == room["owner"]),
-                })
+            if include_members:
+                for member_id in members_by_room.get(rid, ()):
+                    c = contact.get(member_id)
+                    if c is None:
+                        continue
+                    ms.append({
+                        "username": c["username"],
+                        "nick_name": c["nick_name"],
+                        "remark": c["remark"],
+                        "is_owner": bool(room["owner"] and c["username"] == room["owner"]),
+                    })
+                member_count = max(len(ms), room.get("ext_member_count", 0))
+            else:
+                member_count = max(
+                    member_counts_by_room.get(rid, 0),
+                    room.get("ext_member_count", 0),
+                )
             groups.append({
                 "username": room["username"],
                 "name": room_names.get(room["username"], room["username"]),
                 "owner": room["owner"],
-                "member_count": max(len(ms), room.get("ext_member_count", 0)),
+                "member_count": member_count,
                 "members": ms,
             })
         known = {item["username"] for item in groups}

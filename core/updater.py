@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import socket
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -117,9 +118,12 @@ class UpdateManager:
         if self._proxy_provider is not None:
             try:
                 cfg = self._proxy_provider() or {}
-                proxy_url = str(cfg.get("proxy_url") or proxy_url).strip()
-                proxy_username = str(cfg.get("proxy_username") or proxy_username).strip()
-                proxy_password = str(cfg.get("proxy_password") or proxy_password)
+                if "proxy_url" in cfg:
+                    proxy_url = str(cfg.get("proxy_url") or "").strip()
+                if "proxy_username" in cfg:
+                    proxy_username = str(cfg.get("proxy_username") or "").strip()
+                if "proxy_password" in cfg:
+                    proxy_password = str(cfg.get("proxy_password") or "")
             except Exception:
                 pass
         handlers = [_AllowedHostRedirectHandler()]
@@ -210,7 +214,7 @@ class UpdateManager:
         name = Path(str(asset.get("name") or "update.zip")).name
         if not _is_allowed_update_url(url) or not _is_valid_sha256(expected):
             raise ValueError("更新资源信息无效或不在受信任域名内")
-        if not name.lower().endswith(".zip"):
+        if not name.lower().endswith(".zip") or len(name) <= 4:
             raise ValueError("更新包必须是 .zip 压缩文件")
 
         target_dir = DATA_DIR / "updates"
@@ -229,7 +233,7 @@ class UpdateManager:
                     return target
             except OSError:
                 pass
-        part_path = target.with_suffix(f"{target.suffix}.{os.getpid()}.part")
+        part_path = target.with_suffix(f"{target.suffix}.{os.getpid()}.{threading.get_ident()}.part")
 
         request = urllib.request.Request(url, headers={"User-Agent": f"WeChat-AI-Summary/{APP_VERSION}"})
         digest = hashlib.sha256()

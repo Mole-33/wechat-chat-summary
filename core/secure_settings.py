@@ -30,6 +30,14 @@ _OPTIONAL_PROVIDER_KEYS = (
 )
 
 
+def _parse_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() not in {"", "0", "false", "no", "off", "none"}
+    return bool(value)
+
+
 def _looks_like_api_key(value: str) -> bool:
     value = str(value or "").strip()
     return value.startswith(("sk-", "sk_")) and "://" not in value
@@ -432,7 +440,7 @@ class SettingsStore:
                             raise ValueError("温度参数必须在 0.0–2.0 之间")
                         profile[opt_key] = round(temp_val, 3)
                     elif opt_key in {"json_mode", "allow_empty_api_key", "bypass_system_proxy"}:
-                        if bool(raw_val):
+                        if _parse_bool(raw_val):
                             profile[opt_key] = True
                     else:
                         profile[opt_key] = raw_val

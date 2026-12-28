@@ -298,6 +298,100 @@ class TestStatsAndPrivacy(unittest.TestCase):
         restored = settings.provider_with_secret(profile["id"])
         self.assertEqual(restored["api_key"], "secret-api-key-value")
 
+    def test_legacy_storage_migration_preserves_member_rank_index(self):
+        import sqlite3
+
+        legacy_db = Path(self.tmp.name) / "legacy_stats.db"
+        conn = sqlite3.connect(legacy_db)
+        conn.executescript(
+            """
+            CREATE TABLE daily_group_stats (
+                group_id TEXT NOT NULL,
+                group_name TEXT NOT NULL,
+                date_str TEXT NOT NULL,
+                total_messages INTEGER NOT NULL,
+                total_members INTEGER NOT NULL,
+                total_words INTEGER NOT NULL,
+                peak_hour INTEGER,
+                peak_hour_count INTEGER NOT NULL,
+                refreshed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (group_id, date_str)
+            );
+            CREATE TABLE daily_member_stats (
+                group_id TEXT NOT NULL,
+                date_str TEXT NOT NULL,
+                nickname TEXT NOT NULL,
+                message_count INTEGER NOT NULL,
+                total_words INTEGER NOT NULL,
+                first_time TEXT,
+                last_time TEXT,
+                rank_no INTEGER NOT NULL,
+                PRIMARY KEY (group_id, date_str, nickname)
+            );
+            INSERT INTO daily_member_stats VALUES ('g1', '2026-09-17', '张三', 3, 20, '09:00:00', '10:00:00', 1);
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        StorageManager(legacy_db)
+        verify = sqlite3.connect(legacy_db)
+        try:
+            indexes = {row[1] for row in verify.execute("PRAGMA index_list(daily_member_stats)").fetchall()}
+            rows = verify.execute("SELECT member_key, nickname FROM daily_member_stats").fetchall()
+        finally:
+            verify.close()
+        self.assertIn("idx_daily_member_stats_group_date_rank", indexes)
+        self.assertEqual(rows, [("legacy:张三", "张三")])
+
+    def test_parallel_summarizer_cancels_promptly_while_workers_block(self):
+        import threading
+        import time
+        from core.summarizer import SummaryCancelledError, summarize_messages
+
+        started = threading.Event()
+        release = threading.Event()
+        cancel = threading.Event()
+
+        class SlowClient:
+            profile = {"chunk_token_limit": 1000, "max_concurrency": 2}
+
+            def chat(self, _system, _user):
+                started.set()
+                release.wait(timeout=5.0)
+                return {"content": '{"core_summary":"晚到的结果"}', "usage": {}}
+
+        messages = [
+            ChatMessage(
+                timestamp=datetime(2026, 9, 17, 10, i % 60),
+                group_name="并发测试群",
+                sender_nickname=f"成员{i}",
+                content="测试超长内容" * 120,
+            )
+            for i in range(6)
+        ]
+
+        def trigger_cancel():
+            started.wait(timeout=2.0)
+            cancel.set()
+
+        t = threading.Thread(target=trigger_cancel, daemon=True)
+        t.start()
+        t0 = time.monotonic()
+        try:
+            with self.assertRaises(SummaryCancelledError):
+                summarize_messages(
+                    SlowClient(),
+                    "并发测试群",
+                    datetime(2026, 9, 17, 9, 0),
+                    datetime(2026, 9, 17, 12, 0),
+                    messages,
+                    cancel_event=cancel,
+                )
+            self.assertLess(time.monotonic() - t0, 1.5)
+        finally:
+            release.set()
+
 
 if __name__ == "__main__":
     unittest.main()

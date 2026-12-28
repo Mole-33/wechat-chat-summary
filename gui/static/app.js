@@ -8,16 +8,27 @@ const state = {
   jobId: "",
   lastJobId: "",
   jobPollFailures: 0,
+  jobPollTimer: null,
   liveVersion: -1,
   liveMessages: [],
   lastStats: null,
   lastStatsBrief: "",
+  statsSeq: 0,
   status: {},
   startupNotice: "",
   monitorNotice: "",
   sessionExpired: false,
   timers: [],
 };
+
+function clearBackgroundTimers() {
+  state.timers.forEach((id) => clearInterval(id));
+  state.timers = [];
+  if (state.jobPollTimer) {
+    clearTimeout(state.jobPollTimer);
+    state.jobPollTimer = null;
+  }
+}
 const providerDefaults = {
   openai: ["OpenAI", "https://api.openai.com/v1"],
   deepseek: ["DeepSeek", "https://api.deepseek.com"],
@@ -79,8 +90,7 @@ async function api(path, options = {}) {
     const msg = (typeof data === "object" && data?.message) || `请求失败 (${response.status})`;
     if (response.status === 403 && !state.sessionExpired) {
       state.sessionExpired = true;
-      state.timers.forEach((id) => clearInterval(id));
-      state.timers = [];
+      clearBackgroundTimers();
       toast("本地会话已失效，请重新从应用打开看板", "error");
     }
     const err = new Error(msg);
@@ -145,6 +155,8 @@ function debounce(fn, waitMs) {
 }
 
 async function loadAccounts() {
+  const btn = $("btnReloadAccounts");
+  if (btn) btn.disabled = true;
   try {
     const data = await api("/api/accounts");
     const select = $("accountSelect");
@@ -157,6 +169,8 @@ async function loadAccounts() {
     if (saved) select.value = saved;
   } catch (e) {
     toast(e.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -430,6 +444,8 @@ async function saveGroups() {
 }
 
 async function toggleMonitor() {
+  const btn = $("btnMonitor");
+  if (btn) btn.disabled = true;
   try {
     await api(state.status.is_monitoring ? "/api/monitor/stop" : "/api/monitor/start", {
       method: "POST",
@@ -439,6 +455,8 @@ async function toggleMonitor() {
     if (state.status.is_monitoring) await loadLive(true);
   } catch (e) {
     toast(e.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -509,16 +527,18 @@ async function refreshStats() {
   const groupId = $("statsGroup").value;
   const day = $("statsDate").value;
   if (!groupId || !day) return;
+  const seq = ++state.statsSeq;
   const btn = $("btnRefreshStats");
   btn.disabled = true;
   try {
     const s = await api(`/api/stats/today?group_id=${encodeURIComponent(groupId)}&date=${encodeURIComponent(day)}`);
+    if (seq !== state.statsSeq) return;
     renderStats(s);
     loadAvailableStatsDates(groupId);
   } catch (e) {
-    toast(e.message, "error");
+    if (seq === state.statsSeq) toast(e.message, "error");
   } finally {
-    btn.disabled = false;
+    if (seq === state.statsSeq) btn.disabled = false;
   }
 }
 
@@ -828,7 +848,23 @@ async function cancelSummary() {
   }
 }
 
+function scheduleJobPoll(delayMs) {
+  if (state.jobPollTimer) clearTimeout(state.jobPollTimer);
+  if (state.sessionExpired) {
+    state.jobPollTimer = null;
+    return;
+  }
+  state.jobPollTimer = setTimeout(() => {
+    state.jobPollTimer = null;
+    pollJob();
+  }, delayMs);
+}
+
 function resumeActiveJob(jobId) {
+  if (state.jobPollTimer) {
+    clearTimeout(state.jobPollTimer);
+    state.jobPollTimer = null;
+  }
   state.jobId = jobId;
   state.jobPollFailures = 0;
   setSummaryRunningUI(true);
@@ -989,13 +1025,13 @@ async function pollJob() {
       loadSummaryHistory(jobId);
       return;
     }
-    setTimeout(pollJob, 900);
+    scheduleJobPoll(900);
   } catch (e) {
     if (state.jobId !== jobId) return;
     state.jobPollFailures += 1;
     if (state.jobPollFailures <= 3 && e.status !== 403) {
       $("progressText").textContent = `进度连接短暂中断，正在重试（${state.jobPollFailures}/3）`;
-      setTimeout(pollJob, 1200 * state.jobPollFailures);
+      scheduleJobPoll(1200 * state.jobPollFailures);
       return;
     }
     state.jobId = "";
@@ -1083,15 +1119,23 @@ function renderSummaryResults(job) {
   });
   Object.entries(job.errors || {}).forEach(([gid, msg]) => {
     const e = document.createElement("div");
-    e.className = "security-note";
-    e.textContent = `${state.groups.find((g) => g.id === gid)?.name || gid}：${msg}`;
+    e.className = "error-note";
+    const groupName =
+      gid === "_global"
+        ? "任务异常"
+        : state.groups.find((g) => g.id === gid)?.name ||
+          (state.settings.selected_groups || []).find((g) => g.id === gid)?.name ||
+          gid;
+    e.textContent = `${groupName}：${msg}`;
     box.appendChild(e);
   });
   if (!box.children.length) box.innerHTML = '<div class="empty-state">没有生成可用结果</div>';
 }
 
 async function saveSchedule() {
-  const groups = selectedGroups();
+  const btn = $("btnSaveSchedule");
+  if (btn) btn.disabled = true;
+  const groups = statsGroupOptions();
   const first = {};
   if ($("firstBackfill").value) groups.forEach((g) => (first[g.id] = $("firstBackfill").value));
   try {
@@ -1108,6 +1152,8 @@ async function saveSchedule() {
     await loadSettings();
   } catch (e) {
     toast(e.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -1198,11 +1244,14 @@ function bind() {
   };
   $("btnUpdate").onclick = async () => {
     const btn = $("btnUpdate");
+    const original = btn.textContent;
     btn.disabled = true;
+    btn.textContent = "正在检查…";
     try {
       const check = await api("/api/update/check", { method: "POST", body: "{}" });
       if (!check.available) return toast(check.message, "success");
       if (confirm(`发现 ${check.latest_version}，是否下载已签名更新包？`)) {
+        btn.textContent = "正在下载验证…";
         const staged = await api("/api/update/stage", { method: "POST", body: "{}" });
         toast(staged.message, "success");
       }
@@ -1210,6 +1259,7 @@ function bind() {
       toast(e.message, "error");
     } finally {
       btn.disabled = false;
+      btn.textContent = original;
     }
   };
   if ($("btnCopyBrief")) $("btnCopyBrief").onclick = async () => {
@@ -1222,14 +1272,24 @@ function bind() {
     }
   };
   $("btnExcel").onclick = async () => {
+    const groupId = $("statsGroup").value;
+    const day = $("statsDate").value;
+    if (!groupId || !day) return toast("请先选择群聊和日期", "error");
+    const btn = $("btnExcel");
+    const original = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "正在导出…";
     try {
       await api("/api/report/excel", {
         method: "POST",
-        body: JSON.stringify({ group_id: $("statsGroup").value, date: $("statsDate").value }),
+        body: JSON.stringify({ group_id: groupId, date: day }),
       });
       toast("Excel 已生成并打开", "success");
     } catch (e) {
       toast(e.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = original;
     }
   };
   $("btnReports").onclick = () =>
@@ -1241,7 +1301,7 @@ function bind() {
       await api("/api/shutdown", { method: "POST", body: "{}" });
     } catch (_) {}
     state.sessionExpired = true;
-    state.timers.forEach((id) => clearInterval(id));
+    clearBackgroundTimers();
     window.close();
     document.body.innerHTML =
       '<main style="max-width:480px;margin:20vh auto;padding:24px;text-align:center;font-family:system-ui,sans-serif"><h2>应用已安全退出</h2><p style="color:#666">本地服务已停止，现在可以直接关闭此浏览器标签页。</p></main>';

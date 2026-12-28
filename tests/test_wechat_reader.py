@@ -950,6 +950,56 @@ class RangeQueryTests(unittest.TestCase):
             self.assertEqual(msg.sender_nickname, "昵称_wxid_guest")
         self.assertEqual(reader.db.lookup_calls, 1)
 
+    def test_sqlite_ro_uri_opens_paths_with_hash_and_percent_characters(self):
+        from vendor.wechat4_db import _sqlite_ro_uri
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tricky_dir = os.path.join(tmp, "user#1 %test")
+            os.makedirs(tricky_dir, exist_ok=True)
+            db_path = os.path.join(tricky_dir, "msg#0.db")
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE t(v INTEGER)")
+            conn.execute("INSERT INTO t VALUES(42)")
+            conn.commit()
+            conn.close()
+
+            ro_conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True)
+            try:
+                self.assertEqual(ro_conn.execute("SELECT v FROM t").fetchone()[0], 42)
+            finally:
+                ro_conn.close()
+
+    def test_get_groups_without_members_returns_counts_lightweight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "contact.db")
+            conn = sqlite3.connect(path)
+            conn.executescript(
+                "CREATE TABLE chat_room(id INTEGER, username TEXT, owner TEXT, ext_buffer BLOB);"
+                "CREATE TABLE chatroom_member(room_id INTEGER, member_id INTEGER);"
+                "CREATE TABLE contact(id INTEGER, username TEXT, nick_name TEXT, remark TEXT);"
+            )
+            conn.execute("INSERT INTO chat_room VALUES(1, 'g1@chatroom', 'wxid_1', NULL)")
+            conn.execute("INSERT INTO contact VALUES(100, 'g1@chatroom', '测试群', '')")
+            conn.executemany("INSERT INTO chatroom_member VALUES(1, ?)", [(i,) for i in range(1, 26)])
+            conn.commit()
+            conn.close()
+
+            db = WeChatDB.__new__(WeChatDB)
+            db._db_files = []
+
+            def contact_conn():
+                current = sqlite3.connect(path)
+                current.row_factory = sqlite3.Row
+                return current
+
+            db._contact_conn = contact_conn
+            groups = db.get_groups(include_members=False)
+
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["name"], "测试群")
+        self.assertEqual(groups[0]["member_count"], 25)
+        self.assertEqual(groups[0]["members"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

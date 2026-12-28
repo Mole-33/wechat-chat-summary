@@ -12,6 +12,7 @@ import mimetypes
 import os
 import re
 import secrets
+import socket
 import sys
 import threading
 import time
@@ -380,11 +381,23 @@ class GUIStateManager:
         except Exception:
             with self._db_lock:
                 self.reader.close()
-            self.account_info = {}
-            self.groups = {}
+            lock = getattr(self, "_lock", None)
+            if lock is not None:
+                with lock:
+                    self.account_info = {}
+                    self.groups = {}
+            else:
+                self.account_info = {}
+                self.groups = {}
             raise
-        self.account_info = info
-        self.groups = {item["id"]: item for item in groups}
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                self.account_info = info
+                self.groups = {item["id"]: item for item in groups}
+        else:
+            self.account_info = info
+            self.groups = {item["id"]: item for item in groups}
         self.settings.set("selected_account", account)
         return {"success": True, "account": info, "groups": groups}
 
@@ -392,9 +405,9 @@ class GUIStateManager:
         self.stop_monitoring()
         with self._db_lock:
             self.reader.close()
-        self.account_info = {}
-        self.groups = {}
         with self._lock:
+            self.account_info = {}
+            self.groups = {}
             self.live_messages.clear()
             self.live_version = getattr(self, "live_version", 0) + 1
 
@@ -867,7 +880,11 @@ class GUIStateManager:
             raw = self.storage.get_meta(f"last_summary_success:{group_id}") or first_backfill.get(group_id)
             if not raw:
                 continue
-            start_dt = _parse_datetime(raw, "首次回溯时间")
+            try:
+                start_dt = _parse_datetime(raw, "首次回溯时间")
+            except ValueError:
+                LOGGER.warning("跳过格式无效的定时回溯时间（%s）：%r", group_id, raw)
+                continue
             if start_dt >= now:
                 continue
             runnable.append((group_id, start_dt))
@@ -875,12 +892,20 @@ class GUIStateManager:
             return
         self.storage.set_meta("schedule_last_fired_day", now.strftime("%Y-%m-%d"))
 
+        def wait_tick() -> bool:
+            stop_event = getattr(self, "_stop_scheduler", None)
+            if stop_event is not None:
+                return stop_event.wait(1)
+            time.sleep(1)
+            return bool(self.should_exit)
+
         def dispatch_scheduled_jobs():
             for group_id, start in runnable:
                 if self.should_exit:
                     return
                 while self.active_summary_job_id() and not self.should_exit:
-                    time.sleep(1)
+                    if wait_tick():
+                        return
                 if self.should_exit:
                     return
                 try:
@@ -892,7 +917,8 @@ class GUIStateManager:
                     job = self.get_summary_job(job_id) or {}
                     if job.get("status") not in {"queued", "running", "cancelling"} or self.should_exit:
                         break
-                    time.sleep(1)
+                    if wait_tick():
+                        return
 
         threading.Thread(target=dispatch_scheduled_jobs, daemon=True).start()
 
@@ -1068,7 +1094,9 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/accounts":
                 return self._json({"accounts": manager.reader.accounts()})
             if path == "/api/groups":
-                return self._json({"groups": list(manager.groups.values())})
+                with manager._lock:
+                    groups_list = list(manager.groups.values())
+                return self._json({"groups": groups_list})
             if path == "/api/settings":
                 return self._json(manager.settings.public_settings())
             if path == "/api/messages/live":
@@ -1150,6 +1178,8 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(content)
                 return
+            if path.startswith("/api/"):
+                return self._json({"success": False, "message": "接口不存在"}, 404)
             self.send_error(404)
         except Exception as exc:
             self._error(exc)
@@ -1250,7 +1280,16 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 merged_backfill = dict(manager.settings.get("first_backfill", {}) or {})
                 submitted_backfill = payload.get("first_backfill") or {}
                 if isinstance(submitted_backfill, dict):
-                    merged_backfill.update(submitted_backfill)
+                    for raw_gid, raw_dt in submitted_backfill.items():
+                        gid = str(raw_gid or "").strip()
+                        if not gid:
+                            continue
+                        dt_text = str(raw_dt or "").strip()
+                        if not dt_text:
+                            merged_backfill.pop(gid, None)
+                        else:
+                            _parse_datetime(dt_text, "首次回溯时间")
+                            merged_backfill[gid] = dt_text
                 manager.settings.update({
                     "daily_summary_time": value,
                     "schedule_enabled": bool(payload.get("enabled")),
@@ -1275,6 +1314,9 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 if not messages:
                     raise ValueError("该日期没有文字消息")
                 summary = manager.engine.compute_daily_summary(messages, group["name"], day)
+                storage = getattr(manager, "storage", None)
+                if storage is not None:
+                    storage.replace_daily_summary(group_id, summary)
                 path_out = manager.reporter.export_to_excel(summary, messages)
                 messages.clear()
                 try:
@@ -1293,6 +1335,8 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/shutdown":
                 manager.should_exit = True
                 return self._json({"success": True})
+            if path.startswith("/api/"):
+                return self._json({"success": False, "message": "接口不存在"}, 404)
             self.send_error(404)
         except Exception as exc:
             self._error(exc)
@@ -1302,7 +1346,12 @@ class _LocalHTTPServer(ThreadingHTTPServer):
     """Local HTTP server whose worker threads never block graceful process exit."""
 
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = sys.platform != "win32"
+
+    def server_bind(self):
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 def create_gui_server(
