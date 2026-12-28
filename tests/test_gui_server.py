@@ -590,6 +590,7 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
             connected=False,
             accounts=lambda: [],
             is_wechat_running=lambda: False,
+            close=lambda: None,
         )
         self.manager.account_info = {}
         self.manager.groups = {}
@@ -2347,7 +2348,7 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
 
         with patch.object(self.manager, "_client", return_value=ResumeClient()):
             jid = self.manager.start_summary_job(
-                ["g1@chatroom"], datetime(2026, 9, 17, 0, 0), datetime(2026, 9, 17, 23, 59), "p1", force_refresh=True,
+                ["g1@chatroom"], datetime(2026, 9, 17, 0, 0), datetime(2026, 9, 17, 23, 59), "p1",
             )
             for _ in range(100):
                 job = self.manager.get_summary_job(jid)
@@ -2398,7 +2399,7 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
 
         self.manager.monitor_error = leaky
         self.manager.storage.set_meta("schedule_last_error", leaky)
-        status, _, body = self._raw_request("GET", "/api/diagnostics")
+        status, _, body = self._raw_request("GET", "/api/diagnostics", headers={"X-Session-Token": self.token})
         self.assertEqual(status, 200)
         diag_text = body.decode("utf-8")
         for secret in ("Alice", "sk-proj-1234567890abcdef", "supersecrettoken", "abc123456789", "ding999888", "p4ssw0rd"):

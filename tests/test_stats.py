@@ -1202,10 +1202,10 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertIn("--- 2026-09-17 ---", chunks[0])
         self.assertEqual(chunks[0].count("2026-09-17"), 1)
 
-        # 2. Cloud long-context providers default to 24K chunk window (fewer LLM calls -> faster!).
+        # 2. Cloud long-context providers default to 24K chunk window (~18K tokens fits in 1 chunk vs 2 on 12K).
         medium_msgs = [
             ChatMessage(datetime(2026, 9, 17, 9, i % 60), "研发群", "张三", f"讨论细节 {i} " * 45, sender_id="u1")
-            for i in range(120)
+            for i in range(80)
         ]
         cloud_calls = {"n": 0}
 
