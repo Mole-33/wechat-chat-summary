@@ -246,6 +246,8 @@ class CompatibleAIClient:
                     if len(raw_bytes) > MAX_RESPONSE_BYTES:
                         raise APIClientError("AI 平台响应内容过大，已中止读取")
                     raw = raw_bytes.decode("utf-8", errors="replace")
+                if cancel_event is not None and cancel_event.is_set():
+                    raise APIClientCancelledError("请求已取消")
                 return json.loads(raw)
             except APIClientError:
                 raise
@@ -414,6 +416,8 @@ class CompatibleAIClient:
                 )
             else:
                 raise
+        if not isinstance(payload, dict):
+            raise APIClientError("平台返回了格式异常的 JSON 响应")
         error = _error_message(payload)
         if error and not payload.get("choices"):
             raise APIClientError(f"平台返回错误：{error}")

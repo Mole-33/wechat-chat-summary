@@ -902,6 +902,21 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertEqual(status2, 400)
         self.assertIn("格式无效", json.loads(body2)["message"])
 
+    def test_empty_wxid_does_not_mark_unknown_live_sender_as_self(self):
+        self.manager.account_info = {"wxid": ""}
+        self.manager.monitor_watermarks = {"g1@chatroom": 1}
+        self.manager.live_messages = []
+        event = threading.Event()
+        msg = SimpleNamespace(
+            timestamp=datetime(2026, 9, 17, 10, 0),
+            sender_nickname="未知成员",
+            sender_id="",
+            content="hello",
+        )
+        self.manager._accept_monitor_batch("g1@chatroom", "测试群", {"messages": [msg], "latest_seq": 2}, event)
+        self.assertEqual(len(self.manager.live_messages), 1)
+        self.assertFalse(self.manager.live_messages[0]["is_self"])
+
 
 if __name__ == "__main__":
     unittest.main()

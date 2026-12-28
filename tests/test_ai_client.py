@@ -479,6 +479,16 @@ class TestCompatibleAIClient(unittest.TestCase):
             with self.assertRaisesRegex(APIClientError, "目标服务器拒绝连接"):
                 client.chat("system", "user", timeout=15, max_attempts=1)
 
+    def test_non_dict_json_response_raises_api_client_error(self):
+        client = CompatibleAIClient({
+            "base_url": "https://api.example/v1",
+            "api_key": "test",
+            "model": "model-a",
+        })
+        with patch.object(client.opener, "open", return_value=_Response(["unexpected", "list"])):
+            with self.assertRaisesRegex(APIClientError, "格式异常"):
+                client.chat("system", "user")
+
 
 if __name__ == "__main__":
     unittest.main()

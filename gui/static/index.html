@@ -265,7 +265,11 @@
             <div class="section-heading"><h2>全员发言统计排行榜</h2></div>
             <div class="inline-controls compact">
               <select id="statsGroup" class="form-control"></select>
-              <input id="statsDate" type="date" list="statsDateOptions" class="form-control">
+              <div class="date-stepper">
+                <button id="btnStatsPrevDay" type="button" class="btn btn-secondary btn-step" title="前一天" aria-label="查看前一天">‹</button>
+                <input id="statsDate" type="date" list="statsDateOptions" class="form-control">
+                <button id="btnStatsNextDay" type="button" class="btn btn-secondary btn-step" title="后一天" aria-label="查看后一天">›</button>
+              </div>
               <datalist id="statsDateOptions"></datalist>
               <input id="statsSearch" class="form-control stats-search" placeholder="搜索群员" aria-label="搜索群员" autocomplete="off">
               <button id="btnRefreshStats" type="button" class="btn btn-secondary">刷新</button>

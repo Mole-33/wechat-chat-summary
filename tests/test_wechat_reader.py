@@ -1026,6 +1026,35 @@ class RangeQueryTests(unittest.TestCase):
             matched = db._keys_from_candidates({(key, salt)})
         self.assertEqual(matched.get("message/msg_0.db"), key + salt)
 
+    def test_safe_timestamp_and_close_tolerates_windows_file_lock(self):
+        from listeners.wechat4_reader import _safe_timestamp
+
+        self.assertEqual(_safe_timestamp(-5), datetime(1970, 1, 1))
+        self.assertEqual(_safe_timestamp(0), datetime(1970, 1, 1))
+        self.assertEqual(_safe_timestamp(1789689600000), datetime.fromtimestamp(1789689600))
+        self.assertEqual(_safe_timestamp(999999999999999999), datetime(1970, 1, 1))
+
+        class LockedTemp:
+            def __init__(self, name):
+                self.name = name
+                self.calls = 0
+
+            def cleanup(self):
+                self.calls += 1
+                raise PermissionError("antivirus file lock")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sub = os.path.join(tmp, "locked")
+            os.makedirs(sub)
+            reader = WeChat4Reader()
+            locked = LockedTemp(sub)
+            reader._temp = locked
+            with patch("listeners.wechat4_reader.time.sleep"):
+                reader.close()
+            self.assertEqual(locked.calls, 2)
+            self.assertIsNone(reader._temp)
+            self.assertFalse(os.path.exists(sub))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -73,6 +73,22 @@ class _StampInfo:
             return None
 
 
+def _safe_timestamp(raw_value: object) -> datetime:
+    """Convert WeChat unix timestamps safely on Windows (tolerating ms or corrupt values)."""
+    try:
+        ts = int(raw_value or 0)
+    except (TypeError, ValueError):
+        return datetime(1970, 1, 1)
+    if ts > 10_000_000_000:
+        ts //= 1000
+    if ts <= 0:
+        return datetime(1970, 1, 1)
+    try:
+        return datetime.fromtimestamp(ts)
+    except (OSError, OverflowError, ValueError):
+        return datetime(1970, 1, 1)
+
+
 def detect_db_dir() -> Optional[str]:
     """Find xwechat_files across current and common WeChat 4.x locations."""
     candidates = [auto_detect_db_dir()]
@@ -448,10 +464,18 @@ class WeChat4Reader:
             self._live_seen.clear()
             gc.collect()
             if self._temp is not None:
+                temp_obj = self._temp
+                self._temp = None
                 try:
-                    self._temp.cleanup()
-                finally:
-                    self._temp = None
+                    temp_obj.cleanup()
+                except OSError:
+                    gc.collect()
+                    time.sleep(0.05)
+                    try:
+                        temp_obj.cleanup()
+                    except OSError as exc:
+                        LOGGER.debug("清理临时解密目录遇文件占用，改用容错清理：%s", exc)
+                        shutil.rmtree(temp_obj.name, ignore_errors=True)
 
     @property
     def connected(self) -> bool:
@@ -567,7 +591,7 @@ class WeChat4Reader:
             sender = self._clean_name(sender) or "未知成员"
         return ChatMessage(
             id=int(row.get("sort_seq") or row.get("local_id") or 0),
-            timestamp=datetime.fromtimestamp(int(row.get("create_time") or 0)),
+            timestamp=_safe_timestamp(row.get("create_time")),
             group_name=group_name,
             sender_nickname=sender,
             sender_id=sender_id,

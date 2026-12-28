@@ -608,9 +608,34 @@ async function loadAvailableStatsDates(groupId) {
   } catch (_) {}
 }
 
+function todayDateStr() {
+  return inputTime(new Date()).slice(0, 10);
+}
+
+function updateStatsDayButtons() {
+  const nextBtn = $("btnStatsNextDay");
+  if (!nextBtn) return;
+  const cur = $("statsDate")?.value || "";
+  nextBtn.disabled = !cur || cur >= todayDateStr();
+}
+
+function stepStatsDate(deltaDays) {
+  const input = $("statsDate");
+  if (!input) return;
+  const base = input.value ? new Date(`${input.value}T00:00:00`) : new Date();
+  if (Number.isNaN(base.getTime())) return;
+  base.setDate(base.getDate() + deltaDays);
+  const nextStr = inputTime(base).slice(0, 10);
+  const maxStr = todayDateStr();
+  input.value = nextStr > maxStr ? maxStr : nextStr;
+  updateStatsDayButtons();
+  refreshStats();
+}
+
 async function refreshStats() {
   const groupId = $("statsGroup").value;
   const day = $("statsDate").value;
+  updateStatsDayButtons();
   if (!groupId || !day) return;
   const seq = ++state.statsSeq;
   const btn = $("btnRefreshStats");
@@ -1347,7 +1372,25 @@ function bind() {
   $("btnRefreshStats").onclick = refreshStats;
   $("statsGroup").onchange = refreshStats;
   $("statsDate").onchange = refreshStats;
-  if ($("statsSearch")) $("statsSearch").oninput = debounce(renderLeaderboardRows, 100);
+  if ($("btnStatsPrevDay")) $("btnStatsPrevDay").onclick = () => stepStatsDate(-1);
+  if ($("btnStatsNextDay")) $("btnStatsNextDay").onclick = () => stepStatsDate(1);
+  if ($("liveFilter")) {
+    $("liveFilter").addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && $("liveFilter").value) {
+        $("liveFilter").value = "";
+        renderLiveFeed();
+      }
+    });
+  }
+  if ($("statsSearch")) {
+    $("statsSearch").oninput = debounce(renderLeaderboardRows, 100);
+    $("statsSearch").addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && $("statsSearch").value) {
+        $("statsSearch").value = "";
+        renderLeaderboardRows();
+      }
+    });
+  }
   document.querySelectorAll(".th-sort").forEach((th) => {
     const toggleSort = () => {
       const key = th.dataset.sort;
@@ -1418,6 +1461,15 @@ function bind() {
   });
   window.addEventListener("resize", positionGroupDropdown);
   window.addEventListener("scroll", positionGroupDropdown, { passive: true });
+  window.addEventListener("storage", (event) => {
+    if (event.key === "ds_theme") {
+      if (event.newValue === "light") {
+        document.documentElement.dataset.theme = "light";
+      } else {
+        delete document.documentElement.dataset.theme;
+      }
+    }
+  });
   $("btnSettings").onclick = () => $("settingsDialog").showModal();
   if ($("btnCloseSettings")) $("btnCloseSettings").onclick = () => $("settingsDialog").close();
   if ($("settingsDialog")) {
@@ -1531,6 +1583,7 @@ async function init() {
   $("summaryEnd").value = inputTime(now);
   $("firstBackfill").value = inputTime(start);
   $("statsDate").value = inputTime(now).slice(0, 10);
+  updateStatsDayButtons();
   if ($("btnCopyBrief")) $("btnCopyBrief").disabled = true;
   await loadSettings();
   await loadAccounts();

@@ -205,14 +205,17 @@ class GUIStateManager:
         selected = self.settings.get("selected_groups", [])
         with self._lock:
             live_count = len(self.live_messages)
+            account = dict(self.account_info)
+            is_monitoring = self.is_monitoring
+            monitor_error = self.monitor_error
         return {
             "app_name": APP_NAME,
             "version": APP_VERSION,
             "wechat_running": self.reader.is_wechat_running(),
             "connected": self.reader.connected,
-            "account": self.account_info,
-            "is_monitoring": self.is_monitoring,
-            "monitor_error": self.monitor_error,
+            "account": account,
+            "is_monitoring": is_monitoring,
+            "monitor_error": monitor_error,
             "startup_state": self.startup_state,
             "startup_message": self.startup_message,
             "selected_groups": selected,
@@ -525,6 +528,7 @@ class GUIStateManager:
             if not self.monitor_failures:
                 self.monitor_error = ""
             self.monitor_watermarks[group_id] = int(batch["latest_seq"])
+            self_wxid = str(self.account_info.get("wxid") or "").strip()
             for message in batch["messages"]:
                 self.live_messages.append({
                     "time": message.timestamp.strftime("%H:%M:%S"),
@@ -532,7 +536,7 @@ class GUIStateManager:
                     "sender": message.sender_nickname,
                     "content": message.content,
                     "group": name,
-                    "is_self": message.sender_id == self.account_info.get("wxid"),
+                    "is_self": bool(self_wxid and message.sender_id == self_wxid),
                 })
             if batch["messages"]:
                 self.live_messages.sort(
@@ -753,8 +757,11 @@ class GUIStateManager:
                             raise SummaryCancelledError("总结任务已取消")
                         group_base = completed / group_total
                         read_part = max(0, min(percent / 100, 1)) * 0.25 / group_total
+                        pct = round((group_base + read_part) * 100)
                         with self._summary_job_lock:
-                            job["progress"] = round((group_base + read_part) * 100)
+                            if job.get("status") == "cancelling":
+                                return
+                            job["progress"] = max(job["progress"], pct)
                             job["message"] = f"【{group['name']}】{text}（{group_number}/{group_total} 群）"
 
                     with self._db_lock:
@@ -771,8 +778,9 @@ class GUIStateManager:
                         mark_cancelled()
                         return
                     with self._summary_job_lock:
-                        job["progress"] = round((completed + 0.25) / group_total * 100)
-                        job["message"] = f"【{group['name']}】已读取 {len(messages)} 条，准备调用 AI"
+                        if job.get("status") != "cancelling":
+                            job["progress"] = max(job["progress"], round((completed + 0.25) / group_total * 100))
+                            job["message"] = f"【{group['name']}】已读取 {len(messages)} 条，准备调用 AI"
 
                     def progress(call_index, total_calls, text):
                         group_base = completed / len(group_ids)
@@ -780,6 +788,8 @@ class GUIStateManager:
                         group_part = (0.25 + call_ratio * 0.70) / len(group_ids)
                         pct = round((group_base + group_part) * 100)
                         with self._summary_job_lock:
+                            if job.get("status") == "cancelling":
+                                return
                             job["progress"] = max(job["progress"], pct)
                             job["message"] = f"【{group['name']}】{text}（{group_number}/{group_total} 群）"
 

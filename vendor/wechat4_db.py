@@ -49,6 +49,9 @@ _SQLITE_MAGIC = b"SQLite format 3\x00"
 _SMALL_DECRYPT_THRESHOLD = 2 * 1024 * 1024
 _MSG_DB_RE = re.compile(r"^message[\\/](?:message(?:_\d+)?|msg_\d+)\.db$", re.IGNORECASE)
 _ANY_MSG_DB_RE = re.compile(r"^message[\\/].*\.db$", re.IGNORECASE)
+_BLOB_CTRL_RE = re.compile(r"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]+")
+_GROUP_SENDER_PREFIX_RE = re.compile(r"^([A-Za-z0-9_@.\-]{3,128}):\r?\n")
+_COMPACT_COL_RE = re.compile(r"[^a-z0-9]")
 STAMP_VERSION = 4  # v4: 记录 WAL salt，安全区分 checkpoint 前后的 WAL 世代
 CONFIG_CIPHER_NAME = b"com.Tencent.WCDB.Config.Cipher"
 CONFIG_XOR_MASK = bytes.fromhex(
@@ -550,7 +553,7 @@ def _extract_text_from_blob(content: bytes) -> Optional[str]:
         except UnicodeDecodeError:
             return None
         # 保留换行符(\n和\r)，删除其他控制字符
-        t = re.sub(r"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]+", "", t).strip()
+        t = _BLOB_CTRL_RE.sub("", t).strip()
         if not t:
             return None
         if not _looks_like_text(t):
@@ -703,7 +706,11 @@ class WeChatDB:
                 if not lowered.endswith(".db") or lowered.endswith("-wal") or lowered.endswith("-shm"):
                     continue
                 path = os.path.join(root, name)
-                files.append((os.path.relpath(path, base), path, os.path.getsize(path)))
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    continue
+                files.append((os.path.relpath(path, base), path, size))
         return files
 
     @property
@@ -2382,7 +2389,7 @@ class WeChatDB:
         """
         if not isinstance(content, str):
             return "", content
-        match = re.match(r"^([A-Za-z0-9_@.\-]{3,128}):\r?\n", content)
+        match = _GROUP_SENDER_PREFIX_RE.match(content)
         if not match:
             return "", content
         return match.group(1), content[match.end():]
@@ -2625,14 +2632,14 @@ class WeChatDB:
         """Resolve common snake/camel-case column spelling changes."""
         folded = {str(column).casefold(): str(column) for column in columns}
         compact = {
-            re.sub(r"[^a-z0-9]", "", str(column).casefold()): str(column)
+            _COMPACT_COL_RE.sub("", str(column).casefold()): str(column)
             for column in columns
         }
         for candidate in candidates:
             found = folded.get(str(candidate).casefold())
             if found:
                 return found
-            found = compact.get(re.sub(r"[^a-z0-9]", "", str(candidate).casefold()))
+            found = compact.get(_COMPACT_COL_RE.sub("", str(candidate).casefold()))
             if found:
                 return found
         return ""
