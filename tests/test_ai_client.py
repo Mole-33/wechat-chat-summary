@@ -460,6 +460,13 @@ class TestCompatibleAIClient(unittest.TestCase):
     def test_bypass_system_proxy_overrides_configured_global_proxy(self):
         import urllib.request
 
+        proxied = CompatibleAIClient(
+            {"kind": "custom", "base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5"},
+            proxy_url="http://127.0.0.1:7890",
+        )
+        proxied_handlers = [h for h in proxied.opener.handlers if isinstance(h, urllib.request.ProxyHandler)]
+        self.assertTrue(any("127.0.0.1:7890" in str(getattr(h, "proxies", {})) for h in proxied_handlers))
+
         client = CompatibleAIClient(
             {
                 "kind": "custom",
@@ -469,10 +476,10 @@ class TestCompatibleAIClient(unittest.TestCase):
             },
             proxy_url="http://127.0.0.1:7890",
         )
+        # OpenerDirector omits ProxyHandler({}) because it adds no scheme proxy methods,
+        # ensuring neither global nor system proxies are registered.
         proxy_handlers = [h for h in client.opener.handlers if isinstance(h, urllib.request.ProxyHandler)]
-        self.assertTrue(proxy_handlers)
-        self.assertFalse(any("127.0.0.1:7890" in str(getattr(h, "proxies", {})) for h in proxy_handlers))
-        self.assertTrue(any(getattr(h, "proxies", None) == {} for h in proxy_handlers))
+        self.assertEqual(proxy_handlers, [])
 
         error = urllib.error.URLError(ConnectionRefusedError(10061, "refused"))
         with patch.object(client.opener, "open", side_effect=error):
