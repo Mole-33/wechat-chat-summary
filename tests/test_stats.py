@@ -1309,6 +1309,87 @@ class TestStatsAndPrivacy(unittest.TestCase):
             )
         self.assertEqual(calls_seen["n"], 1)
 
+    def test_v19_noise_folding_quote_compression_topic_dedup_and_output_sanitization(self):
+        import json
+        from core.summarizer import (
+            _dedup_merged_summary,
+            _sanitize_summary_output,
+            _try_parse_json,
+            chunk_messages,
+        )
+
+        # 1. Cross-sender ack pile-ups ("收到", "+1") fold with count & representative senders;
+        #    verbose/repeated [引用 ...] blocks are shortened and deduplicated within a chunk.
+        long_quote = "这是一段非常非常冗长的引用原文内容，用来验证在送入大模型前会自动截断并去重以节省输入 Token 预算"
+        noisy_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", "今晚 8 点发布 v1.9", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 1), "研发群", "李四", "收到", sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 10, 2), "研发群", "王五", "收到！", sender_id="u3"),
+            ChatMessage(datetime(2026, 9, 17, 10, 3), "研发群", "赵六", "收到", sender_id="u4"),
+            ChatMessage(datetime(2026, 9, 17, 10, 4), "研发群", "张三", f"赞成 [引用 李四: {long_quote}]", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 5), "研发群", "王五", f"补充一点 [引用 李四: {long_quote}]", sender_id="u3"),
+        ]
+        chunks = chunk_messages(noisy_msgs, limit=4000)
+        self.assertEqual(len(chunks), 1)
+        body = chunks[0]
+        self.assertIn("等 3 人: 收到 (×3)", body)
+        self.assertIn("[引用 李四: 同前文]", body)
+        self.assertNotIn(long_quote, body)
+
+        # 2. Truncated JSON response salvages core_summary & complete topic entries instead of raw braces.
+        truncated = (
+            '{"core_summary": "今晚八点发布并完成回归验证", '
+            '"topics": [{"title": "发版排期", "summary": "确认八点上线", "evidence": []}, {"title": "截断话题'
+        )
+        salvaged, ok = _try_parse_json(truncated)
+        self.assertFalse(ok)
+        self.assertEqual(salvaged["core_summary"], "今晚八点发布并完成回归验证")
+        self.assertEqual(len(salvaged["topics"]), 1)
+        self.assertEqual(salvaged["topics"][0]["title"], "发版排期")
+
+        # 3. Cross-chunk topic/task/member deduplication + placeholder & hallucinated speaker sanitization.
+        dirty = {
+            "core_summary": "汇总完成",
+            "topics": [
+                {"title": "发版排期", "summary": "上午确认需求冻结", "evidence": [{"sender": "张三", "time": "10:00", "quote": "需求冻结"}]},
+                {"title": "发版排期确认", "summary": "下午确认今晚八点上线", "evidence": [{"sender": "群成员A", "time": "15:00", "quote": "八点上线"}]},
+                {"title": "暂无", "summary": "无", "evidence": []},
+            ],
+            "decisions": [
+                {"text": "今晚八点发版", "evidence": []},
+                {"text": "今晚八点发版。", "evidence": []},
+                {"text": "无结论", "evidence": []},
+            ],
+            "action_items": [
+                {"task": "提交测试报告", "owner": "未明确", "deadline": "未明确", "evidence": []},
+                {"task": "提交测试报告", "owner": "李四", "deadline": "今晚 7 点", "evidence": []},
+                {"task": "跟进工单", "owner": "发送人", "deadline": "暂无", "evidence": []},
+            ],
+            "highlights": [{"quote": "N/A", "sender": "张三", "time": "10:00"}],
+            "open_questions": [{"question": "暂无相关内容", "evidence": []}],
+            "active_members": [
+                {"name": "张三", "contribution": "同步排期"},
+                {"name": "张三", "contribution": "推进测试"},
+                {"name": "群成员A", "contribution": "幻觉占位发言人"},
+            ],
+        }
+        cleaned = _sanitize_summary_output(_dedup_merged_summary(dirty), known_senders={"张三", "李四"})
+        self.assertEqual(len(cleaned["topics"]), 1)
+        self.assertIn("上午确认需求冻结", cleaned["topics"][0]["summary"])
+        self.assertIn("下午确认今晚八点上线", cleaned["topics"][0]["summary"])
+        self.assertEqual(cleaned["topics"][0]["evidence"][1]["sender"], "未明确")
+        self.assertEqual(len(cleaned["decisions"]), 1)
+        self.assertEqual(len(cleaned["action_items"]), 2)
+        self.assertEqual(cleaned["action_items"][0]["owner"], "李四")
+        self.assertEqual(cleaned["action_items"][0]["deadline"], "今晚 7 点")
+        self.assertEqual(cleaned["action_items"][1]["owner"], "未明确")
+        self.assertEqual(cleaned["action_items"][1]["deadline"], "未明确")
+        self.assertEqual(cleaned["highlights"], [])
+        self.assertEqual(cleaned["open_questions"], [])
+        self.assertEqual(len(cleaned["active_members"]), 1)
+        self.assertEqual(cleaned["active_members"][0]["name"], "张三")
+        self.assertIn("推进测试", cleaned["active_members"][0]["contribution"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -48,6 +48,30 @@ _RICH_NOTICE_RE = re.compile(r"^\[群公告\]\s+(.+)$", re.S)
 _RICH_FORWARD_RE = re.compile(r"^\[转发聊天记录\]\s+(.+)$")
 _RICH_LINK_RE = re.compile(r"^\[链接\]\s+(.+?)\s+\((https?://[^)\s]+)\)$", re.I)
 _ASK_TOKEN_RE = re.compile(r"[A-Za-z0-9_.\-]{2,}|[\u4e00-\u9fff]{2,}")
+_QUOTE_BLOCK_RE = re.compile(r"\[引用\s+([^:\]\n]{1,40}):\s*([^\]]+)\]")
+_LOW_SIGNAL_ACK_RE = re.compile(
+    r"^(?:"
+    r"[+＋]1|收到|好的|好|好滴|好哒|好嘞|ok|okay|copy|roger|noted|"
+    r"谢谢|感谢|多谢|辛苦|辛苦了|同意|赞|赞同|支持|附议|同感|没问题|可以|行|"
+    r"了解|明白|知道了|懂了|哈哈+|呵呵+|嘿嘿+|666+|nb|"
+    r"[👍👌🙏👏🎉🤝❤️😊😄😂]+"
+    r")[!！。.~～、，,\s]*$",
+    re.I,
+)
+_DEDUP_STRIP_RE = re.compile(r"[\s\W_]+")
+_PLACEHOLDER_VALUES = frozenset({
+    "", "无", "暂无", "暂无内容", "暂无相关内容", "无相关内容", "无内容",
+    "无待办", "暂无待办", "无结论", "暂无结论", "无决策", "暂无决策",
+    "无话题", "暂无话题", "无问题", "暂无问题", "无金句", "暂无金句",
+    "未提及", "没有", "待补充", "略", "n/a", "na", "none", "null", "nil", "-", "—", "--",
+})
+_HALLUCINATED_SPEAKER_RE = re.compile(
+    r"^(?:发送人|发送者|发言人|群成员\s*[A-Z0-9一二三四五]?|成员\s*[0-9一二三四五]|"
+    r"用户\s*[A-Z0-9一二三四五]?|某成员|某某|未知成员|测试用户|"
+    r"sender|speaker|user\s*\d*|member\s*\d*)$",
+    re.I,
+)
+_SALVAGE_CORE_SUMMARY_RE = re.compile(r'"core_summary"\s*:\s*"((?:[^"\\]|\\.)*)"', re.S)
 
 
 class SummaryCancelledError(RuntimeError):
@@ -352,15 +376,29 @@ def filter_noise_messages(
     return kept
 
 
+def _normalize_ack_key(text: str) -> str:
+    stripped = (text or "").strip()
+    if not stripped or len(stripped) > 12 or not _LOW_SIGNAL_ACK_RE.match(stripped):
+        return ""
+    core = re.sub(r"[!！。.~～、，,\s]+$", "", stripped).casefold()
+    if core in {"＋1", "+1"}:
+        return "+1"
+    if core.startswith("哈哈"):
+        return "哈哈"
+    if core.startswith("666"):
+        return "666"
+    return core
+
+
 def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[ChatMessage, int]]:
-    """Collapse back-to-back identical short messages (<=12 chars) from the same sender within 120s."""
-    collapsed: List[Tuple[ChatMessage, int]] = []
+    """Collapse back-to-back short duplicates (same sender <=120s) and cross-sender ack pile-ups (<=600s)."""
+    same_sender_collapsed: List[Tuple[ChatMessage, int]] = []
     for message in messages:
         clean = _MULTI_NEWLINE_RE.sub("\n\n", (message.content or "").replace("\x00", "").strip())
         if not clean:
             continue
-        if collapsed and len(clean) <= 12:
-            prev_msg, prev_count = collapsed[-1]
+        if same_sender_collapsed and len(clean) <= 12:
+            prev_msg, prev_count = same_sender_collapsed[-1]
             prev_clean = _MULTI_NEWLINE_RE.sub(
                 "\n\n", (prev_msg.content or "").replace("\x00", "").strip()
             )
@@ -373,17 +411,96 @@ def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[Ch
             except Exception:
                 gap = 9999.0
             if same_sender and clean == prev_clean and gap <= 120.0:
-                collapsed[-1] = (prev_msg, prev_count + 1)
+                same_sender_collapsed[-1] = (prev_msg, prev_count + 1)
                 continue
-        collapsed.append((message, 1))
-    return collapsed
+        same_sender_collapsed.append((message, 1))
+
+    # Second pass: fold cross-sender pile-ups of identical low-signal acks ("+1", "收到", "好的", etc.).
+    result: List[Tuple[ChatMessage, int]] = []
+    idx = 0
+    total = len(same_sender_collapsed)
+    while idx < total:
+        msg, cnt = same_sender_collapsed[idx]
+        clean = _MULTI_NEWLINE_RE.sub("\n\n", (msg.content or "").replace("\x00", "").strip())
+        ack_key = _normalize_ack_key(clean)
+        if not ack_key:
+            result.append((msg, cnt))
+            idx += 1
+            continue
+        run_end = idx + 1
+        senders: List[str] = [str(msg.sender_nickname or "群友")]
+        total_hits = cnt
+        last_ts = msg.timestamp
+        while run_end < total:
+            next_msg, next_cnt = same_sender_collapsed[run_end]
+            next_clean = _MULTI_NEWLINE_RE.sub(
+                "\n\n", (next_msg.content or "").replace("\x00", "").strip()
+            )
+            if _normalize_ack_key(next_clean) != ack_key:
+                break
+            try:
+                gap = abs((next_msg.timestamp - last_ts).total_seconds())
+            except Exception:
+                gap = 9999.0
+            if gap > 600.0:
+                break
+            nick = str(next_msg.sender_nickname or "群友")
+            if nick not in senders:
+                senders.append(nick)
+            total_hits += next_cnt
+            last_ts = next_msg.timestamp
+            run_end += 1
+        if run_end - idx >= 2 and len(senders) >= 2:
+            head_names = "、".join(senders[:2])
+            group_sender = f"{head_names} 等 {len(senders)} 人"
+            display_ack = re.sub(r"[!！。.~～、，,\s]+$", "", clean) or clean
+            folded_msg = ChatMessage(
+                timestamp=msg.timestamp,
+                group_name=msg.group_name,
+                sender_nickname=group_sender,
+                content=f"{display_ack} (×{total_hits})",
+                id=msg.id,
+                sender_id=msg.sender_id,
+                msg_type=msg.msg_type,
+            )
+            result.append((folded_msg, 1))
+        else:
+            result.append((msg, cnt))
+        idx = run_end
+    return result
 
 
-def format_message_compact(message: ChatMessage, *, redact_pii: bool = False) -> str:
+def _compress_quotes_in_text(text: str, seen_quotes: set) -> str:
+    """Shorten long [引用 X: ...] payloads and collapse repeated quotes within the same chunk."""
+    if "[引用 " not in text:
+        return text
+
+    def _repl(match: re.Match) -> str:
+        quoted_sender = match.group(1).strip()
+        quoted_body = " ".join(match.group(2).split())
+        q_key = (quoted_sender.casefold(), quoted_body[:60].casefold())
+        if q_key in seen_quotes:
+            return f"[引用 {quoted_sender}: 同前文]"
+        seen_quotes.add(q_key)
+        if len(quoted_body) > 44:
+            return f"[引用 {quoted_sender}: {quoted_body[:38]}…]"
+        return f"[引用 {quoted_sender}: {quoted_body}]"
+
+    return _QUOTE_BLOCK_RE.sub(_repl, text)
+
+
+def format_message_compact(
+    message: ChatMessage,
+    *,
+    redact_pii: bool = False,
+    seen_quotes: Optional[set] = None,
+) -> str:
     """Compact same-day format omitting repeated YYYY-MM-DD prefix to save 12-18% prompt tokens."""
     clean = _MULTI_NEWLINE_RE.sub("\n\n", message.content.replace("\x00", "").strip())
     if redact_pii:
         clean = redact_sensitive_text(clean)
+    if seen_quotes is not None:
+        clean = _compress_quotes_in_text(clean, seen_quotes)
     return f"[{message.timestamp:%H:%M:%S}] {message.sender_nickname}: {clean}"
 
 
@@ -399,6 +516,7 @@ def chunk_messages(
     current: List[str] = []
     current_tokens = 0
     current_day = ""
+    chunk_seen_quotes: set = set()
     prepared = (
         _collapse_consecutive_spam(messages)
         if deduplicate_spam
@@ -410,7 +528,11 @@ def chunk_messages(
     )
     for message, repeat_count in prepared:
         msg_day = f"{message.timestamp:%Y-%m-%d}"
-        formatted = format_message_compact(message, redact_pii=redact_pii)
+        formatted = format_message_compact(
+            message,
+            redact_pii=redact_pii,
+            seen_quotes=chunk_seen_quotes if deduplicate_spam else None,
+        )
         if repeat_count > 1:
             formatted = f"{formatted} (连续发送×{repeat_count})"
         line_budget = max(1, safe_limit - 12) if safe_limit >= 220 else safe_limit
@@ -421,6 +543,7 @@ def chunk_messages(
             if current and current_tokens + header_cost + cost > safe_limit:
                 chunks.append("\n".join(current))
                 current, current_tokens = [], 0
+                chunk_seen_quotes.clear()
                 # Re-emit date banner at the top of the new chunk so every chunk is self-contained.
                 day_header = f"--- {msg_day} ---"
                 header_cost = estimate_tokens(day_header) + 2
@@ -467,17 +590,275 @@ _LIST_ITEM_TEXT_KEYS = {
 }
 
 
+def _is_placeholder_text(value: object) -> bool:
+    text = str(value or "").strip()
+    if not text:
+        return True
+    return text.casefold().strip("。.!！?？:：;；") in _PLACEHOLDER_VALUES
+
+
 def _is_meaningful_item(key: str, item) -> bool:
     if item is None:
         return False
     if isinstance(item, str):
-        return bool(item.strip())
+        return not _is_placeholder_text(item)
     if isinstance(item, dict):
         primary_keys = _LIST_ITEM_TEXT_KEYS.get(key)
         if primary_keys:
-            return any(str(item.get(k) or "").strip() for k in primary_keys)
-        return any(str(v or "").strip() for v in item.values())
+            return any(not _is_placeholder_text(item.get(k)) for k in primary_keys)
+        return any(not _is_placeholder_text(v) for v in item.values())
     return True
+
+
+def _salvage_truncated_json(text: str) -> Optional[Dict]:
+    """Extract partial structured fields from a truncated LLM JSON response instead of dumping raw braces."""
+    if not text or "{" not in text:
+        return None
+    salvaged: Dict[str, Any] = {}
+    m_core = _SALVAGE_CORE_SUMMARY_RE.search(text)
+    if m_core:
+        try:
+            salvaged["core_summary"] = json.loads(f'"{m_core.group(1)}"')
+        except json.JSONDecodeError:
+            salvaged["core_summary"] = m_core.group(1).replace("\\n", "\n").replace('\\"', '"')
+    decoder = json.JSONDecoder()
+    for field in ("topics", "decisions", "action_items", "open_questions", "highlights", "links_files", "active_members"):
+        key_match = re.search(rf'"{field}"\s*:\s*\[', text)
+        if not key_match:
+            continue
+        pos = key_match.end()
+        items: List[Dict] = []
+        while pos < len(text):
+            while pos < len(text) and text[pos] in " \t\r\n,":
+                pos += 1
+            if pos >= len(text) or text[pos] == "]":
+                break
+            if text[pos] != "{":
+                break
+            try:
+                obj, end_pos = decoder.raw_decode(text, pos)
+                if isinstance(obj, dict):
+                    items.append(obj)
+                pos = end_pos
+            except json.JSONDecodeError:
+                break
+        if items:
+            salvaged[field] = items
+    return salvaged if salvaged else None
+
+
+def _norm_dedup_key(text: object) -> str:
+    return _DEDUP_STRIP_RE.sub("", str(text or "").casefold())
+
+
+def _merge_evidence_lists(base: List[Dict], extra: List[Dict], cap: int = 4) -> List[Dict]:
+    merged: List[Dict] = []
+    seen: set = set()
+    for ev in list(base or []) + list(extra or []):
+        if not isinstance(ev, dict):
+            continue
+        q = str(ev.get("quote") or "").strip()
+        s = str(ev.get("sender") or "").strip()
+        t = str(ev.get("time") or "").strip()
+        if not (q or s):
+            continue
+        key = (s.casefold(), q[:24].casefold())
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append({"sender": s, "time": t, "quote": q[:120]})
+        if len(merged) >= cap:
+            break
+    return merged
+
+
+def _dedup_merged_summary(result: Dict) -> Dict:
+    """Deterministically consolidate near-duplicate cross-chunk topics, decisions, tasks, and members."""
+    if not isinstance(result, dict):
+        return result
+
+    # 1. Topics: merge duplicate or closely overlapping titles while preserving richer summary & timeline evidence.
+    raw_topics = result.get("topics") or []
+    dedup_topics: List[Dict] = []
+    topic_keys: List[str] = []
+    for item in raw_topics:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        summary = str(item.get("summary") or "").strip()
+        key = _norm_dedup_key(title) or _norm_dedup_key(summary[:24])
+        if not key:
+            continue
+        match_idx = -1
+        for i, existing_key in enumerate(topic_keys):
+            if key == existing_key or (len(key) >= 4 and len(existing_key) >= 4 and (key in existing_key or existing_key in key)):
+                match_idx = i
+                break
+        if match_idx >= 0:
+            prev = dedup_topics[match_idx]
+            prev_sum = str(prev.get("summary") or "").strip()
+            if summary and _norm_dedup_key(summary) not in _norm_dedup_key(prev_sum):
+                prev["summary"] = f"{prev_sum}；{summary}" if prev_sum else summary
+            prev["evidence"] = _merge_evidence_lists(prev.get("evidence") or [], item.get("evidence") or [])
+        else:
+            copied = dict(item)
+            copied["title"] = title
+            copied["summary"] = summary
+            copied["evidence"] = _merge_evidence_lists(copied.get("evidence") or [], [])
+            dedup_topics.append(copied)
+            topic_keys.append(key)
+    result["topics"] = dedup_topics
+
+    # 2. Decisions & open questions & highlights: deduplicate by normalized core text.
+    for list_key, text_field in (
+        ("decisions", "text"),
+        ("open_questions", "question"),
+        ("highlights", "quote"),
+    ):
+        seen_k: set = set()
+        kept: List[Dict] = []
+        for item in (result.get(list_key) or []):
+            if not isinstance(item, dict):
+                continue
+            k = _norm_dedup_key(item.get(text_field))
+            if not k or k in seen_k:
+                continue
+            seen_k.add(k)
+            kept.append(item)
+        result[list_key] = kept
+
+    # 3. Action items: deduplicate by normalized task and retain concrete owner/deadline over "未明确".
+    task_map: Dict[str, Dict] = {}
+    task_order: List[str] = []
+    for item in (result.get("action_items") or []):
+        if not isinstance(item, dict):
+            continue
+        task = str(item.get("task") or "").strip()
+        k = _norm_dedup_key(task)
+        if not k:
+            continue
+        owner = str(item.get("owner") or "").strip() or "未明确"
+        deadline = str(item.get("deadline") or "").strip() or "未明确"
+        if k in task_map:
+            prev = task_map[k]
+            if prev.get("owner") in {"", "未明确"} and owner not in {"", "未明确"}:
+                prev["owner"] = owner
+            if prev.get("deadline") in {"", "未明确"} and deadline not in {"", "未明确"}:
+                prev["deadline"] = deadline
+            prev["evidence"] = _merge_evidence_lists(prev.get("evidence") or [], item.get("evidence") or [])
+        else:
+            entry = dict(item)
+            entry["task"] = task
+            entry["owner"] = owner
+            entry["deadline"] = deadline
+            entry["evidence"] = _merge_evidence_lists(entry.get("evidence") or [], [])
+            task_map[k] = entry
+            task_order.append(k)
+    result["action_items"] = [task_map[k] for k in task_order]
+
+    # 4. Active members: deduplicate by member name and combine unique contributions.
+    member_map: Dict[str, Dict] = {}
+    member_order: List[str] = []
+    for item in (result.get("active_members") or []):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        k = _norm_dedup_key(name)
+        if not k:
+            continue
+        contrib = str(item.get("contribution") or "").strip()
+        if k in member_map:
+            prev_c = str(member_map[k].get("contribution") or "").strip()
+            if contrib and _norm_dedup_key(contrib) not in _norm_dedup_key(prev_c):
+                member_map[k]["contribution"] = f"{prev_c}；{contrib}" if prev_c else contrib
+        else:
+            member_map[k] = {"name": name, "contribution": contrib}
+            member_order.append(k)
+    result["active_members"] = [member_map[k] for k in member_order]
+    return result
+
+
+def _is_hallucinated_speaker(name: object, known_senders_folded: set) -> bool:
+    clean = str(name or "").strip()
+    if not clean:
+        return False
+    if clean.casefold() in known_senders_folded:
+        return False
+    return bool(_HALLUCINATED_SPEAKER_RE.match(clean))
+
+
+def _sanitize_summary_output(result: Dict, known_senders: Optional[Iterable[str]] = None) -> Dict:
+    """Clean placeholder items, normalize evidence/task fields, and scrub hallucinated speaker names."""
+    if not isinstance(result, dict):
+        return _normalize_summary_dict(None)
+    known_folded = {
+        str(s).strip().casefold()
+        for s in (known_senders or [])
+        if str(s or "").strip()
+    }
+    enforce_speakers = bool(known_folded)
+
+    def _clean_evidence(ev_list: Any) -> List[Dict]:
+        if not isinstance(ev_list, list):
+            return []
+        cleaned: List[Dict] = []
+        for ev in ev_list:
+            if not isinstance(ev, dict):
+                continue
+            sender = str(ev.get("sender") or "").strip()
+            ts = str(ev.get("time") or "").strip()
+            quote = str(ev.get("quote") or "").strip()[:120]
+            if _is_placeholder_text(quote) and _is_placeholder_text(sender):
+                continue
+            if enforce_speakers and _is_hallucinated_speaker(sender, known_folded):
+                sender = "未明确"
+            cleaned.append({"sender": sender or "未明确", "time": ts, "quote": quote})
+        return cleaned
+
+    for list_key in ("about_me", "topics", "decisions", "action_items", "open_questions"):
+        items = result.get(list_key) or []
+        valid: List[Dict] = []
+        for item in items:
+            if not isinstance(item, dict) or not _is_meaningful_item(list_key, item):
+                continue
+            entry = dict(item)
+            entry["evidence"] = _clean_evidence(entry.get("evidence"))
+            if list_key == "action_items":
+                owner = str(entry.get("owner") or "").strip()
+                if _is_placeholder_text(owner) or (enforce_speakers and _is_hallucinated_speaker(owner, known_folded)):
+                    owner = "未明确"
+                deadline = str(entry.get("deadline") or "").strip()
+                if _is_placeholder_text(deadline):
+                    deadline = "未明确"
+                entry["owner"] = owner
+                entry["deadline"] = deadline
+            valid.append(entry)
+        result[list_key] = valid
+
+    cleaned_hl: List[Dict] = []
+    for item in (result.get("highlights") or []):
+        if not isinstance(item, dict) or _is_placeholder_text(item.get("quote")):
+            continue
+        entry = dict(item)
+        sender = str(entry.get("sender") or "").strip()
+        if enforce_speakers and _is_hallucinated_speaker(sender, known_folded):
+            entry["sender"] = "未明确"
+        cleaned_hl.append(entry)
+    result["highlights"] = cleaned_hl
+
+    cleaned_members: List[Dict] = []
+    for item in (result.get("active_members") or []):
+        if not isinstance(item, dict) or _is_placeholder_text(item.get("name")):
+            continue
+        name = str(item.get("name") or "").strip()
+        if enforce_speakers and _is_hallucinated_speaker(name, known_folded):
+            continue
+        cleaned_members.append({
+            "name": name,
+            "contribution": str(item.get("contribution") or "").strip(),
+        })
+    result["active_members"] = cleaned_members
+    return result
 
 
 def _normalize_summary_dict(parsed: Dict | None, fallback_text: str = "") -> Dict:
@@ -573,6 +954,11 @@ def _try_parse_json(content: str) -> Tuple[Dict, bool]:
         candidate = _scan_summary_json(repaired)
         if candidate is not None:
             return _normalize_summary_dict(candidate), True
+
+    # Salvage partial fields from truncated JSON (e.g. max_tokens cutoff) so fallback stays structured.
+    salvaged = _salvage_truncated_json(text)
+    if salvaged is not None:
+        return _normalize_summary_dict(salvaged), False
 
     return _normalize_summary_dict(None, fallback_text=cleaned), False
 
@@ -1169,6 +1555,11 @@ def summarize_messages(
 
     # Pre-extract deterministic signals and release raw message list early to lower peak RAM during LLM waits.
     message_count = len(non_empty)
+    known_senders = {
+        str(m.sender_nickname or "").strip()
+        for m in non_empty
+        if str(m.sender_nickname or "").strip()
+    }
     deterministic_hits = (
         _extract_direct_self_mentions(non_empty, list(self_names), redact_pii=bool(redact_pii))
         if self_names
@@ -1340,6 +1731,8 @@ def summarize_messages(
                 emit_progress(completed_calls, total_calls, label)
             merge_prompt = (
                 f"请将以下 {len(batch)} 份分段结果合并为一份去重后的群聊总结。"
+                "要求：跨段讨论的同一话题必须合并为一条（切勿拆分成多条重复话题），"
+                "按时间演进顺序梳理前因后果与最终结论，去重合并重复的待办、决策与未决问题；"
                 "不得新增分段结果中不存在的事实，保留原文依据。\n"
                 f"群聊：{group_name}\n时间范围：{start:%Y-%m-%d %H:%M:%S} 至 {end:%Y-%m-%d %H:%M:%S}\n"
                 f"{SCHEMA_INSTRUCTION}\n\n分段结果：\n"
@@ -1375,7 +1768,7 @@ def summarize_messages(
                 cancel_event,
             )
 
-    result = current_level[0]
+    result = _sanitize_summary_output(_dedup_merged_summary(current_level[0]), known_senders=known_senders)
     if deterministic_hits:
         existing_about = list(result.get("about_me") or [])
         existing_blob = json.dumps(existing_about, ensure_ascii=False)
