@@ -785,6 +785,368 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertIn("高效协作", html_doc)
         self.assertIn("与我相关", html_doc)
 
+    def test_quoted_reply_word_count_and_unsigned_release_check_fallback(self):
+        from unittest.mock import patch
+        from core.updater import UpdateManager
+
+        q_msg = ChatMessage(
+            datetime(2026, 9, 17, 10, 0),
+            "研发群",
+            "张三",
+            "同意今晚发版 [引用 李四: 很长很长的被引用原文不应计入回复者字数]",
+            msg_type="quote",
+        )
+        self.assertEqual(q_msg.word_count, len("同意今晚发版"))
+
+        mgr = UpdateManager()
+        with patch.object(mgr, "_get_json", return_value={
+            "tag_name": "v9.9.0",
+            "html_url": "https://github.com/Mole-33/wechat-chat-summary/releases/tag/v9.9.0",
+            "assets": [],
+        }):
+            res = mgr.check()
+        self.assertTrue(res["available"])
+        self.assertFalse(res["signed"])
+        self.assertEqual(res["latest_version"], "v9.9.0")
+        self.assertIn("github.com", res["release_url"])
+
+    def test_deterministic_link_file_harvest_and_secret_pii_redaction(self):
+        import json
+        from core.summarizer import redact_sensitive_text, summarize_messages
+
+        masked = redact_sensitive_text(
+            "密钥 sk-proj-1234567890abcdef1234567890 与 ghp_abcdefghijklmnopqrstuv123456，卡号 6222021234567890123"
+        )
+        self.assertNotIn("sk-proj-1234567890abcdef1234567890", masked)
+        self.assertNotIn("ghp_abcdefghijklmnopqrstuv123456", masked)
+        self.assertNotIn("6222021234567890123", masked)
+        self.assertIn("[已脱敏密钥]", masked)
+
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", "看下仓库 https://github.com/Mole-33/wechat-chat-summary。", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 1), "研发群", "李四", "[文件] 发布清单.xlsx (128 KB)", sender_id="u2", msg_type="file"),
+        ]
+
+        class EmptyLinksClient:
+            profile = {}
+
+            def chat(self, _s, _u):
+                return {
+                    "content": json.dumps({"core_summary": "同步了仓库和发布清单。", "links_files": []}, ensure_ascii=False),
+                    "usage": {"total_tokens": 30},
+                }
+
+        res = summarize_messages(
+            EmptyLinksClient(),
+            "研发群",
+            datetime(2026, 9, 17, 9, 0),
+            datetime(2026, 9, 17, 12, 0),
+            msgs,
+        )
+        vals = [item["value"] for item in res["links_files"]]
+        self.assertIn("https://github.com/Mole-33/wechat-chat-summary", vals)
+        self.assertIn("发布清单.xlsx (128 KB)", vals)
+
+    def test_v18_noise_filters_custom_templates_multiturn_ask_and_period_stats(self):
+        import json
+        from core.summarizer import (
+            ask_group_messages,
+            filter_noise_messages,
+            list_summary_templates,
+            summarize_messages,
+        )
+
+        # 1. Noise exclusion filters drop bots & spam keywords before stats/LLM.
+        raw_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 9, 0), "研发群", "打卡机器人", "请大家今日完成打卡", sender_id="bot1"),
+            ChatMessage(datetime(2026, 9, 17, 9, 1), "研发群", "张三", "收到", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 9, 2), "研发群", "李四", "今晚八点发布 v1.8，由王五负责压测", sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 9, 3), "研发群", "王五", "好的，压测脚本已就绪", sender_id="u3"),
+        ]
+        cleaned = filter_noise_messages(raw_msgs, ignored_senders=["机器人"], ignored_keywords=["收到"])
+        self.assertEqual(len(cleaned), 2)
+        self.assertEqual([m.sender_nickname for m in cleaned], ["李四", "王五"])
+
+        # 2. Custom templates appear in list_summary_templates and inject instruction into system prompt.
+        custom_tpls = [{
+            "id": "custom_release",
+            "name": "发版巡检",
+            "description": "重点跟踪发版风险与回滚预案",
+            "instruction": "仅围绕发版时间、压测负责人和回滚预案总结。",
+        }]
+        tpl_list = list_summary_templates(custom_tpls)
+        custom_entry = next(t for t in tpl_list if t["id"] == "custom_release")
+        self.assertTrue(custom_entry["is_custom"])
+
+        class CaptureClient:
+            profile = {}
+
+            def chat(self, system, user):
+                self.last_system = system
+                self.last_user = user
+                return {
+                    "content": json.dumps({
+                        "core_summary": "今晚八点发布 v1.8，王五负责压测。",
+                        "answer": "由王五负责压测，压测脚本已就绪。",
+                        "found": True,
+                        "evidence": [{"group": "研发群", "sender": "李四", "time": "2026-09-17 09:02:00", "quote": "由王五负责压测"}],
+                    }, ensure_ascii=False),
+                    "usage": {"total_tokens": 50},
+                }
+
+        client = CaptureClient()
+        res = summarize_messages(
+            client,
+            "研发群",
+            datetime(2026, 9, 17, 9, 0),
+            datetime(2026, 9, 17, 10, 0),
+            cleaned,
+            template_id="custom_release",
+            custom_templates=custom_tpls,
+        )
+        self.assertEqual(res["template_id"], "custom_release")
+        self.assertEqual(res["template_name"], "发版巡检")
+        self.assertIn("仅围绕发版时间、压测负责人和回滚预案总结", client.last_system)
+
+        # 3. Multi-turn follow-up Q&A carries previous Q/A into prompt & retrieval query.
+        qa = ask_group_messages(
+            client,
+            "研发群",
+            datetime(2026, 9, 17, 9, 0),
+            datetime(2026, 9, 17, 10, 0),
+            cleaned,
+            "那压测谁负责？",
+            history=[{"question": "什么时候发布 v1.8？", "answer": "今晚八点发布 v1.8。"}],
+        )
+        self.assertTrue(qa["found"])
+        self.assertIn("追问前第 1 轮 Q：什么时候发布 v1.8？", client.last_user)
+        self.assertIn("当前用户问题：那压测谁负责？", client.last_user)
+
+        # 4. StorageManager.get_period_summary aggregates multi-day cached summaries accurately.
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = StorageManager(Path(tmp) / "period.db")
+            engine = StatsEngine()
+            day1_msgs = [
+                ChatMessage(datetime(2026, 9, 15, 10, 0), "研发群", "张三", "第一天发言", sender_id="u1"),
+                ChatMessage(datetime(2026, 9, 15, 10, 5), "研发群", "李四", "第一天回复消息", sender_id="u2"),
+            ]
+            day2_msgs = [
+                ChatMessage(datetime(2026, 9, 16, 10, 10), "研发群", "张三", "第二天继续推进", sender_id="u1"),
+                ChatMessage(datetime(2026, 9, 16, 15, 0), "研发群", "张三", "下午补充一条", sender_id="u1"),
+            ]
+            storage.replace_daily_summary("g1@chatroom", engine.compute_daily_summary(day1_msgs, "研发群", "2026-09-15"))
+            storage.replace_daily_summary("g1@chatroom", engine.compute_daily_summary(day2_msgs, "研发群", "2026-09-16"))
+            period, covered = storage.get_period_summary("g1@chatroom", days=7)
+            self.assertEqual(covered, 2)
+            self.assertEqual(period.total_messages, 4)
+            self.assertEqual(period.total_members_spoke, 2)
+            self.assertEqual(period.member_stats[0].nickname, "张三")
+            self.assertEqual(period.member_stats[0].message_count, 3)
+            self.assertEqual(period.peak_hour, 10)
+
+    def test_v18_extract_shared_resources_and_model_provenance(self):
+        import json
+        from core.summarizer import extract_shared_resources, summarize_messages
+
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 9, 0), "研发群", "张三", "[链接] DeepSeek 文档 (https://api-docs.deepseek.com/zh-cn/)", sender_id="u1", msg_type="link"),
+            ChatMessage(datetime(2026, 9, 17, 9, 5), "研发群", "李四", "[文件] 架构评审.pdf (2.4 MB)", sender_id="u2", msg_type="file"),
+            ChatMessage(datetime(2026, 9, 17, 9, 10), "研发群", "王五", "[小程序] 腾讯文档：Q4排期", sender_id="u3", msg_type="miniprogram"),
+            ChatMessage(datetime(2026, 9, 17, 9, 15), "研发群", "群主", "[群公告] 本周五晚 8 点升级维护", sender_id="u4", msg_type="notice"),
+            ChatMessage(datetime(2026, 9, 17, 9, 20), "研发群", "张三", "也可以看 https://api-docs.deepseek.com/zh-cn/ 重复链接应去重", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 9, 25), "研发群", "赵六", "参考仓库 https://github.com/Mole-33/wechat-chat-summary", sender_id="u5"),
+        ]
+        all_res = extract_shared_resources(msgs, resource_type="all")
+        self.assertEqual(all_res["counts"]["link"], 2)
+        self.assertEqual(all_res["counts"]["file"], 1)
+        self.assertEqual(all_res["counts"]["miniprogram"], 1)
+        self.assertEqual(all_res["counts"]["notice"], 1)
+        self.assertEqual(all_res["total"], 5)
+        self.assertEqual(all_res["resources"][0]["domain"], "github.com")
+
+        files_only = extract_shared_resources(msgs, resource_type="file")
+        self.assertEqual(files_only["total"], 1)
+        self.assertEqual(files_only["resources"][0]["value"], "架构评审.pdf (2.4 MB)")
+
+        class ModelClient:
+            profile = {"model": "deepseek-chat"}
+
+            def chat(self, _s, _u):
+                return {"content": json.dumps({"core_summary": "汇总完成"}, ensure_ascii=False), "usage": {"total_tokens": 25}}
+
+        out = summarize_messages(
+            ModelClient(), "研发群", datetime(2026, 9, 17, 9, 0), datetime(2026, 9, 17, 10, 0), msgs,
+        )
+        self.assertEqual(out["model"], "deepseek-chat")
+
+    def test_storage_corrupt_db_self_healing_topic_index_and_log_redaction(self):
+        import logging
+        import gui_app
+
+        # 1. Corrupt SQLite DB file is automatically quarantined and rebuilt cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_db = Path(tmp) / "corrupt.db"
+            bad_db.write_bytes(b"THIS IS NOT A VALID SQLITE DATABASE FILE" * 64)
+            wal_sidecar = Path(f"{bad_db}-wal")
+            wal_sidecar.write_bytes(b"stale-wal")
+
+            rebuilt = StorageManager(bad_db)
+            self.assertTrue(rebuilt.recovered_from_corruption)
+            self.assertIsNotNone(rebuilt.corrupt_backup_path)
+            self.assertTrue(rebuilt.corrupt_backup_path.exists())
+            self.assertFalse(wal_sidecar.exists())
+            self.assertTrue(rebuilt.check_integrity())
+
+            # 2. Aggregate topic index stores zero message bodies and supports offline topic recall.
+            summary = self.engine.compute_daily_summary(self.messages(), "研发群", "2026-09-17")
+            rebuilt.replace_daily_summary("g1@chatroom", summary)
+            rebuilt.replace_daily_topics("g1@chatroom", "2026-09-17", [
+                {"word": "发版", "count": 9},
+                {"word": "压测", "count": 4},
+            ])
+            hits = rebuilt.search_topic_history("发版")
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["group_name"], "研发群")
+            self.assertEqual(hits[0]["hit_count"], 9)
+            self.assertTrue(rebuilt.checkpoint_wal("PASSIVE"))
+
+            conn = sqlite3.connect(bad_db)
+            try:
+                schema = " ".join(row[0] for row in conn.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL"))
+                self.assertNotIn("content", schema.lower())
+                self.assertNotIn("message_body", schema.lower())
+            finally:
+                conn.close()
+
+        # 3. Log secret redacting filter scrubs API keys, Bearer/query tokens, and proxy passwords.
+        flt = gui_app._SecretRedactingFilter()
+        rec = logging.LogRecord(
+            name="wechat_ai_summary",
+            level=logging.WARNING,
+            pathname=__file__,
+            lineno=1,
+            msg="auth failed key=sk-proj-1234567890abcdef token=abc123456 Bearer supersecret999 http://bob:p4ssw0rd@127.0.0.1:7890/?key=xyz999",
+            args=(),
+            exc_info=None,
+        )
+        self.assertTrue(flt.filter(rec))
+        rendered = rec.getMessage()
+        self.assertNotIn("sk-proj-1234567890abcdef", rendered)
+        self.assertNotIn("supersecret999", rendered)
+        self.assertNotIn("p4ssw0rd", rendered)
+        self.assertNotIn("xyz999", rendered)
+        self.assertIn("[REDACTED_KEY]", rendered)
+        self.assertIn("[REDACTED_TOKEN]", rendered)
+
+    def test_chunk_checkpoint_resumes_after_partial_failure_without_recharging_succeeded_chunks(self):
+        import json
+
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 9, i), "研发群", "张三", f"第 {i} 条较长的讨论内容用于触发多段切分 " * 40, sender_id="u1")
+            for i in range(1, 20)
+        ]
+        checkpoint_cache = {}
+        call_count = {"n": 0, "chunk_calls_run2": 0}
+
+        class FlakyThenOkClient:
+            profile = {"model": "deepseek-chat"}
+
+            def __init__(self, fail_second: bool):
+                self.fail_second = fail_second
+
+            def chat(self, _sys, user):
+                call_count["n"] += 1
+                if not self.fail_second and "这是第 " in user:
+                    call_count["chunk_calls_run2"] += 1
+                if self.fail_second and "第 2/" in user:
+                    raise RuntimeError("模拟第 2 段网络超时")
+                return {
+                    "content": json.dumps({"core_summary": f"分段摘要 #{call_count['n']}", "topics": []}, ensure_ascii=False),
+                    "usage": {"total_tokens": 50},
+                }
+
+        # Run 1 fails on chunk 2, but chunk 1 is preserved in checkpoint_cache!
+        with self.assertRaisesRegex(RuntimeError, "模拟第 2 段"):
+            summarize_messages(
+                FlakyThenOkClient(fail_second=True),
+                "研发群",
+                datetime(2026, 9, 17, 9, 0),
+                datetime(2026, 9, 17, 10, 0),
+                msgs,
+                chunk_token_limit=1000,
+                max_workers=1,
+                chunk_cache=checkpoint_cache,
+            )
+        self.assertEqual(len(checkpoint_cache), 1)
+
+        # Run 2 resumes: chunk 1 hits checkpoint_cache at 0 LLM calls; only chunks 2..N call the LLM!
+        res = summarize_messages(
+            FlakyThenOkClient(fail_second=False),
+            "研发群",
+            datetime(2026, 9, 17, 9, 0),
+            datetime(2026, 9, 17, 10, 0),
+            msgs,
+            chunk_token_limit=1000,
+            max_workers=1,
+            chunk_cache=checkpoint_cache,
+        )
+        self.assertEqual(res.get("reused_chunks"), 1)
+        self.assertEqual(call_count["chunk_calls_run2"], res["chunk_count"] - 1)
+
+    def test_anonymize_summary_pseudonymizes_members_and_masks_pii(self):
+        from core.summarizer import anonymize_summary
+
+        raw = {
+            "group_name": "研发群",
+            "start": "2026-09-17 00:00:00",
+            "end": "2026-09-17 23:59:00",
+            "message_count": 12,
+            "core_summary": "张三确认联系 13812345678，李四负责检查 sk-proj-1234567890abcdef。",
+            "topics": [{
+                "title": "发版",
+                "summary": "张三与李四同步进展",
+                "evidence": [{"sender": "张三", "time": "2026-09-17 10:00:00", "quote": "联系 13812345678"}],
+            }],
+            "decisions": [],
+            "action_items": [{"task": "提交测试", "owner": "李四", "deadline": "今晚", "evidence": []}],
+            "highlights": [{"quote": "张三说今晚稳过", "sender": "张三", "time": "10:05", "context": ""}],
+            "links_files": [],
+            "open_questions": [],
+            "active_members": [{"name": "张三", "contribution": "主导"}, {"name": "李四", "contribution": "测试"}],
+        }
+        anon = anonymize_summary(raw)
+        blob = str(anon)
+        self.assertTrue(anon["anonymized"])
+        self.assertEqual(anon["anonymized_member_count"], 2)
+        self.assertNotIn("张三", blob)
+        self.assertNotIn("李四", blob)
+        self.assertNotIn("13812345678", blob)
+        self.assertNotIn("sk-proj-1234567890abcdef", blob)
+        self.assertIn("成员A", blob)
+        self.assertIn("成员B", blob)
+        # Original dict must remain untouched.
+        self.assertIn("张三", raw["core_summary"])
+
+        # Period brief adapts heading wording cleanly for multi-day ranges.
+        from core.reporter import ReportGenerator
+        from core.models import GroupDailySummary
+
+        period_summary = GroupDailySummary(
+            group_name="研发群",
+            date_str="2026-09-10 ~ 2026-09-16（共 7 天）",
+            total_messages=42,
+            total_members_spoke=5,
+            total_words=600,
+            peak_hour=10,
+            peak_hour_count=12,
+            member_stats=[],
+            hourly_distribution={h: 0 for h in range(24)},
+        )
+        brief = ReportGenerator(Path(self.tmp.name)).generate_text_brief(period_summary)
+        self.assertIn("周期统计简报", brief)
+        self.assertIn("累计发言总量", brief)
+        self.assertNotIn("今日发言总量", brief)
+
 
 if __name__ == "__main__":
     unittest.main()

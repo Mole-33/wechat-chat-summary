@@ -153,3 +153,24 @@ v1.7 单文件绿色版 EXE 发布、原生 Windows 系统托盘、开机自启�
 - 新增零依赖原生 Win32 系统托盘图标（`core/tray.py`）：关闭浏览器标签页后可通过右下角托盘双击随时重新打开已鉴权看板，右键菜单支持打开看板、打开诊断日志目录与一键安全退出。
 - 新增 **Windows 开机自动启动开关**（当前用户 `HKCU\...\Run`，无需管理员权限）与 **非敏感配置备份导出/导入**（`GET /api/settings/export`、`POST /api/settings/import`，严格剥离 API Key、代理密码与 Webhook 密钥，便于跨版本或跨设备迁移）。
 - 多群总结区域新增 **群聊快捷跳转导航条** 与 **全部展开 / 全部收起** 一键切换，并为浏览器标签页添加 Q 版大鲸鱼 SVG 图标。
+
+v1.8 内置只读 MCP Server、单聊私聊支持、本机 Ollama/LM Studio 一键发现与工作日/周报定时调度
+
+- 新增 **内置本机只读 MCP Server**（`core/mcp_server.py`，JSON-RPC 2.0 Streamable HTTP `POST /mcp`）：参考 `sjzar/chatlog` 等开源生态，默认关闭、按需启用，使用 Windows DPAPI 加密独立 Bearer 令牌鉴权并默认强制 PII 脱敏；向 Cursor、Claude Desktop、Antigravity、Windsurf 等 AI 客户端暴露 6 个只读工具（`list_chats` / `get_recent_messages` / `search_messages` / `get_daily_stats` / `ask_group` / `summarize_group`），设置页支持一键复制标准 MCP 配置 JSON 与重置令牌。
+- 新增 **1 对 1 好友私聊会话支持**：会话选择下拉框新增「含私聊」可选开关，可直接勾选最近私聊联系人进行历史检索、AI 问答与结构化总结，不再局限于群聊。
+- 新增 **「🔍 自动发现本机 Ollama / LM Studio」**（`POST /api/providers/discover-local`）：并行探测本机 `11434`（Ollama）、`1234`（LM Studio）与 `8000`（vLLM/LocalAI），自动回填地址、本地模型列表、免 Key 与直连绕过代理开关，实现零费用纯本地离线总结。
+- 定时自动总结升级支持 **每天 / 仅工作日（周一至周五）/ 每周固定日（周报模式）** 三种调度频率，满足工作群工作日日报与周期周报需求。
+- 细节修复与韧性增强：修复引用回复消息在排行榜中字数统计为 0 的问题（仅统计回复者本人正文，不重复计入被引用内容）；未配置签名清单时「检查更新」自动比对最新 GitHub Release 版本并提供一键直达下载页；兼容 GPT-5 等推理模型自动省略或重试剔除不支持的 `temperature` 参数。
+- 召回与交互进一步打磨：新增确定性链接与群文件兜底抽取（确保多段合并总结不遗漏群内 URL 与共享文件）；云端脱敏扩展支持 API Key（`sk-`/`ghp_`/`AKIA`）与银行卡号遮蔽；Ollama 自动发现增加原生 `/api/tags` 回退；已勾选待办状态在会话内持久化（生成跨群总览或切换历史不丢失）；设置弹窗支持小屏内部滚动、总结卡片工具栏自动换行、实时消息支持一键清空，并新增粘贴框与高级选项 `Ctrl+Enter` 快捷触发。
+- 新增 **多轮追问「问问群聊」与总结卡片一键追问**：支持带上下文连续追问（自动结合上一轮问题增强检索，解决代词指代）与「新建对话」重置；每张总结卡片新增「🔍 追问」按钮，可一键带入该总结上下文与时间窗继续追问原文细节。
+- 新增 **全局降噪过滤规则**（`POST /api/settings/filters`）：支持自定义排除发言人/机器人与干扰水群词，在发言统计、本地搜索、AI 问答、AI 总结与 MCP 读取全链路本地生效，降低 Token 消耗并提升总结信噪比。
+- 新增 **可复用自定义总结模板管理**（`POST /api/templates/save` / `delete`）：可将任意自定义提示词保存为命名模板（最多 20 套），支持分群绑定、MCP 指定调用与配置备份无损导入导出（删除时自动清理关联引用）。
+- 新增 **多日累计周榜 / 月榜统计**（`GET /api/stats/range` 及 MCP 7 号工具 `get_period_stats`）：排行榜新增「单日统计 / 近 7 天周榜 / 近 30 天月榜」切换，基于本地 SQLite 聚合缓存零正文落盘汇总周期榜单与 24 小时活跃分布，且联网时自动刷新当日缓存。
+- 新增 **零 AI 费用「资源清单」提取器**（`POST /api/messages/resources` 及 MCP 8 号工具 `extract_resources`）：借鉴 `driftnet` 理念，纯内存一键聚合跨群分享的网页链接（自动提取域名并去重）、群文件、小程序、群公告与转发记录，支持按类型筛选与一键复制 Markdown 资源表。
+- 升级 **MCP Streamable HTTP (2025-03-26) 协议兼容性**：新增 `prompts` 能力（`prompts/list`、`prompts/get`，内置 `daily_briefing`、`action_items_audit`、`weekly_review` 3 套开箱即用提示词模板）、支持 JSON-RPC 2.0 批处理请求数组，并规范响应 `GET /mcp`（405 + `Allow`）与 `DELETE /mcp`（204）。
+- 新增 **多群失败单群一键重试**（`POST /api/summary/retry-group`）：多群总结遇到单群网络或限流失败时，错误条直接提供「🔄 仅重试此群」按钮，复原原任务参数单群重跑并无缝合入当前结果，不再重复消耗已成功群聊的 Token。
+- 增强 **AI 网关多参数降级容错与模型/Token 透明化**：`CompatibleAIClient.chat()` 升级为多轮参数剥离回退（同时兼容不支持 `response_format`、`temperature` 或 `store` 的推理模型与兼容网关）；总结卡片透出生成模型徽章，顶部新增本次会话累计 Token 消耗计数器。
+- 生产级内核加固与容灾自愈：SQLite 统计库新增 `PRAGMA quick_check` 损坏自愈隔离重建、`SQLITE_BUSY` 指数退避重试与退出时 `PASSIVE` WAL Checkpoint；日志系统新增 `_SecretRedactingFilter` 自动脱敏写入磁盘前的 API Key、Bearer/查询令牌与代理密码；微信 4.x 读取层加固畸形 ID、原始字节、NUL 字符与超长单条（32,768 字上限截断）防护。
+- 新增 **分段断点续跑缓存与重复总结去重**：长聊分段总结在内存建立 SHA-256 分段检查点（上限 256 段、零落盘、退出清理），中途某段失败重试时自动跳过已完成分段免重复计费；同参数重复点击总结默认 0 Token 秒级去重复用，并提供「强制重跑」开关。
+- 新增 **一键脱敏分享导出、按人多维检索与离线历史话题索引**：总结下载支持 `?anonymize=1`（「🛡 脱敏MD / 脱敏HTML」及 MCP `anonymize`），将成员昵称确定性匿名化为 `成员A/B` 并遮蔽敏感凭据；纯内存检索新增按发言人组合筛选；基于本地 SQLite 聚合热词新增零正文落盘的离线历史话题回溯（`GET /api/stats/topics` 及 MCP 9 号工具 `search_topic_history`）。
+- 前端大列表分批分页渲染优化：排行榜、实时消息、搜索结果与资源清单统一采用 60 条分页窗口加载，消除数百人活跃大群与密集消息流的 DOM 渲染卡顿。

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import copy
 import ctypes
 import hashlib
@@ -17,6 +18,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
 from datetime import date, datetime, time as dt_time
 from http.cookies import SimpleCookie
@@ -32,6 +34,7 @@ except ImportError:  # pragma: no cover
         pass
 from core.ai_client import APIClientCancelledError, APIClientError, CompatibleAIClient
 from core.autostart import autostart_status, set_autostart
+from core.mcp_server import handle_mcp_payload, handle_mcp_request
 from core.notifications import notify
 from core.reporter import ReportGenerator
 from core.secure_settings import SettingsStore
@@ -41,11 +44,16 @@ from core.summarizer import (
     SUMMARY_TEMPLATES,
     SummaryCancelledError,
     _strip_reasoning_blocks,
+    anonymize_summary,
     ask_group_messages,
     combine_group_summaries,
+    compute_summary_fingerprint,
+    extract_shared_resources,
     filter_messages_by_keyword,
+    filter_noise_messages,
     list_summary_templates,
     parse_pasted_chat_text,
+    resolve_template_meta,
     summarize_messages,
     summary_to_html,
     summary_to_markdown,
@@ -128,6 +136,67 @@ def _match_watch_keywords(sender: str, content: str, keywords: List[str]) -> Lis
         return []
     haystack = f"{sender or ''}\n{content or ''}".casefold()
     return [kw for kw in keywords if kw and kw.casefold() in haystack]
+
+
+_LOCAL_LLM_PROBES = (
+    ("Ollama (本机)", "http://127.0.0.1:11434/v1"),
+    ("LM Studio (本机)", "http://127.0.0.1:1234/v1"),
+    ("vLLM / LocalAI (本机)", "http://127.0.0.1:8000/v1"),
+)
+
+
+def discover_local_llms(timeout: float = 1.2) -> List[Dict[str, Any]]:
+    """Fast loopback probe for locally running OpenAI-compatible LLM servers (Ollama/LM Studio/vLLM)."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _probe(entry: tuple[str, str]) -> Optional[Dict[str, Any]]:
+        name, base_url = entry
+        req = urllib.request.Request(
+            f"{base_url}/models",
+            method="GET",
+            headers={"Accept": "application/json", "User-Agent": f"WeChatAISummary/{APP_VERSION}"},
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read(262_144).decode("utf-8", errors="replace")
+            parsed = json.loads(raw)
+            raw_models = parsed.get("data") if isinstance(parsed, dict) else []
+            models = [
+                str(m.get("id")).strip()
+                for m in (raw_models if isinstance(raw_models, list) else [])
+                if isinstance(m, dict) and str(m.get("id") or "").strip()
+            ]
+            if not models and ":11434/" in base_url:
+                raise ValueError("fallback to ollama /api/tags")
+            return {"name": name, "base_url": base_url, "models": models[:50]}
+        except Exception:
+            if ":11434/" in base_url:
+                try:
+                    tag_req = urllib.request.Request(
+                        "http://127.0.0.1:11434/api/tags",
+                        method="GET",
+                        headers={"Accept": "application/json", "User-Agent": f"WeChatAISummary/{APP_VERSION}"},
+                    )
+                    with opener.open(tag_req, timeout=timeout) as resp:
+                        raw = resp.read(262_144).decode("utf-8", errors="replace")
+                    parsed = json.loads(raw)
+                    raw_models = parsed.get("models") if isinstance(parsed, dict) else []
+                    models = [
+                        str(m.get("name")).strip()
+                        for m in (raw_models if isinstance(raw_models, list) else [])
+                        if isinstance(m, dict) and str(m.get("name") or "").strip()
+                    ]
+                    return {"name": name, "base_url": base_url, "models": models[:50]}
+                except Exception:
+                    return None
+            return None
+
+    found: List[Dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(_LOCAL_LLM_PROBES)) as pool:
+        for res in pool.map(_probe, _LOCAL_LLM_PROBES):
+            if res is not None:
+                found.append(res)
+    return found
 
 
 def _parse_host_header(host_header: str) -> tuple[str, Optional[int]]:
@@ -295,6 +364,12 @@ class GUIStateManager:
             self._summary_job_lock = threading.RLock()
         if not hasattr(self, "_current_summary_job_id"):
             self._current_summary_job_id = ""
+        if not hasattr(self, "_chunk_checkpoint_cache"):
+            self._chunk_checkpoint_cache: Dict[str, Dict] = {}
+        if not hasattr(self, "_chunk_checkpoint_lock"):
+            self._chunk_checkpoint_lock = threading.Lock()
+        if not hasattr(self, "_summary_dedup_cache"):
+            self._summary_dedup_cache: Dict[str, Dict[str, Any]] = {}
 
     def get_summary_job(self, job_id: str) -> Optional[Dict[str, Any]]:
         self._ensure_summary_job_state()
@@ -516,9 +591,18 @@ class GUIStateManager:
             self._conn_generation = conn_gen
             self._connecting = True
         try:
+            settings_obj = getattr(self, "settings", None)
+            inc_priv = bool(
+                settings_obj.get("include_private_chats", False)
+                if settings_obj is not None and callable(getattr(settings_obj, "get", None))
+                else False
+            )
             with self._db_lock:
                 info = self.reader.connect(account)
-                groups = self.reader.groups()
+                try:
+                    groups = self.reader.groups(include_private=inc_priv)
+                except TypeError:
+                    groups = self.reader.groups()
             if not groups:
                 raise RuntimeError(
                     "已读取账号数据库，但没有找到群聊。请确认微信中至少有一个群聊；"
@@ -875,6 +959,131 @@ class GUIStateManager:
                 live_job.setdefault("results", {})["__combined__"] = entry
         return {"success": True, "group_id": "__combined__", "result": copy.deepcopy(entry)}
 
+    def retry_summary_group(self, job_id: str, group_id: str) -> Dict[str, Any]:
+        """Retry one failed group inside an existing completed/failed summary job without re-running succeeded groups."""
+        gid = str(group_id or "").strip()
+        if not gid or gid in {"_global", "__combined__", "__paste__"}:
+            raise ValueError("不支持针对该条目单独重试")
+        job = self.get_summary_job(job_id)
+        if not job:
+            raise ValueError("未找到对应的总结任务")
+        if job.get("status") in {"queued", "running", "cancelling"}:
+            raise ValueError("当前任务仍在运行中，请等待结束后再重试失败群")
+        if not self.reader.connected:
+            raise RuntimeError("请先连接微信账号")
+        start_raw = str(job.get("start") or "").strip()
+        end_raw = str(job.get("end") or "").strip()
+        if not start_raw or not end_raw:
+            raise ValueError("该历史任务缺少起止时间信息，请重新发起总结")
+        start_dt = _parse_datetime(start_raw, "开始时间")
+        end_dt = _parse_datetime(end_raw, "结束时间")
+        group = self._group(gid)
+        provider_id = str(job.get("provider_id") or self.settings.get("active_provider_id", "") or "").strip()
+        client = self._client(provider_id, require_model=True)
+        custom_tpls = self._custom_templates()
+        valid_tpl_ids = self._valid_template_ids()
+        tpl_id = str(job.get("template_id") or self.settings.get("summary_template", "general") or "general").strip().lower()
+        if tpl_id == "auto":
+            gt = self.settings.get("group_templates", {}) or {}
+            bound = str(gt.get(gid) or "").strip().lower()
+            fallback = str(self.settings.get("summary_template", "general") or "general").strip().lower()
+            tpl_id = bound if bound in valid_tpl_ids else (fallback if fallback in valid_tpl_ids else "general")
+        elif tpl_id not in valid_tpl_ids:
+            tpl_id = "general"
+
+        with self._db_lock:
+            if not self.reader.connected:
+                raise RuntimeError("微信数据库已断开，请重新连接")
+            messages = self.reader.read_range(gid, group["name"], start_dt, end_dt)
+        try:
+            engine = getattr(self, "engine", None)
+            if engine is not None:
+                messages = [m for m in messages if not engine.is_system_message(m.content, m.msg_type)]
+            messages = self._apply_noise_filters(messages)
+            self._ensure_summary_job_state()
+            result = summarize_messages(
+                client,
+                group["name"],
+                start_dt,
+                end_dt,
+                messages,
+                template_id=tpl_id,
+                custom_prompt=str(job.get("custom_prompt") or ""),
+                keyword=str(job.get("keyword") or ""),
+                recent_limit=job.get("recent_limit"),
+                redact_pii=bool(job.get("redact_pii", False)),
+                self_names=self._self_names_for_group(gid),
+                custom_templates=custom_tpls,
+                chunk_cache=self._chunk_checkpoint_cache,
+                chunk_cache_lock=self._chunk_checkpoint_lock,
+            )
+        finally:
+            messages.clear()
+
+        entry = {
+            "summary": result,
+            "markdown": summary_to_markdown(result),
+            "wechat_text": summary_to_wechat_text(result),
+        }
+        with self._summary_job_lock:
+            live_job = self.summary_jobs.get(job_id)
+            if live_job is not None:
+                live_job.setdefault("results", {})[gid] = entry
+                if isinstance(live_job.get("errors"), dict):
+                    live_job["errors"].pop(gid, None)
+                live_job["status"] = "completed"
+                live_job["message"] = "单群重试完成"
+                updated_snapshot = copy.deepcopy(live_job)
+            else:
+                updated_snapshot = copy.deepcopy(job)
+        storage = getattr(self, "storage", None)
+        if storage is not None:
+            storage.set_meta(f"last_manual_summary_end:{gid}", end_dt.isoformat())
+        return {"success": True, "group_id": gid, "job": updated_snapshot}
+
+    def extract_resources(
+        self,
+        group_ids: List[str],
+        start: datetime,
+        end: datetime,
+        *,
+        resource_type: str = "all",
+        limit: int = 200,
+        redact_pii: bool = False,
+    ) -> Dict[str, Any]:
+        """Pure-memory zero-LLM resource net extracting shared URLs, files, mini-programs & notices."""
+        if end <= start:
+            raise ValueError("结束时间必须晚于开始时间")
+        clean_gids = list(dict.fromkeys(str(gid).strip() for gid in (group_ids or []) if str(gid or "").strip()))
+        if not clean_gids:
+            raise ValueError("请至少选择一个会话")
+        if not self.reader.connected:
+            raise RuntimeError("请先连接微信账号")
+        collected: List[Any] = []
+        engine = getattr(self, "engine", None)
+        try:
+            for gid in clean_gids:
+                group = self._group(gid)
+                with self._db_lock:
+                    if not self.reader.connected:
+                        raise RuntimeError("微信数据库已断开，请重新连接")
+                    msgs = self.reader.read_range(gid, group["name"], start, end)
+                if engine is not None:
+                    msgs = [m for m in msgs if not engine.is_system_message(m.content, m.msg_type)]
+                msgs = self._apply_noise_filters(msgs)
+                collected.extend(msgs)
+            res = extract_shared_resources(
+                collected,
+                resource_type=resource_type,
+                redact_pii=bool(redact_pii),
+                limit=limit,
+            )
+            res["success"] = True
+            res["scanned_messages"] = len(collected)
+            return res
+        finally:
+            collected.clear()
+
     def _self_names_for_group(self, group_id: str) -> List[str]:
         names: List[str] = []
         reader = getattr(self, "reader", None)
@@ -907,12 +1116,14 @@ class GUIStateManager:
         self._ensure_summary_job_state()
         client = self._client(provider_id, require_model=True)
         settings = getattr(self, "settings", None)
+        custom_tpls = self._custom_templates()
+        valid_tpl_ids = self._valid_template_ids()
         raw_tpl = str(
             template_id
             or (settings.get("summary_template", "general") if settings and callable(getattr(settings, "get", None)) else "general")
             or "general"
         ).strip().lower()
-        effective_template = raw_tpl if raw_tpl in SUMMARY_TEMPLATES else "general"
+        effective_template = raw_tpl if raw_tpl in valid_tpl_ids else "general"
         effective_redact = (
             bool(redact_pii)
             if redact_pii is not None
@@ -934,6 +1145,7 @@ class GUIStateManager:
                 template_id=effective_template,
                 custom_prompt=str(custom_prompt or "").strip()[:1000],
                 redact_pii=effective_redact,
+                custom_templates=custom_tpls,
             )
         finally:
             messages.clear()
@@ -1087,6 +1299,7 @@ class GUIStateManager:
             if self.reader.connected:
                 messages = self.reader.read_range(group_id, group["name"], start, end)
                 try:
+                    messages = self._apply_noise_filters(messages)
                     summary = self.engine.compute_daily_summary(messages, group["name"], day)
                     self.storage.replace_daily_summary(group_id, summary)
                     valid_msgs = [
@@ -1095,6 +1308,8 @@ class GUIStateManager:
                     ]
                     hot_words = extract_hot_words(valid_msgs, top_n=12)
                     interactions = extract_interactions(valid_msgs, top_n=8)
+                    if hot_words and hasattr(self.storage, "replace_daily_topics"):
+                        self.storage.replace_daily_topics(group_id, day, hot_words)
                 finally:
                     messages.clear()
         if summary is None:
@@ -1120,6 +1335,68 @@ class GUIStateManager:
             else ""
         )
         return payload
+
+    def period_stats(self, group_id: str, days: int = 7) -> Dict[str, Any]:
+        """Return multi-day cumulative aggregate leaderboard (e.g. 7-day weekly / 30-day monthly)."""
+        group = self._group(group_id)
+        cap = max(2, min(int(days or 7), 90))
+        # Ensure today's cache is fresh when WeChat is connected so weekly/monthly boards include live activity.
+        if getattr(self.reader, "connected", False):
+            try:
+                self.refresh_stats(group_id, date.today().isoformat())
+            except Exception:
+                pass
+        summary, covered = self.storage.get_period_summary(
+            group_id, days=cap, fallback_group_name=group["name"],
+        )
+        if summary is None:
+            return {
+                "group_name": group["name"], "date": f"近 {cap} 天", "days_covered": 0,
+                "total_messages": 0, "total_members": 0, "total_words": 0,
+                "peak_hour": None, "peak_hour_count": 0,
+                "leaderboard": [], "hourly_distribution": [0] * 24,
+                "hot_words": [], "interactions": [], "text_brief": "",
+            }
+        payload = _summary_json(
+            summary,
+            self.account_info.get("nickname", ""),
+            self.account_info.get("wxid", ""),
+        )
+        payload["days_covered"] = covered
+        payload["hot_words"] = []
+        payload["interactions"] = []
+        reporter = getattr(self, "reporter", None)
+        payload["text_brief"] = (
+            reporter.generate_text_brief(summary)
+            if reporter is not None and summary.total_messages > 0
+            else ""
+        )
+        return payload
+
+    def _custom_templates(self) -> List[Dict[str, Any]]:
+        settings = getattr(self, "settings", None)
+        if settings is None or not callable(getattr(settings, "get", None)):
+            return []
+        raw = settings.get("custom_templates", [])
+        return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+
+    def _valid_template_ids(self) -> set:
+        ids = set(SUMMARY_TEMPLATES.keys())
+        for item in self._custom_templates():
+            tid = str(item.get("id") or "").strip().lower()
+            if tid:
+                ids.add(tid)
+        return ids
+
+    def _apply_noise_filters(self, messages: List[Any]) -> List[Any]:
+        settings = getattr(self, "settings", None)
+        if settings is None or not callable(getattr(settings, "get", None)):
+            return messages
+        ignored_senders = settings.get("ignored_senders", []) or []
+        ignored_keywords = settings.get("ignored_keywords", []) or []
+        if not ignored_senders and not ignored_keywords:
+            return messages
+        return filter_noise_messages(messages, ignored_senders, ignored_keywords)
 
     def _client(self, provider_id: str, require_model: bool = False) -> CompatibleAIClient:
         profile = self.settings.provider_with_secret(provider_id)
@@ -1170,12 +1447,14 @@ class GUIStateManager:
         end: datetime,
         keyword: str,
         *,
+        sender: str = "",
         limit: int = 200,
     ) -> Dict[str, Any]:
-        """Search local group messages in memory without persisting message bodies."""
+        """Search local group messages in memory by keyword and/or sender without persisting message bodies."""
         clean_keyword = str(keyword or "").replace("\x00", "").strip()
-        if not clean_keyword:
-            raise ValueError("请输入搜索关键词")
+        clean_sender = str(sender or "").replace("\x00", "").strip()
+        if not clean_keyword and not clean_sender:
+            raise ValueError("请输入搜索关键词或发送人筛选条件")
         if end <= start:
             raise ValueError("结束时间必须晚于开始时间")
         group_ids = list(dict.fromkeys(str(gid).strip() for gid in (group_ids or []) if str(gid or "").strip()))
@@ -1185,6 +1464,8 @@ class GUIStateManager:
             raise RuntimeError("请先连接微信账号")
         cap = max(1, min(int(limit or 200), 300))
         matched_rows: List[Dict[str, Any]] = []
+        sender_counts: Dict[str, int] = {}
+        sender_needle = clean_sender.casefold()
         self_wxid = str(self.account_info.get("wxid") or "").strip()
         engine = getattr(self, "engine", None)
         for gid in group_ids:
@@ -1199,14 +1480,22 @@ class GUIStateManager:
                         m for m in messages
                         if not engine.is_system_message(m.content, m.msg_type)
                     ]
-                hits = filter_messages_by_keyword(messages, clean_keyword)
+                messages = self._apply_noise_filters(messages)
+                hits = filter_messages_by_keyword(messages, clean_keyword) if clean_keyword else list(messages)
+                if sender_needle:
+                    hits = [
+                        m for m in hits
+                        if sender_needle in str(m.sender_nickname or "").casefold()
+                    ]
                 for msg in hits:
+                    nick = str(msg.sender_nickname or "未知成员")
+                    sender_counts[nick] = sender_counts.get(nick, 0) + 1
                     matched_rows.append({
                         "group_id": gid,
                         "group": group["name"],
                         "time": msg.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
                         "timestamp": msg.timestamp.isoformat(timespec="seconds"),
-                        "sender": msg.sender_nickname,
+                        "sender": nick,
                         "content": msg.content,
                         "is_self": bool(self_wxid and msg.sender_id == self_wxid),
                     })
@@ -1214,11 +1503,17 @@ class GUIStateManager:
                 messages.clear()
         matched_rows.sort(key=lambda item: item.get("timestamp", ""), reverse=True)
         total_matched = len(matched_rows)
+        top_senders = [
+            {"sender": name, "count": cnt}
+            for name, cnt in sorted(sender_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
+        ]
         return {
             "success": True,
             "keyword": clean_keyword,
+            "sender": clean_sender,
             "total_matched": total_matched,
             "truncated": total_matched > cap,
+            "senders": top_senders,
             "results": matched_rows[:cap],
         }
 
@@ -1231,8 +1526,9 @@ class GUIStateManager:
         question: str,
         *,
         redact_pii: bool = False,
+        history: Optional[List[Dict[str, str]]] = None,
     ) -> Dict[str, Any]:
-        """Interactive Q&A over selected groups in memory with verbatim quotes."""
+        """Interactive Q&A (supports multi-turn follow-up) over selected groups in memory with verbatim quotes."""
         clean_question = str(question or "").replace("\x00", "").strip()
         if not clean_question:
             raise ValueError("请输入要提问的内容")
@@ -1257,11 +1553,13 @@ class GUIStateManager:
                     msgs = self.reader.read_range(gid, group["name"], start, end)
                 if engine is not None:
                     msgs = [m for m in msgs if not engine.is_system_message(m.content, m.msg_type)]
+                msgs = self._apply_noise_filters(msgs)
                 combined.extend(msgs)
             combined.sort(key=lambda m: (m.timestamp, m.id or 0))
             scope = "、".join(group_names[:3]) + (f" 等{len(group_names)}群" if len(group_names) > 3 else "")
             result = ask_group_messages(
-                client, scope, start, end, combined, clean_question, redact_pii=bool(redact_pii),
+                client, scope, start, end, combined, clean_question,
+                redact_pii=bool(redact_pii), history=history,
             )
             return {"success": True, **result}
         finally:
@@ -1275,6 +1573,7 @@ class GUIStateManager:
         *,
         fmt: str = "md",
         keyword: str = "",
+        sender: str = "",
     ) -> tuple[str, str, str, str]:
         """Build an on-demand chat log export in memory without writing to persistent storage."""
         if end <= start:
@@ -1285,6 +1584,8 @@ class GUIStateManager:
         if not self.reader.connected:
             raise RuntimeError("请先连接微信账号")
         engine = getattr(self, "engine", None)
+        clean_sender = str(sender or "").replace("\x00", "").strip()
+        sender_needle = clean_sender.casefold()
         rows = []
         names = []
         try:
@@ -1297,8 +1598,11 @@ class GUIStateManager:
                     msgs = self.reader.read_range(gid, group["name"], start, end)
                 if engine is not None:
                     msgs = [m for m in msgs if not engine.is_system_message(m.content, m.msg_type)]
+                msgs = self._apply_noise_filters(msgs)
                 if keyword:
                     msgs = filter_messages_by_keyword(msgs, keyword)
+                if sender_needle:
+                    msgs = [m for m in msgs if sender_needle in str(m.sender_nickname or "").casefold()]
                 rows.extend(msgs)
             if not rows:
                 raise ValueError("当前条件下没有可导出的文字消息")
@@ -1313,6 +1617,7 @@ class GUIStateManager:
                     "start": start.isoformat(sep=" ", timespec="seconds"),
                     "end": end.isoformat(sep=" ", timespec="seconds"),
                     "keyword": keyword,
+                    "sender": clean_sender,
                     "count": len(rows),
                     "messages": [
                         {
@@ -1332,6 +1637,8 @@ class GUIStateManager:
                 ]
                 if keyword:
                     lines.append(f"筛选关键词：{keyword}")
+                if clean_sender:
+                    lines.append(f"筛选发言人：{clean_sender}")
                 lines.append("")
                 for m in rows:
                     prefix = f"[{m.group_name}] " if len(names) > 1 else ""
@@ -1341,7 +1648,8 @@ class GUIStateManager:
                 f"# {title} 聊天记录",
                 "",
                 f"> 时间：{start:%Y-%m-%d %H:%M:%S} 至 {end:%Y-%m-%d %H:%M:%S} · 共 {len(rows)} 条"
-                + (f" · 关键词：{keyword}" if keyword else ""),
+                + (f" · 关键词：{keyword}" if keyword else "")
+                + (f" · 发言人：{clean_sender}" if clean_sender else ""),
                 "",
             ]
             for m in rows:
@@ -1356,6 +1664,7 @@ class GUIStateManager:
         provider_id: str, automatic: bool = False,
         *, template_id: str = "", custom_prompt: str = "", keyword: str = "",
         recent_limit: Optional[int] = None, redact_pii: Optional[bool] = None,
+        force_refresh: bool = False,
     ) -> str:
         group_ids = list(dict.fromkeys(group_ids))
         if not group_ids:
@@ -1367,16 +1676,18 @@ class GUIStateManager:
             raise ValueError("已有总结任务正在运行，请等待当前任务完成")
         client = self._client(provider_id, require_model=True)
         settings = getattr(self, "settings", None)
+        custom_tpls = self._custom_templates()
+        valid_tpl_ids = self._valid_template_ids()
         raw_explicit_tpl = str(template_id or "").strip().lower()
         use_per_group_templates = (raw_explicit_tpl == "auto") or (automatic and not raw_explicit_tpl)
         saved_global_tpl = str(
             (settings.get("summary_template", "general") if settings and callable(getattr(settings, "get", None)) else "general")
             or "general"
         ).strip().lower()
-        fallback_template = saved_global_tpl if saved_global_tpl in SUMMARY_TEMPLATES else "general"
+        fallback_template = saved_global_tpl if saved_global_tpl in valid_tpl_ids else "general"
         effective_template = (
             raw_explicit_tpl
-            if raw_explicit_tpl in SUMMARY_TEMPLATES
+            if raw_explicit_tpl in valid_tpl_ids
             else fallback_template
         )
         raw_group_templates = (
@@ -1429,6 +1740,11 @@ class GUIStateManager:
                 "provider_id": provider_id,
                 "template_id": "auto" if use_per_group_templates else effective_template,
                 "keyword": clean_keyword,
+                "start": start.isoformat(timespec="seconds"),
+                "end": end.isoformat(timespec="seconds"),
+                "custom_prompt": effective_custom_prompt,
+                "recent_limit": effective_recent_limit,
+                "redact_pii": effective_redact,
                 "created_at": datetime.now().isoformat(timespec="seconds"),
                 "automatic": automatic,
             }
@@ -1518,6 +1834,7 @@ class GUIStateManager:
                             m for m in messages
                             if not engine.is_system_message(m.content, m.msg_type)
                         ]
+                    messages = self._apply_noise_filters(messages)
                     if is_cancelled():
                         mark_cancelled()
                         return
@@ -1540,25 +1857,60 @@ class GUIStateManager:
                     per_group_tpl = effective_template
                     if use_per_group_templates:
                         bound = str(group_templates.get(group_id) or "").strip().lower()
-                        if bound in SUMMARY_TEMPLATES:
+                        if bound in valid_tpl_ids:
                             per_group_tpl = bound
                     self_names = self._self_names_for_group(group_id)
-                    result = summarize_messages(
-                        client, group["name"], start, end, messages, progress,
-                        cancel_event=cancel_event,
+                    model_name = str((getattr(client, "profile", {}) or {}).get("model") or "").strip()
+                    dedup_key = compute_summary_fingerprint(
+                        group_id,
+                        start,
+                        end,
+                        messages,
                         template_id=per_group_tpl,
                         custom_prompt=effective_custom_prompt,
                         keyword=clean_keyword,
                         recent_limit=effective_recent_limit,
                         redact_pii=effective_redact,
-                        self_names=self_names,
+                        model=model_name,
                     )
-                    with self._summary_job_lock:
-                        job["results"][group_id] = {
+                    cached_entry = None
+                    if not force_refresh:
+                        with self._summary_job_lock:
+                            raw_cached = self._summary_dedup_cache.get(dedup_key)
+                            if isinstance(raw_cached, dict):
+                                cached_entry = copy.deepcopy(raw_cached)
+                    if cached_entry is not None:
+                        if isinstance(cached_entry.get("summary"), dict):
+                            cached_entry["summary"]["deduplicated"] = True
+                            cached_entry["summary"]["elapsed_seconds"] = 0.0
+                        with self._summary_job_lock:
+                            job["results"][group_id] = cached_entry
+                            job["message"] = f"【{group['name']}】命中本次会话去重缓存（0 Token）"
+                    else:
+                        result = summarize_messages(
+                            client, group["name"], start, end, messages, progress,
+                            cancel_event=cancel_event,
+                            template_id=per_group_tpl,
+                            custom_prompt=effective_custom_prompt,
+                            keyword=clean_keyword,
+                            recent_limit=effective_recent_limit,
+                            redact_pii=effective_redact,
+                            self_names=self_names,
+                            custom_templates=custom_tpls,
+                            chunk_cache=None if force_refresh else self._chunk_checkpoint_cache,
+                            chunk_cache_lock=self._chunk_checkpoint_lock,
+                        )
+                        fresh_entry = {
                             "summary": result,
                             "markdown": summary_to_markdown(result),
                             "wechat_text": summary_to_wechat_text(result),
                         }
+                        with self._summary_job_lock:
+                            job["results"][group_id] = fresh_entry
+                            self._summary_dedup_cache[dedup_key] = copy.deepcopy(fresh_entry)
+                            while len(self._summary_dedup_cache) > 64:
+                                oldest_fp = next(iter(self._summary_dedup_cache))
+                                self._summary_dedup_cache.pop(oldest_fp, None)
                     storage = getattr(self, "storage", None)
                     if storage is not None:
                         storage.set_meta(f"last_manual_summary_end:{group_id}", end.isoformat())
@@ -1663,6 +2015,16 @@ class GUIStateManager:
         if not self.settings.get("schedule_enabled", False) or not self.reader.connected:
             return
         now = now or datetime.now()
+        schedule_mode = str(self.settings.get("schedule_mode", "daily") or "daily").strip().lower()
+        if schedule_mode == "weekdays" and now.weekday() >= 5:
+            return
+        if schedule_mode == "weekly":
+            try:
+                target_wd = int(self.settings.get("schedule_weekday", 4)) % 7
+            except (TypeError, ValueError):
+                target_wd = 4
+            if now.weekday() != target_wd:
+                return
         schedule_time_str = str(self.settings.get("daily_summary_time", "23:30") or "23:30")
         try:
             sched_clock = datetime.strptime(schedule_time_str, "%H:%M").time()
@@ -1740,8 +2102,14 @@ class GUIStateManager:
                 event.set()
             self._summary_cancel_events.clear()
             self.summary_jobs.clear()
+            self._summary_dedup_cache.clear()
             self._current_summary_job_id = ""
+        with self._chunk_checkpoint_lock:
+            self._chunk_checkpoint_cache.clear()
         self.disconnect()
+        storage = getattr(self, "storage", None)
+        if storage is not None and callable(getattr(storage, "checkpoint_wal", None)):
+            storage.checkpoint_wal("PASSIVE")
         with self._lock:
             self.live_messages.clear()
             self.live_version = getattr(self, "live_version", 0) + 1
@@ -1848,6 +2216,10 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
         return True
 
     def _payload(self) -> Dict[str, Any]:
+        parsed = self._raw_json_payload()
+        return parsed if isinstance(parsed, dict) else {}
+
+    def _raw_json_payload(self) -> Any:
         raw_length = self.headers.get("Content-Length", "0")
         try:
             length = int(raw_length)
@@ -1858,8 +2230,30 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
         if length > 2_000_000:
             raise ValueError("请求内容过大")
         raw = self.rfile.read(length) if length else b"{}"
-        parsed = json.loads(raw.decode("utf-8"))
-        return parsed if isinstance(parsed, dict) else {}
+        return json.loads(raw.decode("utf-8"))
+
+    def _check_mcp_auth(self, manager: GUIStateManager, req_id: Any = None) -> Optional[Dict[str, Any]]:
+        mcp_cfg = manager.settings.mcp_config()
+        if not mcp_cfg.get("enabled"):
+            self._json(
+                {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32001, "message": "本地 MCP 服务未启用，请在看板设置中开启"}},
+                403,
+            )
+            return None
+        expected_mcp = str(mcp_cfg.get("token") or "")
+        auth_header = str(self.headers.get("Authorization") or "").strip()
+        bearer = (
+            auth_header[7:].strip()
+            if auth_header.lower().startswith("bearer ")
+            else str(self.headers.get("X-MCP-Token") or "").strip()
+        )
+        if not expected_mcp or not bearer or not hmac.compare_digest(bearer, expected_mcp):
+            self._json(
+                {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32002, "message": "无效的 MCP Bearer 令牌"}},
+                401,
+            )
+            return None
+        return mcp_cfg
 
     def _error(self, exc: Exception):
         if isinstance(exc, (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)):
@@ -1901,6 +2295,21 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/heartbeat":
                 return self._json({"status": "ok", "app_name": APP_NAME, "version": APP_VERSION})
+            if path == "/mcp":
+                if self._check_mcp_auth(manager) is None:
+                    return
+                body = json.dumps(
+                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32000, "message": "Streamable HTTP MCP server accepts POST JSON-RPC 2.0 requests"}},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                self.send_response(405)
+                self.send_header("Allow", "POST, DELETE")
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self._send_security_headers()
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if path == "/api/status":
                 return self._json(manager.status())
             if path == "/api/accounts":
@@ -1937,6 +2346,11 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                             "webhook_auto_schedule",
                             "poster_theme",
                             "selected_groups",
+                            "ignored_senders",
+                            "ignored_keywords",
+                            "custom_templates",
+                            "schedule_mode",
+                            "schedule_weekday",
                             "proxy_url",
                             "proxy_username",
                         )
@@ -1978,6 +2392,14 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 group_id = query.get("group_id", [""])[0]
                 day = query.get("date", [date.today().isoformat()])[0]
                 return self._json(manager.refresh_stats(group_id, day))
+            if path == "/api/stats/range":
+                group_id = query.get("group_id", [""])[0]
+                raw_days = query.get("days", ["7"])[0]
+                try:
+                    days = int(raw_days)
+                except ValueError:
+                    days = 7
+                return self._json(manager.period_stats(group_id, days=days))
             if path == "/api/stats/dates":
                 group_id = query.get("group_id", [""])[0]
                 return self._json({"dates": manager.storage.get_available_dates(group_id) if group_id else []})
@@ -1989,6 +2411,19 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 except ValueError:
                     days = 14
                 return self._json({"trend": manager.storage.get_group_trend(group_id, days=days) if group_id else []})
+            if path == "/api/stats/topics":
+                q = str(query.get("q", [""])[0] or "").strip()
+                group_id = str(query.get("group_id", [""])[0] or "").strip()
+                try:
+                    limit = int(query.get("limit", ["30"])[0] or 30)
+                except ValueError:
+                    limit = 30
+                rows = (
+                    manager.storage.search_topic_history(q, group_id=group_id, limit=limit)
+                    if hasattr(manager.storage, "search_topic_history")
+                    else []
+                )
+                return self._json({"success": True, "query": q, "topics": rows})
             if path == "/api/messages/export":
                 raw_gids = query.get("group_id", [])
                 group_ids = [g for item in raw_gids for g in item.split(",") if g.strip()]
@@ -1996,8 +2431,9 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 end = _parse_datetime(query.get("end", [""])[0], "结束时间")
                 fmt = str(query.get("format", ["md"])[0] or "md")
                 keyword = str(query.get("keyword", [""])[0] or "")
+                sender = str(query.get("sender", [""])[0] or "")
                 text, ext, mime, safe = manager.export_messages_text(
-                    group_ids, start, end, fmt=fmt, keyword=keyword,
+                    group_ids, start, end, fmt=fmt, keyword=keyword, sender=sender,
                 )
                 body = text.encode("utf-8")
                 self.send_response(200)
@@ -2015,7 +2451,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/summary/bookmarks":
                 return self._json({
                     "bookmarks": manager.get_summary_bookmarks(),
-                    "templates": list_summary_templates(),
+                    "templates": list_summary_templates(manager._custom_templates()),
                 })
             if path == "/api/summary/jobs":
                 return self._json({"jobs": manager.list_summary_jobs()})
@@ -2029,10 +2465,12 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 job_id = query.get("id", [""])[0]
                 group_id = query.get("group_id", [""])[0]
                 fmt = str(query.get("format", ["md"])[0] or "md").strip().lower()
+                anonymize = str(query.get("anonymize", ["0"])[0] or "").strip().lower() in {"1", "true", "yes"}
                 result = manager.get_summary_result(job_id, group_id)
                 if not result:
                     raise ValueError("未找到可导出的总结")
-                summary_meta = result.get("summary") or {}
+                raw_summary_meta = result.get("summary") or {}
+                summary_meta = anonymize_summary(raw_summary_meta) if anonymize else raw_summary_meta
                 if fmt == "html":
                     text = summary_to_html(summary_meta)
                     ext = "html"
@@ -2042,7 +2480,11 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     ext = "json"
                     mime = "application/json; charset=utf-8"
                 elif fmt == "wechat":
-                    text = result.get("wechat_text") or summary_to_wechat_text(summary_meta)
+                    text = (
+                        summary_to_wechat_text(summary_meta)
+                        if anonymize
+                        else (result.get("wechat_text") or summary_to_wechat_text(summary_meta))
+                    )
                     ext = "txt"
                     mime = "text/plain; charset=utf-8"
                 elif fmt == "obsidian":
@@ -2050,11 +2492,12 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     ext = "md"
                     mime = "text/markdown; charset=utf-8"
                 elif fmt == "txt":
-                    text = _markdown_to_plain_text(result["markdown"])
+                    md_source = summary_to_markdown(summary_meta) if anonymize else result["markdown"]
+                    text = _markdown_to_plain_text(md_source)
                     ext = "txt"
                     mime = "text/plain; charset=utf-8"
                 else:
-                    text = result["markdown"]
+                    text = summary_to_markdown(summary_meta) if anonymize else result["markdown"]
                     ext = "md"
                     mime = "text/markdown; charset=utf-8"
                 body = text.encode("utf-8")
@@ -2062,7 +2505,12 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 start_part = str(summary_meta.get("start") or "")[:10]
                 end_part = str(summary_meta.get("end") or "")[:10]
                 date_part = f"_{start_part}_{end_part}" if start_part and end_part else ""
-                safe = f"{group_part}{date_part}_总结.{ext}" if summary_meta.get("group_name") else f"群聊总结.{ext}"
+                anon_tag = "_脱敏分享" if anonymize else ""
+                safe = (
+                    f"{group_part}{date_part}{anon_tag}_总结.{ext}"
+                    if summary_meta.get("group_name")
+                    else f"群聊总结{anon_tag}.{ext}"
+                )
                 self.send_response(200)
                 self.send_header("Content-Type", mime)
                 self.send_header(
@@ -2112,6 +2560,24 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._error(exc)
 
+    def do_DELETE(self):
+        path = urllib.parse.urlparse(self.path).path
+        if not self._validate_request_security(path=path, is_mutation=True):
+            return
+        manager = self._state
+        try:
+            if path == "/mcp":
+                if self._check_mcp_auth(manager) is None:
+                    return
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self._send_security_headers()
+                self.end_headers()
+                return
+            self.send_error(404)
+        except Exception as exc:
+            self._error(exc)
+
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
         if not self._validate_request_security(path=path, is_mutation=True):
@@ -2119,6 +2585,20 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
 
         manager = self._state
         try:
+            if path == "/mcp":
+                raw_payload = self._raw_json_payload()
+                req_id = raw_payload.get("id") if isinstance(raw_payload, dict) else None
+                mcp_cfg = self._check_mcp_auth(manager, req_id=req_id)
+                if mcp_cfg is None:
+                    return
+                rpc_resp = handle_mcp_payload(manager, raw_payload, redact_pii=bool(mcp_cfg.get("redact_pii", True)))
+                if rpc_resp is None:
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self._send_security_headers()
+                    self.end_headers()
+                    return
+                return self._json(rpc_resp, 200)
             payload = self._payload()
             if path == "/api/wechat/connect":
                 return self._json(manager.connect(str(payload.get("account") or "")))
@@ -2141,10 +2621,60 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("群聊列表格式无效")
                 manager.select_groups([item for item in (raw_groups or []) if isinstance(item, dict)])
                 return self._json({"success": True})
+            if path == "/api/settings/chat-scope":
+                inc_priv = bool(payload.get("include_private_chats", False))
+                manager.settings.set("include_private_chats", inc_priv)
+                groups_list = []
+                if getattr(manager.reader, "connected", False):
+                    with manager._db_lock:
+                        try:
+                            refreshed = manager.reader.groups(include_private=inc_priv)
+                        except TypeError:
+                            refreshed = manager.reader.groups()
+                    with manager._lock:
+                        manager.groups = {item["id"]: item for item in refreshed}
+                        groups_list = list(manager.groups.values())
+                return self._json({"success": True, "include_private_chats": inc_priv, "groups": groups_list})
+            if path == "/api/providers/discover-local":
+                return self._json({"success": True, "discovered": discover_local_llms()})
+            if path == "/api/mcp/save":
+                saved = manager.settings.set_mcp(
+                    enabled=payload.get("enabled") if "enabled" in payload else None,
+                    redact_pii=payload.get("redact_pii") if "redact_pii" in payload else None,
+                    rotate_token=bool(payload.get("rotate_token", False)),
+                )
+                return self._json({"success": True, **saved})
+            if path == "/api/mcp/config":
+                cfg = manager.settings.mcp_config()
+                if not cfg.get("token"):
+                    manager.settings.set_mcp(rotate_token=True)
+                    cfg = manager.settings.mcp_config()
+                endpoint = f"http://127.0.0.1:{self._server_port}/mcp"
+                client_json = {
+                    "mcpServers": {
+                        "wechat-ai-summary": {
+                            "url": endpoint,
+                            "headers": {
+                                "Authorization": f"Bearer {cfg['token']}"
+                            },
+                        }
+                    }
+                }
+                return self._json({
+                    "success": True,
+                    "enabled": bool(cfg.get("enabled")),
+                    "endpoint": endpoint,
+                    "config_json": json.dumps(client_json, ensure_ascii=False, indent=2),
+                })
             if path == "/api/monitor/start":
                 return self._json(manager.start_monitoring())
             if path == "/api/monitor/stop":
                 return self._json(manager.stop_monitoring())
+            if path == "/api/messages/live/clear":
+                with manager._lock:
+                    manager.live_messages.clear()
+                    manager.live_version = getattr(manager, "live_version", 0) + 1
+                return self._json({"success": True})
             if path == "/api/providers/save":
                 provider = manager.settings.upsert_provider(payload)
                 if not manager.settings.get("active_provider_id"):
@@ -2212,6 +2742,10 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 provider_id = str(payload.get("provider_id") or "").strip()
                 custom_prompt = str(payload.get("custom_prompt") or "").strip()[:800]
                 return self._json(manager.combine_summary_job(job_id, provider_id=provider_id, custom_prompt=custom_prompt))
+            if path == "/api/summary/retry-group":
+                job_id = str(payload.get("id") or payload.get("job_id") or "").strip()
+                group_id = str(payload.get("group_id") or "").strip()
+                return self._json(manager.retry_summary_group(job_id, group_id))
             if path == "/api/summary/text":
                 raw_text = str(payload.get("text") or "")
                 title = str(payload.get("title") or "粘贴文本")
@@ -2271,9 +2805,44 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     updates["daily_summary_time"] = val_t
                 if "schedule_enabled" in raw_settings:
                     updates["schedule_enabled"] = bool(raw_settings["schedule_enabled"])
+                if "schedule_mode" in raw_settings:
+                    sm = str(raw_settings.get("schedule_mode") or "daily").strip().lower()
+                    if sm in {"daily", "weekdays", "weekly"}:
+                        updates["schedule_mode"] = sm
+                if "schedule_weekday" in raw_settings:
+                    try:
+                        updates["schedule_weekday"] = int(raw_settings["schedule_weekday"]) % 7
+                    except (TypeError, ValueError):
+                        pass
+                if "ignored_senders" in raw_settings:
+                    updates["ignored_senders"] = _parse_watch_keywords(raw_settings.get("ignored_senders"))
+                if "ignored_keywords" in raw_settings:
+                    updates["ignored_keywords"] = _parse_watch_keywords(raw_settings.get("ignored_keywords"))
+                imported_custom_tpls: Optional[List[Dict[str, str]]] = None
+                if isinstance(raw_settings.get("custom_templates"), list):
+                    cleaned_tpls: List[Dict[str, str]] = []
+                    seen_tids = set()
+                    for item in raw_settings["custom_templates"][:20]:
+                        if not isinstance(item, dict):
+                            continue
+                        tid = str(item.get("id") or "").strip().lower()
+                        name = str(item.get("name") or "").replace("\x00", "").strip()[:30]
+                        instr = str(item.get("instruction") or "").replace("\x00", "").strip()[:1000]
+                        if not tid or not tid.startswith("custom_") or tid in seen_tids or not name or not instr:
+                            continue
+                        seen_tids.add(tid)
+                        desc = str(item.get("description") or instr[:48]).replace("\x00", "").strip()[:80]
+                        cleaned_tpls.append({"id": tid, "name": name, "description": desc, "instruction": instr})
+                    updates["custom_templates"] = cleaned_tpls
+                    imported_custom_tpls = cleaned_tpls
+                valid_tpl_ids = set(SUMMARY_TEMPLATES.keys())
+                for item in (imported_custom_tpls if imported_custom_tpls is not None else manager._custom_templates()):
+                    tid = str(item.get("id") or "").strip().lower()
+                    if tid:
+                        valid_tpl_ids.add(tid)
                 if "summary_template" in raw_settings:
                     tpl = str(raw_settings.get("summary_template") or "general").strip().lower()
-                    if tpl in SUMMARY_TEMPLATES:
+                    if tpl in valid_tpl_ids:
                         updates["summary_template"] = tpl
                 if "custom_prompt" in raw_settings:
                     updates["custom_prompt"] = str(raw_settings.get("custom_prompt") or "").replace("\x00", "").strip()[:1000]
@@ -2283,7 +2852,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     updates["group_templates"] = {
                         str(k).strip(): str(v).strip().lower()
                         for k, v in raw_settings["group_templates"].items()
-                        if str(k).strip() and str(v).strip().lower() in SUMMARY_TEMPLATES
+                        if str(k).strip() and str(v).strip().lower() in valid_tpl_ids
                     }
                 if "watch_keywords" in raw_settings:
                     updates["watch_keywords"] = _parse_watch_keywords(raw_settings.get("watch_keywords"))
@@ -2359,6 +2928,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 if not isinstance(raw_map, dict):
                     raise ValueError("分群模板配置格式无效")
                 merged_map = dict(manager.settings.get("group_templates", {}) or {})
+                valid_tpl_ids = manager._valid_template_ids()
                 for raw_gid, raw_tpl in raw_map.items():
                     gid = str(raw_gid or "").strip()
                     if not gid:
@@ -2366,12 +2936,70 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     tpl = str(raw_tpl or "").strip().lower()
                     if not tpl or tpl == "auto":
                         merged_map.pop(gid, None)
-                    elif tpl in SUMMARY_TEMPLATES:
+                    elif tpl in valid_tpl_ids:
                         merged_map[gid] = tpl
                     else:
                         raise ValueError(f"不支持的总结模板：{tpl}")
                 manager.settings.set("group_templates", merged_map)
                 return self._json({"success": True, "group_templates": merged_map})
+            if path == "/api/settings/filters":
+                senders = _parse_watch_keywords(payload.get("ignored_senders", ""))
+                keywords = _parse_watch_keywords(payload.get("ignored_keywords", ""))
+                manager.settings.update({
+                    "ignored_senders": senders,
+                    "ignored_keywords": keywords,
+                })
+                return self._json({
+                    "success": True,
+                    "ignored_senders": senders,
+                    "ignored_keywords": keywords,
+                })
+            if path == "/api/templates/save":
+                name = str(payload.get("name") or "").replace("\x00", "").strip()[:30]
+                instruction = str(payload.get("instruction") or "").replace("\x00", "").strip()[:1000]
+                if not name:
+                    raise ValueError("请输入自定义模板名称")
+                if not instruction:
+                    raise ValueError("请输入自定义模板指令内容")
+                desc = str(payload.get("description") or instruction[:48]).replace("\x00", "").strip()[:80]
+                raw_id = str(payload.get("id") or "").strip().lower()
+                tid = raw_id if raw_id and raw_id.startswith("custom_") else f"custom_{uuid.uuid4().hex[:8]}"
+                existing = list(manager._custom_templates())
+                updated_item = {"id": tid, "name": name, "description": desc, "instruction": instruction}
+                for idx, item in enumerate(existing):
+                    if str(item.get("id") or "").strip().lower() == tid:
+                        existing[idx] = updated_item
+                        break
+                else:
+                    if len(existing) >= 20:
+                        raise ValueError("最多支持保存 20 个自定义模板")
+                    existing.append(updated_item)
+                manager.settings.set("custom_templates", existing)
+                return self._json({
+                    "success": True,
+                    "template": updated_item,
+                    "templates": list_summary_templates(existing),
+                })
+            if path == "/api/templates/delete":
+                tid = str(payload.get("id") or "").strip().lower()
+                if not tid or tid in SUMMARY_TEMPLATES:
+                    raise ValueError("内置模板不可删除")
+                existing = [
+                    item for item in manager._custom_templates()
+                    if str(item.get("id") or "").strip().lower() != tid
+                ]
+                updates: Dict[str, Any] = {"custom_templates": existing}
+                if str(manager.settings.get("summary_template") or "").strip().lower() == tid:
+                    updates["summary_template"] = "general"
+                gt = dict(manager.settings.get("group_templates", {}) or {})
+                cleaned_gt = {k: v for k, v in gt.items() if str(v).strip().lower() != tid}
+                if cleaned_gt != gt:
+                    updates["group_templates"] = cleaned_gt
+                manager.settings.update(updates)
+                return self._json({
+                    "success": True,
+                    "templates": list_summary_templates(existing),
+                })
             if path == "/api/update/check":
                 return self._json(manager.updater.check())
             if path == "/api/update/stage":
@@ -2392,11 +3020,33 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("群聊列表格式无效")
                 group_ids = [str(gid).strip() for gid in (raw_group_ids or []) if str(gid or "").strip()]
                 keyword = str(payload.get("keyword") or "")
+                sender = str(payload.get("sender") or "")
                 try:
                     limit = int(payload.get("limit") or 200)
                 except (TypeError, ValueError):
                     limit = 200
-                return self._json(manager.search_messages(group_ids, start, end, keyword, limit=limit))
+                return self._json(
+                    manager.search_messages(group_ids, start, end, keyword, sender=sender, limit=limit)
+                )
+            if path == "/api/messages/resources":
+                start = _parse_datetime(payload.get("start"), "开始时间")
+                end = _parse_datetime(payload.get("end"), "结束时间")
+                raw_group_ids = payload.get("group_ids")
+                if raw_group_ids is not None and not isinstance(raw_group_ids, list):
+                    raise ValueError("群聊列表格式无效")
+                group_ids = [str(gid).strip() for gid in (raw_group_ids or []) if str(gid or "").strip()]
+                resource_type = str(payload.get("resource_type") or "all").strip().lower()
+                try:
+                    limit = int(payload.get("limit") or 200)
+                except (TypeError, ValueError):
+                    limit = 200
+                redact_pii = bool(payload.get("redact_pii", False))
+                return self._json(
+                    manager.extract_resources(
+                        group_ids, start, end,
+                        resource_type=resource_type, limit=limit, redact_pii=redact_pii,
+                    )
+                )
             if path == "/api/chat/ask":
                 start = _parse_datetime(payload.get("start"), "开始时间")
                 end = _parse_datetime(payload.get("end"), "结束时间")
@@ -2407,8 +3057,13 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 provider_id = str(payload.get("provider_id") or "")
                 question = str(payload.get("question") or "")
                 redact_pii = bool(payload.get("redact_pii", manager.settings.get("redact_pii", False)))
+                raw_history = payload.get("history")
+                history = raw_history if isinstance(raw_history, list) else None
                 return self._json(
-                    manager.ask_messages(group_ids, start, end, provider_id, question, redact_pii=redact_pii)
+                    manager.ask_messages(
+                        group_ids, start, end, provider_id, question,
+                        redact_pii=redact_pii, history=history,
+                    )
                 )
             if path == "/api/summary/run":
                 start = _parse_datetime(payload.get("start"), "开始时间")
@@ -2437,6 +3092,8 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     kwargs["recent_limit"] = recent_limit
                 if redact_pii is not None:
                     kwargs["redact_pii"] = redact_pii
+                if bool(payload.get("force_refresh", False)):
+                    kwargs["force_refresh"] = True
                 job_id = manager.start_summary_job(
                     group_ids, start, end,
                     provider_id, **kwargs,
@@ -2446,7 +3103,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     known = {item.get("id") for item in manager.settings.list_providers()}
                     if provider_id in known:
                         updates["active_provider_id"] = provider_id
-                if template_id and template_id in SUMMARY_TEMPLATES and manager.settings.get("summary_template") != template_id:
+                if template_id and template_id in manager._valid_template_ids() and manager.settings.get("summary_template") != template_id:
                     updates["summary_template"] = template_id
                 if "custom_prompt" in payload and manager.settings.get("custom_prompt", "") != custom_prompt:
                     updates["custom_prompt"] = custom_prompt
@@ -2482,9 +3139,18 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                         else:
                             _parse_datetime(dt_text, "首次回溯时间")
                             merged_backfill[gid] = dt_text
+                schedule_mode = str(payload.get("schedule_mode") or manager.settings.get("schedule_mode", "daily") or "daily").strip().lower()
+                if schedule_mode not in {"daily", "weekdays", "weekly"}:
+                    raise ValueError("不支持的定时频率模式")
+                try:
+                    schedule_weekday = int(payload.get("schedule_weekday", manager.settings.get("schedule_weekday", 4))) % 7
+                except (TypeError, ValueError):
+                    schedule_weekday = 4
                 manager.settings.update({
                     "daily_summary_time": value,
                     "schedule_enabled": bool(payload.get("enabled")),
+                    "schedule_mode": schedule_mode,
+                    "schedule_weekday": schedule_weekday,
                     "active_provider_id": str(payload.get("provider_id") or ""),
                     "first_backfill": merged_backfill,
                 })

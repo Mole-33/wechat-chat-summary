@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import concurrent.futures
+import copy
+import hashlib
 import html
 import json
 import re
@@ -29,6 +31,14 @@ _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.S | re.I)
 _CN_MOBILE_RE = re.compile(r"(?<!\d)(1[3-9]\d)\d{4}(\d{4})(?!\d)")
 _EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
 _ID_CARD_RE = re.compile(r"(?<!\d)(\d{4})\d{10,13}(\d{3}[\dXx])(?!\d)")
+_SECRET_TOKEN_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b")
+_BANK_CARD_RE = re.compile(r"(?<!\d)(\d{4})\d{8,11}(\d{4})(?!\d)")
+_URL_EXTRACT_RE = re.compile(r"https?://[^\s<>\"'\]）】》]+", re.I)
+_RICH_FILE_RE = re.compile(r"^\[文件\]\s+(.+)$")
+_RICH_MINIPROG_RE = re.compile(r"^\[小程序\]\s+(.+)$")
+_RICH_NOTICE_RE = re.compile(r"^\[群公告\]\s+(.+)$", re.S)
+_RICH_FORWARD_RE = re.compile(r"^\[转发聊天记录\]\s+(.+)$")
+_RICH_LINK_RE = re.compile(r"^\[链接\]\s+(.+?)\s+\((https?://[^)\s]+)\)$", re.I)
 _ASK_TOKEN_RE = re.compile(r"[A-Za-z0-9_.\-]{2,}|[\u4e00-\u9fff]{2,}")
 
 
@@ -85,21 +95,64 @@ SUMMARY_TEMPLATES: Dict[str, Dict[str, str]] = {
 }
 
 
-def list_summary_templates() -> List[Dict[str, str]]:
-    """Return UI-safe metadata for built-in summary scenario templates."""
-    return [
+def list_summary_templates(custom_templates: Optional[Iterable[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+    """Return UI-safe metadata for built-in and user-saved custom summary scenario templates."""
+    items: List[Dict[str, Any]] = [
         {
             "id": item["id"],
             "name": item["name"],
             "description": item["description"],
+            "is_custom": False,
         }
         for item in SUMMARY_TEMPLATES.values()
     ]
+    for tpl in (custom_templates or []):
+        if not isinstance(tpl, dict):
+            continue
+        tid = str(tpl.get("id") or "").strip()
+        name = str(tpl.get("name") or "").strip()
+        instr = str(tpl.get("instruction") or "").strip()
+        if tid and name and instr and tid not in SUMMARY_TEMPLATES:
+            items.append({
+                "id": tid,
+                "name": name,
+                "description": str(tpl.get("description") or instr[:48]).strip(),
+                "instruction": instr,
+                "is_custom": True,
+            })
+    return items
 
 
-def build_system_prompt(template_id: str = "general", custom_prompt: str = "") -> str:
+def resolve_template_meta(
+    template_id: str,
+    custom_templates: Optional[Iterable[Dict[str, Any]]] = None,
+) -> Dict[str, str]:
+    """Resolve a built-in or user-saved custom template definition cleanly."""
+    clean_id = str(template_id or "general").strip().lower()
+    if clean_id in SUMMARY_TEMPLATES:
+        return SUMMARY_TEMPLATES[clean_id]
+    for tpl in (custom_templates or []):
+        if isinstance(tpl, dict) and str(tpl.get("id") or "").strip().lower() == clean_id:
+            name = str(tpl.get("name") or "自定义模板").strip()
+            instr = str(tpl.get("instruction") or "").strip()
+            if instr:
+                return {
+                    "id": clean_id,
+                    "name": name,
+                    "description": str(tpl.get("description") or "").strip(),
+                    "instruction": instr,
+                }
+    return SUMMARY_TEMPLATES["general"]
+
+
+def build_system_prompt(
+    template_id: str = "general",
+    custom_prompt: str = "",
+    *,
+    custom_templates: Optional[Iterable[Dict[str, Any]]] = None,
+) -> str:
     """Compose the system prompt with scenario guidance and optional custom instructions."""
-    tpl = SUMMARY_TEMPLATES.get(str(template_id or "general").strip().lower(), SUMMARY_TEMPLATES["general"])
+    tpl = resolve_template_meta(template_id, custom_templates)
     parts = [SYSTEM_PROMPT, f"场景侧重（{tpl['name']}）：{tpl['instruction']}"]
     cleaned_custom = str(custom_prompt or "").replace("\x00", "").strip()[:1000]
     if cleaned_custom:
@@ -133,13 +186,83 @@ def estimate_tokens(text: str) -> int:
 
 
 def redact_sensitive_text(text: str) -> str:
-    """Mask mobile numbers, emails, and long ID/card digits before sending text to cloud AI."""
+    """Mask API keys, mobile numbers, emails, ID cards, and bank card digits before cloud AI calls."""
     if not text:
         return ""
-    masked = _ID_CARD_RE.sub(r"\1**********\2", text)
+    masked = _SECRET_TOKEN_RE.sub("[已脱敏密钥]", text)
+    masked = _ID_CARD_RE.sub(r"\1**********\2", masked)
+    masked = _BANK_CARD_RE.sub(r"\1********\2", masked)
     masked = _CN_MOBILE_RE.sub(r"\1****\2", masked)
     masked = _EMAIL_RE.sub(r"\1***\2", masked)
     return masked
+
+
+def _member_alias(index: int) -> str:
+    if index < 26:
+        return f"成员{chr(ord('A') + index)}"
+    return f"成员{index + 1}"
+
+
+def anonymize_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a deep-copied shareable summary with member nicknames pseudonymized and PII/secrets masked."""
+    data = copy.deepcopy(summary) if isinstance(summary, dict) else {}
+    ignored_names = {"", "未知", "未明确", "群友", "所有人", "大家", "系统"}
+    alias_map: Dict[str, str] = {}
+
+    def register(raw_name: object) -> None:
+        name = str(raw_name or "").strip()
+        if not name or name in ignored_names or len(name) > 40:
+            return
+        if name not in alias_map:
+            alias_map[name] = _member_alias(len(alias_map))
+
+    # First pass: collect real member names deterministically across structured fields.
+    for key in ("active_members",):
+        for item in data.get(key) or []:
+            if isinstance(item, dict):
+                register(item.get("name"))
+    for key in ("action_items",):
+        for item in data.get(key) or []:
+            if isinstance(item, dict):
+                register(item.get("owner"))
+    for key in ("highlights", "links_files"):
+        for item in data.get(key) or []:
+            if isinstance(item, dict):
+                register(item.get("sender"))
+    for key in ("about_me", "topics", "decisions", "action_items", "open_questions"):
+        for item in data.get(key) or []:
+            if isinstance(item, dict):
+                for ev in item.get("evidence") or []:
+                    if isinstance(ev, dict):
+                        register(ev.get("sender"))
+
+    # Replace longer names first to avoid partial prefix clobbering.
+    ordered_names = sorted(alias_map.keys(), key=len, reverse=True)
+
+    def scrub_str(text: object) -> str:
+        s = redact_sensitive_text(str(text or ""))
+        for real_name in ordered_names:
+            s = s.replace(real_name, alias_map[real_name])
+        return s
+
+    def scrub_obj(obj: Any, *, field_name: str = "") -> Any:
+        if isinstance(obj, str):
+            if field_name in {"start", "end", "time", "template_id", "model"}:
+                return obj
+            if field_name in {"sender", "owner", "name"} and obj.strip() in alias_map:
+                return alias_map[obj.strip()]
+            return scrub_str(obj)
+        if isinstance(obj, list):
+            return [scrub_obj(v) for v in obj]
+        if isinstance(obj, dict):
+            return {k: scrub_obj(v, field_name=str(k)) for k, v in obj.items()}
+        return obj
+
+    scrubbed = scrub_obj(data)
+    if isinstance(scrubbed, dict):
+        scrubbed["anonymized"] = True
+        scrubbed["anonymized_member_count"] = len(alias_map)
+    return scrubbed
 
 
 def format_message(message: ChatMessage, *, redact_pii: bool = False) -> str:
@@ -195,6 +318,30 @@ def filter_messages_by_keyword(
         if any(all(term in haystack for term in terms) for terms in groups):
             matched.append(msg)
     return matched
+
+
+def filter_noise_messages(
+    messages: Iterable[ChatMessage],
+    ignored_senders: Optional[Iterable[str]] = None,
+    ignored_keywords: Optional[Iterable[str]] = None,
+) -> List[ChatMessage]:
+    """Exclude noisy bots/senders and spam keywords locally before stats or LLM summarization."""
+    senders = [str(s).strip().casefold() for s in (ignored_senders or []) if str(s or "").strip()]
+    keywords = [str(k).strip().casefold() for k in (ignored_keywords or []) if str(k or "").strip()]
+    items = list(messages or [])
+    if not senders and not keywords:
+        return items
+    kept: List[ChatMessage] = []
+    for msg in items:
+        nick_low = str(msg.sender_nickname or "").strip().casefold()
+        if senders and any(s == nick_low or s in nick_low for s in senders):
+            continue
+        if keywords:
+            content_low = str(msg.content or "").casefold()
+            if any(k in content_low for k in keywords):
+                continue
+        kept.append(msg)
+    return kept
 
 
 def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[ChatMessage, int]]:
@@ -608,6 +755,150 @@ def _extract_direct_self_mentions(
     return hits
 
 
+def _extract_deterministic_links_files(
+    messages: List[ChatMessage], *, redact_pii: bool = False, limit: int = 30,
+) -> List[Dict[str, str]]:
+    """Deterministically harvest shared URLs and files so multi-chunk LLM merges never drop them."""
+    found: List[Dict[str, str]] = []
+    seen_keys: set = set()
+    for msg in messages:
+        raw = str(msg.content or "").strip()
+        if not raw:
+            continue
+        ts_str = f"{msg.timestamp:%Y-%m-%d %H:%M:%S}"
+        sender = str(msg.sender_nickname or "群友")
+        m_file = _RICH_FILE_RE.match(raw)
+        if m_file:
+            fname = m_file.group(1).strip()
+            key = f"file:{fname.casefold()}"
+            if fname and key not in seen_keys:
+                seen_keys.add(key)
+                found.append({"type": "文件", "value": fname, "sender": sender, "time": ts_str})
+                if len(found) >= limit:
+                    break
+            continue
+        m_link = _RICH_LINK_RE.match(raw)
+        if m_link:
+            url = m_link.group(2).strip().rstrip(".,;!?，。；！？")
+            key = f"url:{url.casefold()}"
+            if url and key not in seen_keys:
+                seen_keys.add(key)
+                found.append({"type": "链接", "value": url, "sender": sender, "time": ts_str})
+                if len(found) >= limit:
+                    break
+            continue
+        for u_match in _URL_EXTRACT_RE.finditer(raw):
+            url = u_match.group(0).strip().rstrip(".,;!?，。；！？)")
+            if redact_pii:
+                url = redact_sensitive_text(url)
+            key = f"url:{url.casefold()}"
+            if len(url) >= 10 and key not in seen_keys:
+                seen_keys.add(key)
+                found.append({"type": "链接", "value": url, "sender": sender, "time": ts_str})
+                if len(found) >= limit:
+                    break
+        if len(found) >= limit:
+            break
+    return found
+
+
+def extract_shared_resources(
+    messages: Iterable[ChatMessage],
+    *,
+    resource_type: str = "all",
+    redact_pii: bool = False,
+    limit: int = 200,
+) -> Dict[str, Any]:
+    """Deterministically harvest shared links, files, mini-programs, notices & forwards with zero LLM cost."""
+    wanted = str(resource_type or "all").strip().lower()
+    if wanted not in {"all", "link", "file", "miniprogram", "notice", "forward"}:
+        wanted = "all"
+    cap = max(1, min(int(limit or 200), 500))
+    items: List[Dict[str, str]] = []
+    counts = {"link": 0, "file": 0, "miniprogram": 0, "notice": 0, "forward": 0}
+    seen_keys: set = set()
+
+    def _add(rtype: str, label: str, title: str, value: str, msg: ChatMessage) -> None:
+        clean_val = str(value or "").strip()
+        clean_title = str(title or "").strip()
+        if not clean_val:
+            return
+        if redact_pii:
+            clean_val = redact_sensitive_text(clean_val)
+            clean_title = redact_sensitive_text(clean_title)
+        dedup_key = f"{rtype}:{clean_val.casefold()}"
+        if dedup_key in seen_keys:
+            return
+        seen_keys.add(dedup_key)
+        counts[rtype] = counts.get(rtype, 0) + 1
+        if wanted != "all" and wanted != rtype:
+            return
+        domain = ""
+        if rtype == "link":
+            try:
+                domain = (urllib.parse.urlsplit(clean_val).hostname or "").lower()
+            except Exception:
+                domain = ""
+        items.append({
+            "type": rtype,
+            "label": label,
+            "title": clean_title or clean_val,
+            "value": clean_val,
+            "domain": domain,
+            "sender": str(msg.sender_nickname or "群友"),
+            "group": str(msg.group_name or ""),
+            "time": f"{msg.timestamp:%Y-%m-%d %H:%M:%S}",
+        })
+
+    ordered = sorted(
+        (m for m in (messages or []) if str(getattr(m, "content", "") or "").strip()),
+        key=lambda m: (m.timestamp, m.id or 0),
+        reverse=True,
+    )
+    for msg in ordered:
+        raw = str(msg.content or "").strip()
+        m_file = _RICH_FILE_RE.match(raw)
+        if m_file:
+            fname = m_file.group(1).strip()
+            _add("file", "文件", fname, fname, msg)
+            continue
+        m_link = _RICH_LINK_RE.match(raw)
+        if m_link:
+            title = m_link.group(1).strip()
+            url = m_link.group(2).strip().rstrip(".,;!?，。；！？")
+            _add("link", "链接", title, url, msg)
+            continue
+        m_mini = _RICH_MINIPROG_RE.match(raw)
+        if m_mini:
+            body = m_mini.group(1).strip()
+            _add("miniprogram", "小程序", body, body, msg)
+            continue
+        m_notice = _RICH_NOTICE_RE.match(raw)
+        if m_notice:
+            body = m_notice.group(1).strip()[:240]
+            _add("notice", "群公告", body, body, msg)
+            continue
+        m_fwd = _RICH_FORWARD_RE.match(raw)
+        if m_fwd:
+            body = m_fwd.group(1).strip()
+            _add("forward", "转发记录", body, body, msg)
+            continue
+        for u_match in _URL_EXTRACT_RE.finditer(raw):
+            url = u_match.group(0).strip().rstrip(".,;!?，。；！？)")
+            if len(url) >= 10:
+                context_title = raw.replace(url, "").strip(" ：:-—\n\t")[:60]
+                _add("link", "链接", context_title or url, url, msg)
+
+    truncated = len(items) > cap
+    return {
+        "resource_type": wanted,
+        "total": len(items),
+        "truncated": truncated,
+        "counts": counts,
+        "resources": items[:cap],
+    }
+
+
 _PASTE_BRACKET_RE = re.compile(
     r"^\[(?:(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s+)?(\d{1,2}:\d{2}(?::\d{2})?)\]\s*([^:：\n]{1,40})[:：]\s*(.*)$"
 )
@@ -715,6 +1006,38 @@ def parse_pasted_chat_text(raw_text: str, title: str = "粘贴聊天记录") -> 
     return messages
 
 
+def compute_summary_fingerprint(
+    group_id: str,
+    start: datetime,
+    end: datetime,
+    messages: Iterable[ChatMessage],
+    *,
+    template_id: str = "general",
+    custom_prompt: str = "",
+    keyword: str = "",
+    recent_limit: Optional[int] = None,
+    redact_pii: bool = False,
+    model: str = "",
+) -> str:
+    """Compute a privacy-safe SHA-256 fingerprint for in-memory duplicate summary deduplication."""
+    h = hashlib.sha256()
+    header = (
+        f"{group_id}\0{start.isoformat(timespec='seconds')}\0{end.isoformat(timespec='seconds')}\0"
+        f"{template_id}\0{custom_prompt}\0{keyword}\0{recent_limit}\0{int(bool(redact_pii))}\0{model}"
+    )
+    h.update(header.encode("utf-8"))
+    count = 0
+    for msg in (messages or []):
+        count += 1
+        h.update(
+            f"\n{msg.id}|{msg.timestamp.isoformat(timespec='seconds')}|{msg.sender_nickname}|{msg.content}".encode(
+                "utf-8", errors="replace"
+            )
+        )
+    h.update(f"\0count={count}".encode("ascii"))
+    return h.hexdigest()
+
+
 def summarize_messages(
     client: CompatibleAIClient,
     group_name: str,
@@ -733,6 +1056,9 @@ def summarize_messages(
     recent_limit: Optional[int] = None,
     redact_pii: bool = False,
     self_names: Optional[List[str]] = None,
+    custom_templates: Optional[Iterable[Dict[str, Any]]] = None,
+    chunk_cache: Optional[Dict[str, Dict]] = None,
+    chunk_cache_lock: Optional[threading.Lock] = None,
 ) -> Dict:
     non_empty = [m for m in (messages or []) if (m.content or "").replace("\x00", "").strip()]
     clean_keyword = str(keyword or "").replace("\x00", "").strip()
@@ -749,13 +1075,11 @@ def summarize_messages(
     if cancel_event is not None and cancel_event.is_set():
         raise SummaryCancelledError("总结任务已取消")
 
-    resolved_template_id = (
-        str(template_id or "general").strip().lower()
-        if str(template_id or "general").strip().lower() in SUMMARY_TEMPLATES
-        else "general"
+    template_meta = resolve_template_meta(template_id, custom_templates)
+    resolved_template_id = template_meta["id"]
+    effective_system_prompt = build_system_prompt(
+        resolved_template_id, custom_prompt, custom_templates=custom_templates,
     )
-    template_meta = SUMMARY_TEMPLATES[resolved_template_id]
-    effective_system_prompt = build_system_prompt(resolved_template_id, custom_prompt)
 
     started_at = time.monotonic()
     profile = getattr(client, "profile", {}) or {}
@@ -776,6 +1100,11 @@ def summarize_messages(
 
     progress_lock = threading.Lock()
     usage_lock = threading.Lock()
+    cache_lock = chunk_cache_lock or threading.Lock()
+    reused_chunks = 0
+    model_name = str(profile.get("model") or "").strip()
+    clean_self_names = [str(n).strip() for n in dict.fromkeys(self_names or []) if str(n or "").strip()]
+    clean_self_key = "|".join(clean_self_names)
     usage_totals = {
         "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
         "api_calls": 0, "repair_calls": 0,
@@ -794,13 +1123,31 @@ def summarize_messages(
     def summarize_chunk(
         index: int, chunk: str, active_cancel: Optional[threading.Event] = None,
     ) -> Tuple[int, Dict]:
-        nonlocal completed_calls
+        nonlocal completed_calls, reused_chunks
         effective_cancel = active_cancel if active_cancel is not None else cancel_event
         check_cancelled(effective_cancel)
+        chunk_key = ""
+        if chunk_cache is not None:
+            chunk_key = hashlib.sha256(
+                f"{resolved_template_id}\0{custom_prompt}\0{model_name}\0{clean_keyword}\0{clean_self_key}\0{chunk}".encode(
+                    "utf-8", errors="replace"
+                )
+            ).hexdigest()
+            with cache_lock:
+                cached = chunk_cache.get(chunk_key)
+            if isinstance(cached, dict):
+                with progress_lock:
+                    reused_chunks += 1
+                    completed_calls += 1
+                    emit_progress(
+                        completed_calls,
+                        total_calls,
+                        f"已断点复用第 {index}/{total_chunks} 段（免重复计费）",
+                    )
+                return index - 1, copy.deepcopy(cached)
         with progress_lock:
             emit_progress(completed_calls, total_calls, f"正在调用 AI 总结第 {index}/{total_chunks} 段")
         keyword_note = f"关键词聚焦：{clean_keyword}\n" if clean_keyword else ""
-        clean_self_names = [str(n).strip() for n in dict.fromkeys(self_names or []) if str(n or "").strip()]
         self_note = (
             f"当前用户（“我”）在群中的名称：{' / '.join(clean_self_names)}（请把 @我、回复我、指派给我或我重点参与的事项整理到 about_me 中，无则留空数组）。\n"
             if clean_self_names
@@ -815,6 +1162,12 @@ def summarize_messages(
             client, prompt, usage_totals, usage_lock,
             cancel_event=effective_cancel, system_prompt=effective_system_prompt,
         )
+        if chunk_cache is not None and chunk_key:
+            with cache_lock:
+                chunk_cache[chunk_key] = copy.deepcopy(parsed)
+                while len(chunk_cache) > 256:
+                    oldest_key = next(iter(chunk_cache))
+                    chunk_cache.pop(oldest_key, None)
         with progress_lock:
             completed_calls += 1
             emit_progress(completed_calls, total_calls, f"已完成第 {index}/{total_chunks} 段")
@@ -915,6 +1268,22 @@ def summarize_messages(
                 existing_about.append(hit)
                 existing_blob += " " + ev_quote
             result["about_me"] = existing_about[:16]
+    det_resources = _extract_deterministic_links_files(non_empty, redact_pii=bool(redact_pii))
+    if det_resources:
+        existing_links = list(result.get("links_files") or [])
+        existing_vals = {
+            str(item.get("value") or "").strip().casefold()
+            for item in existing_links
+            if isinstance(item, dict)
+        }
+        existing_blob = " ".join(existing_vals)
+        for res_item in det_resources:
+            val_low = res_item["value"].casefold()
+            if val_low in existing_vals or val_low in existing_blob:
+                continue
+            existing_links.append(res_item)
+            existing_vals.add(val_low)
+        result["links_files"] = existing_links[:30]
     result["group_name"] = group_name
     result["start"] = start.isoformat(sep=" ", timespec="seconds")
     result["end"] = end.isoformat(sep=" ", timespec="seconds")
@@ -924,6 +1293,10 @@ def summarize_messages(
     result["usage"] = usage_totals
     result["template_id"] = resolved_template_id
     result["template_name"] = template_meta["name"]
+    if model_name:
+        result["model"] = model_name
+    if reused_chunks > 0:
+        result["reused_chunks"] = reused_chunks
     if clean_keyword:
         result["keyword"] = clean_keyword
     if redact_pii:
@@ -1011,9 +1384,10 @@ def ask_group_messages(
     *,
     token_budget: Optional[int] = None,
     redact_pii: bool = False,
+    history: Optional[List[Dict[str, str]]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> Dict:
-    """Answer a natural-language question over local group messages with verifiable verbatim quotes."""
+    """Answer a natural-language question (with optional multi-turn follow-up context) and verbatim quotes."""
     clean_question = str(question or "").replace("\x00", "").strip()
     if not clean_question:
         raise ValueError("请输入想问的问题")
@@ -1021,20 +1395,43 @@ def ask_group_messages(
     if not non_empty:
         raise ValueError("所选时间范围内没有文字消息可供问答")
 
+    clean_history: List[Dict[str, str]] = []
+    for turn in (history or [])[-6:]:
+        if not isinstance(turn, dict):
+            continue
+        q_txt = str(turn.get("question") or "").replace("\x00", "").strip()[:300]
+        a_txt = str(turn.get("answer") or "").replace("\x00", "").strip()[:800]
+        if q_txt or a_txt:
+            clean_history.append({"question": q_txt, "answer": a_txt})
+
     started_at = time.monotonic()
     profile = getattr(client, "profile", {}) or {}
     budget = _resolve_int_setting(
         token_budget, profile, "chunk_token_limit", CHUNK_TOKEN_LIMIT, low=1_500, high=200_000
     )
-    selected = _select_relevant_messages(non_empty, clean_question, budget, redact_pii=bool(redact_pii))
+    # Include the latest follow-up history question in retrieval terms so pronouns ("第二点/它") find the right turns.
+    retrieval_query = clean_question
+    if clean_history:
+        retrieval_query = f"{clean_history[-1].get('question', '')} {clean_question}".strip()
+    selected = _select_relevant_messages(non_empty, retrieval_query, budget, redact_pii=bool(redact_pii))
     multi_group = len({m.group_name for m in selected if m.group_name}) > 1
     formatted_lines = [
         (f"[{m.group_name}] " if multi_group else "") + format_message(m, redact_pii=bool(redact_pii))
         for m in selected
     ]
+    history_block = ""
+    if clean_history:
+        hist_lines = []
+        for idx, h in enumerate(clean_history, 1):
+            if h["question"]:
+                hist_lines.append(f"追问前第 {idx} 轮 Q：{h['question']}")
+            if h["answer"]:
+                hist_lines.append(f"追问前第 {idx} 轮 A：{h['answer']}")
+        history_block = "已有上下文对话（用于理解指代与追问，结论仍须忠于下方聊天原文）：\n" + "\n".join(hist_lines) + "\n\n"
     user_prompt = (
         f"范围：{scope_label}\n时间：{start:%Y-%m-%d %H:%M:%S} 至 {end:%Y-%m-%d %H:%M:%S}\n"
-        f"用户问题：{clean_question}\n{_ASK_SCHEMA}\n\n"
+        f"{history_block}"
+        f"当前用户问题：{clean_question}\n{_ASK_SCHEMA}\n\n"
         f"相关聊天记录（共 {len(selected)}/{len(non_empty)} 条）：\n"
         + "\n".join(formatted_lines)
     )

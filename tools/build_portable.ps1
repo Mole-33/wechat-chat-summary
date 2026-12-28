@@ -33,6 +33,7 @@ try {
         "--hidden-import", "winotify",
         "--hidden-import", "core.tray",
         "--hidden-import", "core.autostart",
+        "--hidden-import", "core.mcp_server",
         "--collect-all", "winotify",
         "--exclude-module", "rich",
         "--exclude-module", "pytest",

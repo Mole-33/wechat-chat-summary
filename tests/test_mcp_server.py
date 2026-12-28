@@ -1,0 +1,180 @@
+"""Tests for built-in local read-only MCP (Model Context Protocol) JSON-RPC 2.0 server."""
+
+from __future__ import annotations
+
+import json
+import threading
+import unittest
+from datetime import datetime
+from types import SimpleNamespace
+
+from core.mcp_server import MCP_PROMPTS, MCP_TOOLS, handle_mcp_payload, handle_mcp_request
+from core.models import ChatMessage
+from core.stats_engine import StatsEngine
+
+
+class TestMCPServer(unittest.TestCase):
+    def _make_manager(self):
+        mgr = SimpleNamespace()
+        mgr._lock = threading.RLock()
+        mgr._db_lock = threading.RLock()
+        mgr.groups = {
+            "g1@chatroom": {"id": "g1@chatroom", "name": "研发群", "member_count": 12, "is_private": False},
+            "wxid_alice": {"id": "wxid_alice", "name": "Alice", "member_count": 2, "is_private": True},
+        }
+        mgr.settings = SimpleNamespace(
+            get=lambda k, d=None: {
+                "selected_groups": [{"id": "g1@chatroom", "name": "研发群"}],
+                "active_provider_id": "p1",
+                "summary_template": "general",
+            }.get(k, d)
+        )
+        mgr.engine = StatsEngine(filter_system_messages=True)
+        mgr.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda gid, gname, _s, _e: [
+                ChatMessage(
+                    datetime(2026, 9, 17, 10, 0), gname, "张三",
+                    "联系手机 13812345678 确认 v1.8 发布", sender_id="u1",
+                ),
+                ChatMessage(
+                    datetime(2026, 9, 17, 10, 5), gname, "系统",
+                    '"张三"撤回了一条消息', sender_id="sys",
+                ),
+            ],
+        )
+        mgr._group = lambda gid: mgr.groups[gid]
+        mgr._self_names_for_group = lambda _gid: ["我"]
+        mgr.search_messages = lambda gids, s, e, kw, limit=50: {
+            "success": True,
+            "keyword": kw,
+            "total_matched": 1,
+            "truncated": False,
+            "results": [{"group": "研发群", "sender": "张三", "content": "13812345678 确认发布"}],
+        }
+        mgr.refresh_stats = lambda gid, day: {"group_name": "研发群", "date": day, "total_messages": 1}
+        mgr.period_stats = lambda gid, days=7: {"group_name": "研发群", "days_covered": 2, "total_messages": 9, "days": days}
+        mgr.storage = SimpleNamespace(
+            search_topic_history=lambda q="", group_id="", limit=30: [
+                {"group_id": "g1@chatroom", "group_name": "研发群", "date": "2026-09-17", "term": q or "发版", "hit_count": 7}
+            ]
+        )
+        return mgr
+
+    def test_initialize_ping_and_tools_list(self):
+        mgr = self._make_manager()
+        init_res = handle_mcp_request(mgr, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        self.assertEqual(init_res["id"], 1)
+        self.assertEqual(init_res["result"]["serverInfo"]["name"], "wechat-ai-summary")
+        self.assertIn("tools", init_res["result"]["capabilities"])
+
+        notif = handle_mcp_request(mgr, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self.assertIsNone(notif)
+
+        ping_res = handle_mcp_request(mgr, {"jsonrpc": "2.0", "id": 2, "method": "ping"})
+        self.assertEqual(ping_res["result"], {})
+
+        tools_res = handle_mcp_request(mgr, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+        tool_names = [t["name"] for t in tools_res["result"]["tools"]]
+        self.assertEqual(len(tool_names), len(MCP_TOOLS))
+        self.assertIn("list_chats", tool_names)
+        self.assertIn("get_recent_messages", tool_names)
+        self.assertIn("get_period_stats", tool_names)
+        self.assertIn("extract_resources", tool_names)
+        self.assertIn("search_topic_history", tool_names)
+        self.assertIn("summarize_group", tool_names)
+
+        # prompts capability & prompts/list + prompts/get + JSON-RPC batch
+        self.assertIn("prompts", init_res["result"]["capabilities"])
+        prompts_res = handle_mcp_request(mgr, {"jsonrpc": "2.0", "id": 4, "method": "prompts/list"})
+        self.assertEqual(len(prompts_res["result"]["prompts"]), len(MCP_PROMPTS))
+        p_get = handle_mcp_request(mgr, {
+            "jsonrpc": "2.0", "id": 5, "method": "prompts/get",
+            "params": {"name": "daily_briefing", "arguments": {"focus": "发版"}},
+        })
+        self.assertIn("发版", p_get["result"]["messages"][0]["content"]["text"])
+
+        batch = handle_mcp_payload(mgr, [
+            {"jsonrpc": "2.0", "id": 20, "method": "ping"},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 21, "method": "prompts/list"},
+        ])
+        self.assertEqual(len(batch), 2)
+        self.assertEqual([item["id"] for item in batch], [20, 21])
+
+    def test_tools_call_list_chats_recent_messages_pii_redaction_and_search(self):
+        mgr = self._make_manager()
+
+        # list_chats
+        r1 = handle_mcp_request(mgr, {
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": {"name": "list_chats", "arguments": {"query": "研发"}},
+        })
+        payload1 = json.loads(r1["result"]["content"][0]["text"])
+        self.assertEqual(payload1["count"], 1)
+        self.assertEqual(payload1["chats"][0]["id"], "g1@chatroom")
+
+        # get_recent_messages with redact_pii=True masks phone number and filters system notice
+        r2 = handle_mcp_request(
+            mgr,
+            {
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": {"name": "get_recent_messages", "arguments": {"group_id": "g1@chatroom"}},
+            },
+            redact_pii=True,
+        )
+        payload2 = json.loads(r2["result"]["content"][0]["text"])
+        self.assertEqual(payload2["returned"], 1)
+        self.assertIn("138****5678", payload2["messages"][0]["content"])
+        self.assertNotIn("13812345678", payload2["messages"][0]["content"])
+
+        # search_messages also redacts PII
+        r3 = handle_mcp_request(
+            mgr,
+            {
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": {"name": "search_messages", "arguments": {"keyword": "发布"}},
+            },
+            redact_pii=True,
+        )
+        payload3 = json.loads(r3["result"]["content"][0]["text"])
+        self.assertNotIn("13812345678", payload3["results"][0]["content"])
+        self.assertIn("138****5678", payload3["results"][0]["content"])
+
+        # get_period_stats returns multi-day cumulative stats
+        r_p = handle_mcp_request(mgr, {
+            "jsonrpc": "2.0", "id": 125, "method": "tools/call",
+            "params": {"name": "get_period_stats", "arguments": {"group_id": "g1@chatroom", "days": 7}},
+        })
+        payload_p = json.loads(r_p["result"]["content"][0]["text"])
+        self.assertEqual(payload_p["days_covered"], 2)
+        self.assertEqual(payload_p["total_messages"], 9)
+
+        # extract_resources tool works cleanly via fallback reader path
+        r_res = handle_mcp_request(mgr, {
+            "jsonrpc": "2.0", "id": 126, "method": "tools/call",
+            "params": {"name": "extract_resources", "arguments": {"group_ids": ["g1@chatroom"], "resource_type": "all"}},
+        })
+        payload_res = json.loads(r_res["result"]["content"][0]["text"])
+        self.assertIn("resources", payload_res)
+        self.assertIn("counts", payload_res)
+
+        # search_topic_history tool queries offline SQLite topic index
+        r_top = handle_mcp_request(mgr, {
+            "jsonrpc": "2.0", "id": 127, "method": "tools/call",
+            "params": {"name": "search_topic_history", "arguments": {"query": "发版"}},
+        })
+        payload_top = json.loads(r_top["result"]["content"][0]["text"])
+        self.assertEqual(payload_top["count"], 1)
+        self.assertEqual(payload_top["topics"][0]["term"], "发版")
+
+        # Unknown tool returns structured isError tool result
+        r4 = handle_mcp_request(mgr, {
+            "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+            "params": {"name": "nonexistent_tool", "arguments": {}},
+        })
+        self.assertTrue(r4["result"].get("isError"))
+
+
+if __name__ == "__main__":
+    unittest.main()

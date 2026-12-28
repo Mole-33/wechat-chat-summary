@@ -1,4 +1,5 @@
 const $ = (id) => document.getElementById(id);
+const LIST_PAGE_SIZE = 60;
 const state = {
   settings: {},
   groups: [],
@@ -15,6 +16,18 @@ const state = {
   liveMessages: [],
   liveAlertsOnly: false,
   currentJob: null,
+  checkedTodos: {},
+  askHistory: [],
+  sessionTokens: 0,
+  countedTokenKeys: new Set(),
+  lastResources: [],
+  resourceType: "all",
+  lastSearchResults: [],
+  lastSearchKeyword: "",
+  leaderboardPageLimit: LIST_PAGE_SIZE,
+  livePageLimit: LIST_PAGE_SIZE,
+  searchPageLimit: LIST_PAGE_SIZE,
+  resourcePageLimit: LIST_PAGE_SIZE,
   lastStats: null,
   lastStatsBrief: "",
   statsSeq: 0,
@@ -134,13 +147,16 @@ async function api(path, options = {}) {
     path === "/api/wechat/connect" ||
     path === "/api/monitor/start" ||
     path === "/api/messages/search" ||
+    path === "/api/messages/resources" ||
     path === "/api/chat/ask" ||
     path === "/api/summary/combine" ||
+    path === "/api/summary/retry-group" ||
     path === "/api/summary/text" ||
     path === "/api/summary/push-webhook" ||
     path === "/api/summary/save-vault" ||
     path === "/api/webhook/test" ||
     path.startsWith("/api/stats/today") ||
+    path.startsWith("/api/stats/range") ||
     path === "/api/report/excel";
   const effectiveTimeout = typeof timeoutMs === "number" ? timeoutMs : isLongOp ? 180000 : 30000;
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -259,6 +275,14 @@ async function loadSettings() {
   state.selected = new Set((state.settings.selected_groups || []).map((g) => g.id));
   $("scheduleEnabled").checked = !!state.settings.schedule_enabled;
   $("scheduleTime").value = state.settings.daily_summary_time || "23:30";
+  if ($("scheduleMode")) $("scheduleMode").value = state.settings.schedule_mode || "daily";
+  if ($("scheduleWeekday")) $("scheduleWeekday").value = String(state.settings.schedule_weekday ?? 4);
+  if ($("scheduleWeekdayWrap")) {
+    $("scheduleWeekdayWrap").classList.toggle("hidden", ($("scheduleMode")?.value || "daily") !== "weekly");
+  }
+  if ($("togglePrivateChats")) $("togglePrivateChats").checked = !!state.settings.include_private_chats;
+  if ($("mcpEnabled")) $("mcpEnabled").checked = !!state.settings.mcp_enabled;
+  if ($("mcpRedactPii")) $("mcpRedactPii").checked = state.settings.mcp_redact_pii !== false;
   $("proxyUrl").value = state.settings.proxy_url || "";
   $("proxyUsername").value = state.settings.proxy_username || "";
   $("proxyPassword").placeholder = state.settings.proxy_password_saved
@@ -280,6 +304,15 @@ async function loadSettings() {
   if ($("summaryRedactPii")) {
     $("summaryRedactPii").checked = !!state.settings.redact_pii;
   }
+  if ($("ignoredSendersInput")) {
+    const senders = Array.isArray(state.settings.ignored_senders) ? state.settings.ignored_senders : [];
+    $("ignoredSendersInput").value = senders.join(", ");
+  }
+  if ($("ignoredKeywordsInput")) {
+    const kws = Array.isArray(state.settings.ignored_keywords) ? state.settings.ignored_keywords : [];
+    $("ignoredKeywordsInput").value = kws.join(", ");
+  }
+  syncCustomTemplateControls();
   const watchList = Array.isArray(state.settings.watch_keywords) ? state.settings.watch_keywords : [];
   if ($("watchKeywordsInput")) $("watchKeywordsInput").value = watchList.join(", ");
   if ($("watchNotifyDesktop")) $("watchNotifyDesktop").checked = state.settings.watch_notify_desktop !== false;
@@ -365,10 +398,11 @@ async function loadSummaryBookmarks() {
         const prev = sel.value || state.settings.summary_template || "general";
         sel.innerHTML = "";
         sel.add(new Option("按分群配置（自动）", "auto"));
-        data.templates.forEach((t) => sel.add(new Option(t.name, t.id)));
+        data.templates.forEach((t) => sel.add(new Option(t.is_custom ? `★ ${t.name}` : t.name, t.id)));
         if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
       }
       updateGroupTemplateHint();
+      syncCustomTemplateControls();
     }
     updateBookmarkButtonState();
   } catch (_) {}
@@ -610,10 +644,10 @@ function renderGroups() {
       updateGroupTemplateHint();
     };
     const name = document.createElement("span");
-    name.textContent = g.name;
+    name.textContent = g.is_private ? `[私聊] ${g.name}` : g.name;
     const right = document.createElement("small");
     const boundTpl = groupTplMap[g.id] ? `${templateDisplayName(groupTplMap[g.id])} · ` : "";
-    right.textContent = `${boundTpl}${g.member_count || 0} 人`;
+    right.textContent = g.is_private ? `${boundTpl}私聊` : `${boundTpl}${g.member_count || 0} 人`;
     label.append(cb, name, right);
     frag.appendChild(label);
   });
@@ -774,7 +808,8 @@ function renderLiveFeed() {
     return;
   }
   const frag = document.createDocumentFragment();
-  filtered.forEach((m) => {
+  const visible = filtered.slice(0, state.livePageLimit || LIST_PAGE_SIZE);
+  visible.forEach((m) => {
     const matchedKws = Array.isArray(m.matched_keywords) ? m.matched_keywords : [];
     const isAlert = matchedKws.length > 0;
     const el = document.createElement("div");
@@ -794,6 +829,7 @@ function renderLiveFeed() {
         if (!input) return;
         const target = String(m.sender || "").trim();
         input.value = input.value.trim() === target ? "" : target;
+        state.livePageLimit = LIST_PAGE_SIZE;
         renderLiveFeed();
       };
     }
@@ -811,6 +847,17 @@ function renderLiveFeed() {
     }
     frag.appendChild(el);
   });
+  if (filtered.length > visible.length) {
+    const moreBtn = document.createElement("button");
+    moreBtn.type = "button";
+    moreBtn.className = "btn btn-secondary btn-xs load-more-btn";
+    moreBtn.textContent = `加载更多实时消息（已显示 ${visible.length} / ${filtered.length} 条）`;
+    moreBtn.onclick = () => {
+      state.livePageLimit = (state.livePageLimit || LIST_PAGE_SIZE) + LIST_PAGE_SIZE;
+      renderLiveFeed();
+    };
+    frag.appendChild(moreBtn);
+  }
   box.appendChild(frag);
 }
 
@@ -877,19 +924,37 @@ function stepStatsDate(deltaDays) {
 
 async function refreshStats() {
   const groupId = $("statsGroup").value;
+  const scope = $("statsScope")?.value || "day";
+  const isPeriod = scope !== "day";
   const day = $("statsDate").value;
   updateStatsDayButtons();
-  if (!groupId || !day) return;
+  const stepper = $("statsDateStepper");
+  if (stepper) stepper.classList.toggle("hidden", isPeriod);
+  if ($("btnExcel")) $("btnExcel").disabled = isPeriod;
+  const periodBadge = $("statsPeriodBadge");
+  if (!groupId || (!isPeriod && !day)) return;
   const seq = ++state.statsSeq;
   const btn = $("btnRefreshStats");
   btn.disabled = true;
   btn.textContent = "统计中…";
   try {
-    const s = await api(`/api/stats/today?group_id=${encodeURIComponent(groupId)}&date=${encodeURIComponent(day)}`);
+    const url = isPeriod
+      ? `/api/stats/range?group_id=${encodeURIComponent(groupId)}&days=${encodeURIComponent(scope)}`
+      : `/api/stats/today?group_id=${encodeURIComponent(groupId)}&date=${encodeURIComponent(day)}`;
+    const s = await api(url);
     if (seq !== state.statsSeq) return;
+    if (periodBadge) {
+      if (isPeriod) {
+        const covered = Number(s.days_covered || 0);
+        periodBadge.textContent = covered > 0 ? `近 ${scope} 天 · 已汇总 ${covered} 天` : `近 ${scope} 天 · 暂无缓存`;
+        periodBadge.classList.remove("hidden");
+      } else {
+        periodBadge.classList.add("hidden");
+      }
+    }
     renderStats(s);
     loadAvailableStatsDates(groupId);
-    loadStatsTrend(groupId, day);
+    loadStatsTrend(groupId, isPeriod ? "" : day);
   } catch (e) {
     if (seq === state.statsSeq) toast(e.message, "error");
   } finally {
@@ -933,7 +998,9 @@ function renderLeaderboardRows() {
   });
   updateSortHeaders();
   const frag = document.createDocumentFragment();
-  filtered.forEach((m) => {
+  const limit = state.leaderboardPageLimit || LIST_PAGE_SIZE;
+  const visible = filtered.slice(0, limit);
+  visible.forEach((m) => {
     const rank = Number(m.rank) || 0;
     const ratio = Math.max(0, Math.min(Number(m.ratio) || 0, 100));
     const tr = document.createElement("tr");
@@ -951,6 +1018,15 @@ function renderLeaderboardRows() {
     )}</td><td>${escapeHtml(m.first_time || "--")}</td>`;
     frag.appendChild(tr);
   });
+  if (filtered.length > visible.length) {
+    const moreTr = document.createElement("tr");
+    moreTr.innerHTML = `<td colspan="6" class="empty-cell"><button type="button" class="btn btn-secondary btn-xs load-more-btn">展开更多成员（已显示 ${visible.length} / ${filtered.length} 人）</button></td>`;
+    moreTr.querySelector("button").onclick = () => {
+      state.leaderboardPageLimit = limit + LIST_PAGE_SIZE;
+      renderLeaderboardRows();
+    };
+    frag.appendChild(moreTr);
+  }
   body.appendChild(frag);
   if (!body.children.length) {
     body.innerHTML = `<tr><td colspan="6" class="empty-cell">${
@@ -961,6 +1037,7 @@ function renderLeaderboardRows() {
 
 function renderStats(s) {
   state.lastStats = s || null;
+  state.leaderboardPageLimit = LIST_PAGE_SIZE;
   state.lastStatsBrief = s.text_brief || "";
   if ($("btnCopyBrief")) $("btnCopyBrief").disabled = !state.lastStatsBrief;
   $("kpiMessages").textContent = fmt(s.total_messages);
@@ -1136,6 +1213,7 @@ async function loadStatsTrend(groupId, activeDay) {
         p.date.slice(5)
       )}</small>`;
       item.onclick = () => {
+        if ($("statsScope")) $("statsScope").value = "day";
         if ($("statsDate")) $("statsDate").value = p.date;
         refreshStats();
       };
@@ -1472,6 +1550,7 @@ async function runSummary() {
     const recentRaw = ($("summaryRecentLimit")?.value || "").trim();
     const recentLimit = recentRaw ? Number(recentRaw) : undefined;
     const redactPii = !!$("summaryRedactPii")?.checked;
+    const forceRefresh = !!$("summaryForceRefresh")?.checked;
     const data = await api("/api/summary/run", {
       method: "POST",
       body: JSON.stringify({
@@ -1484,6 +1563,7 @@ async function runSummary() {
         keyword,
         recent_limit: recentLimit,
         redact_pii: redactPii,
+        force_refresh: forceRefresh,
       }),
     });
     state.jobId = data.job_id;
@@ -1646,6 +1726,49 @@ function listHtml(items, format) {
     .join("")}</ul>`;
 }
 
+function todoStorageKey(jobId, gid) {
+  return `wx_todos:${jobId}:${gid}`;
+}
+
+function loadCheckedTodoSet(jobId, gid) {
+  const key = todoStorageKey(jobId, gid);
+  if (state.checkedTodos[key]) return state.checkedTodos[key];
+  let arr = [];
+  try {
+    const raw = sessionStorage.getItem(key);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) arr = parsed.filter((n) => Number.isInteger(n));
+    }
+  } catch (_) {}
+  const set = new Set(arr);
+  state.checkedTodos[key] = set;
+  return set;
+}
+
+function saveCheckedTodoSet(jobId, gid, set) {
+  const key = todoStorageKey(jobId, gid);
+  state.checkedTodos[key] = set;
+  try {
+    sessionStorage.setItem(key, JSON.stringify([...set]));
+  } catch (_) {}
+}
+
+function recordSessionTokens(key, totalTokens) {
+  const n = Number(totalTokens || 0);
+  if (!n || n <= 0) return;
+  if (key) {
+    if (state.countedTokenKeys.has(key)) return;
+    state.countedTokenKeys.add(key);
+  }
+  state.sessionTokens += n;
+  const badge = $("sessionTokenBadge");
+  if (badge) {
+    badge.textContent = `会话 ${fmt(state.sessionTokens)} Tokens`;
+    badge.classList.remove("hidden");
+  }
+}
+
 function renderSummaryResults(job) {
   state.currentJob = job;
   const box = $("summaryResults");
@@ -1762,11 +1885,18 @@ function renderSummaryResults(job) {
   entries.forEach(([gid, item], cardIndex) => {
     const s = item.summary || {};
     const isCombined = gid === "__combined__" || !!s.is_combined;
-    const usageText =
-      s.usage && Number(s.usage.total_tokens) > 0 ? ` · 消耗 ${fmt(s.usage.total_tokens)} Tokens` : "";
+    const usageTotal = s.usage && Number(s.usage.total_tokens) > 0 ? Number(s.usage.total_tokens) : 0;
+    if (usageTotal > 0) recordSessionTokens(`sum:${job.id}:${gid}`, usageTotal);
+    const usageText = usageTotal > 0 ? ` · 消耗 ${fmt(usageTotal)} Tokens` : "";
     const chunkText = Number(s.chunk_count) > 1 ? ` · 分 ${fmt(s.chunk_count)} 段` : "";
     const elapsedText =
       typeof s.elapsed_seconds === "number" && s.elapsed_seconds > 0 ? ` · 耗时 ${s.elapsed_seconds}s` : "";
+    const modelBadge = s.model ? `<span class="meta-pill">${escapeHtml(s.model)}</span>` : "";
+    const dedupBadge = s.deduplicated
+      ? `<span class="meta-pill dedup-pill" title="命中本次会话去重缓存，未重复消耗 AI Token">♻️ 去重复用</span>`
+      : Number(s.reused_chunks) > 0
+      ? `<span class="meta-pill dedup-pill" title="已复用先前已完成的分段缓存">⚡ 断点复用 ${fmt(s.reused_chunks)} 段</span>`
+      : "";
     const tplBadge = s.template_name ? `<span class="meta-pill">${escapeHtml(s.template_name)}</span>` : "";
     const kwBadge = s.keyword ? `<span class="meta-pill">关键词：${escapeHtml(s.keyword)}</span>` : "";
     const atmo = s.atmosphere && typeof s.atmosphere === "object" ? s.atmosphere : null;
@@ -1836,11 +1966,15 @@ function renderSummaryResults(job) {
     card.className = `summary-card${isCombined ? " is-combined" : ""}`;
     card.dataset.groupName = s.group_name || "群聊";
     card.dataset.cardIndex = String(cardIndex);
-    card.innerHTML = `<header><div><h3>${isCombined ? "🐳 " : ""}${escapeHtml(s.group_name)}${tplBadge}${moodBadge}${kwBadge}</h3><p>${escapeHtml(s.start)} 至 ${escapeHtml(
+    card.innerHTML = `<header><div><h3>${isCombined ? "🐳 " : ""}${escapeHtml(s.group_name)}${modelBadge}${dedupBadge}${tplBadge}${moodBadge}${kwBadge}</h3><p>${escapeHtml(s.start)} 至 ${escapeHtml(
       s.end
-    )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button type="button" class="btn btn-tonal btn-xs copy-wechat" title="无星号纯文本排版，适合直接粘贴发到微信群">复制微信纯文本</button><button type="button" class="btn btn-tonal btn-xs copy-poster" title="渲染 2x 高清长图海报并复制到剪贴板，可直接 Ctrl+V 发群">复制长图</button><button type="button" class="btn btn-secondary btn-xs save-poster" title="保存 2x 高清 PNG 长图海报">保存长图</button><button type="button" class="btn btn-secondary btn-xs push-webhook" title="推送此总结到已配置的企业微信 / 钉钉 / 飞书 Webhook">推送 Webhook</button><button type="button" class="btn btn-secondary btn-xs save-vault" title="归档为带 YAML 属性的 Obsidian Markdown 笔记">归档笔记库</button><button type="button" class="btn btn-secondary btn-xs copy-summary">复制 MD</button><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
+    )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button type="button" class="btn btn-tonal btn-xs ask-about-summary" title="带上此总结作为上下文继续向群聊追问细节">🔍 追问</button><button type="button" class="btn btn-tonal btn-xs copy-wechat" title="无星号纯文本排版，适合直接粘贴发到微信群">复制微信纯文本</button><button type="button" class="btn btn-tonal btn-xs copy-anon-wechat" title="将真实昵称替换为成员A/B并遮蔽手机号/密钥后复制到剪贴板，适合对外安全分享">🛡 复制脱敏版</button><button type="button" class="btn btn-tonal btn-xs copy-poster" title="渲染 2x 高清长图海报并复制到剪贴板，可直接 Ctrl+V 发群">复制长图</button><button type="button" class="btn btn-secondary btn-xs save-poster" title="保存 2x 高清 PNG 长图海报">保存长图</button><button type="button" class="btn btn-secondary btn-xs push-webhook" title="推送此总结到已配置的企业微信 / 钉钉 / 飞书 Webhook">推送 Webhook</button><button type="button" class="btn btn-secondary btn-xs save-vault" title="归档为带 YAML 属性的 Obsidian Markdown 笔记">归档笔记库</button><button type="button" class="btn btn-secondary btn-xs copy-summary">复制 MD</button><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
     )}&group_id=${encodeURIComponent(gid)}&format=md">MD</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
+      job.id
+    )}&group_id=${encodeURIComponent(gid)}&format=md&anonymize=1" title="将真实群员昵称替换为成员A/B并遮蔽手机号/邮箱/密钥后下载 Markdown">🛡 脱敏MD</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
+      job.id
+    )}&group_id=${encodeURIComponent(gid)}&format=html&anonymize=1" title="将真实群员昵称替换为成员A/B并遮蔽手机号/邮箱/密钥后下载 HTML">🛡 脱敏HTML</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
     )}&group_id=${encodeURIComponent(gid)}&format=obsidian" title="下载带 YAML Frontmatter 和任务复选框的 Obsidian Markdown">Obsidian</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
@@ -1865,6 +1999,14 @@ function renderSummaryResults(job) {
       s.active_members,
       (x) => `<strong>${escapeHtml(x.name || "")}</strong>：${escapeHtml(x.contribution || "")}`
     )}</div>`;
+    const askAboutBtn = card.querySelector(".ask-about-summary");
+    if (askAboutBtn) {
+      if (gid === "__paste__") {
+        askAboutBtn.classList.add("hidden");
+      } else {
+        askAboutBtn.onclick = () => seedFollowupAskFromSummary(s);
+      }
+    }
     card.querySelector(".copy-wechat").onclick = async () => {
       try {
         await copyText(item.wechat_text || item.markdown || "");
@@ -1873,6 +2015,22 @@ function renderSummaryResults(job) {
         toast(err.message || "复制失败", "error");
       }
     };
+    const copyAnonBtn = card.querySelector(".copy-anon-wechat");
+    if (copyAnonBtn) {
+      copyAnonBtn.onclick = async () => {
+        try {
+          const text = await api(
+            `/api/summary/download?id=${encodeURIComponent(job.id)}&group_id=${encodeURIComponent(
+              gid
+            )}&format=wechat&anonymize=1`
+          );
+          await copyText(String(text || ""));
+          toast("已复制脱敏分享版总结（昵称已匿名化，敏感信息已遮蔽）", "success");
+        } catch (err) {
+          toast(err.message || "复制脱敏版失败", "error");
+        }
+      };
+    }
     card.querySelector(".copy-poster").onclick = () => copySummaryPosterPng(s);
     card.querySelector(".save-poster").onclick = () => downloadSummaryPosterPng(s);
     card.querySelector(".push-webhook").onclick = (ev) => pushSummaryToWebhook(job.id, gid, ev.currentTarget);
@@ -1895,6 +2053,7 @@ function renderSummaryResults(job) {
       };
     }
     const todosBtn = card.querySelector(".copy-todos-btn");
+    const checkedSet = loadCheckedTodoSet(job.id, gid);
     const updateTodoBtnLabel = () => {
       if (!todosBtn) return;
       const allItems = [...card.querySelectorAll(".todo-item")];
@@ -1905,11 +2064,23 @@ function renderSummaryResults(job) {
           : `复制未完成待办 (${remaining}/${allItems.length})`;
     };
     card.querySelectorAll(".todo-check").forEach((cb) => {
+      const idx = Number(cb.dataset.idx);
+      if (checkedSet.has(idx)) {
+        cb.checked = true;
+        cb.closest(".todo-item")?.classList.add("is-done");
+      }
       cb.onchange = () => {
+        if (cb.checked) {
+          checkedSet.add(idx);
+        } else {
+          checkedSet.delete(idx);
+        }
+        saveCheckedTodoSet(job.id, gid, checkedSet);
         cb.closest(".todo-item")?.classList.toggle("is-done", cb.checked);
         updateTodoBtnLabel();
       };
     });
+    updateTodoBtnLabel();
     if (todosBtn) {
       todosBtn.onclick = async () => {
         const unchecked = [...card.querySelectorAll(".todo-item")]
@@ -1928,14 +2099,24 @@ function renderSummaryResults(job) {
   });
   Object.entries(job.errors || {}).forEach(([gid, msg]) => {
     const e = document.createElement("div");
-    e.className = "error-note";
+    e.className = "error-note error-note-row";
     const groupName =
       gid === "_global"
         ? "任务异常"
         : state.groups.find((g) => g.id === gid)?.name ||
           (state.settings.selected_groups || []).find((g) => g.id === gid)?.name ||
           gid;
-    e.textContent = `${groupName}：${msg}`;
+    const textSpan = document.createElement("span");
+    textSpan.textContent = `${groupName}：${msg}`;
+    e.appendChild(textSpan);
+    if (gid !== "_global" && job.id && job.start && job.end) {
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "btn btn-secondary btn-xs retry-failed-group";
+      retryBtn.textContent = "🔄 仅重试此群";
+      retryBtn.onclick = () => retrySummaryGroup(job.id, gid, retryBtn);
+      e.appendChild(retryBtn);
+    }
     box.appendChild(e);
   });
   if (!box.children.length) box.innerHTML = '<div class="empty-state">没有生成可用结果</div>';
@@ -2269,10 +2450,12 @@ async function copySummaryPosterPng(summary) {
 }
 
 function switchExploreTab(tab) {
-  const active = tab === "ask" ? "ask" : tab === "paste" ? "paste" : "search";
+  const active =
+    tab === "ask" ? "ask" : tab === "resources" ? "resources" : tab === "paste" ? "paste" : "search";
   const mapping = [
     ["search", "tabBtnSearch", "tabPaneSearch"],
     ["ask", "tabBtnAsk", "tabPaneAsk"],
+    ["resources", "tabBtnResources", "tabPaneResources"],
     ["paste", "tabBtnPaste", "tabPanePaste"],
   ];
   mapping.forEach(([key, btnId, paneId]) => {
@@ -2283,6 +2466,168 @@ function switchExploreTab(tab) {
     }
     if ($(paneId)) $(paneId).classList.toggle("hidden", !isOn);
   });
+}
+
+function renderResourceResults(data) {
+  const box = $("resourceResults");
+  const badge = $("resourceCountBadge");
+  const copyBtn = $("btnCopyResourcesMd");
+  if (!box) return;
+  const list = Array.isArray(data?.resources) ? data.resources : [];
+  state.lastResources = list;
+  const counts = data?.counts || {};
+  document.querySelectorAll(".resource-type-chip").forEach((chip) => {
+    const rt = chip.dataset.rtype;
+    const baseLabels = {
+      all: "全部资源",
+      link: "🔗 网页链接",
+      file: "📎 群文件",
+      miniprogram: "🧩 小程序",
+      notice: "📢 群公告",
+      forward: "🗂 转发记录",
+    };
+    const totalAll = Object.values(counts).reduce((a, b) => a + Number(b || 0), 0);
+    const n = rt === "all" ? totalAll : Number(counts[rt] || 0);
+    chip.textContent = n > 0 ? `${baseLabels[rt] || rt} (${n})` : baseLabels[rt] || rt;
+    chip.classList.toggle("preset-active", rt === state.resourceType);
+  });
+  if (badge) {
+    badge.className = `badge ${list.length ? "badge-green" : "badge-gray"}`;
+    badge.textContent = data?.truncated
+      ? `共 ${data.total} 项（展示前 ${list.length}）`
+      : `提取 ${list.length} 项（扫描 ${fmt(data?.scanned_messages || 0)} 条）`;
+  }
+  if (copyBtn) copyBtn.classList.toggle("hidden", !list.length);
+  box.classList.remove("hidden");
+  box.innerHTML = "";
+  if (!list.length) {
+    box.innerHTML = '<div class="empty-state compact">当前时间范围内未发现匹配类型的链接、文件或公告</div>';
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  const limit = state.resourcePageLimit || LIST_PAGE_SIZE;
+  const visible = list.slice(0, limit);
+  visible.forEach((item) => {
+    const el = document.createElement("div");
+    el.className = "live-item resource-item";
+    const domainTag = item.domain ? `<span class="resource-domain">${escapeHtml(item.domain)}</span>` : "";
+    const valHtml =
+      item.type === "link"
+        ? renderSafeValue(item.value)
+        : `<span>${escapeHtml(item.value)}</span>`;
+    const titleLine =
+      item.title && item.title !== item.value
+        ? `<div class="resource-title">${escapeHtml(item.title)}</div>`
+        : "";
+    el.innerHTML = `<header><strong><span class="resource-type-pill">${escapeHtml(
+      item.label || item.type
+    )}</span> ${escapeHtml(item.sender)} · ${escapeHtml(item.group)}</strong><span class="live-item-right">${domainTag}<button type="button" class="live-copy-btn">复制</button><time>${escapeHtml(
+      item.time
+    )}</time></span></header>${titleLine}<p>${valHtml}</p>`;
+    el.querySelector(".live-copy-btn").onclick = async () => {
+      try {
+        const txt = item.title && item.title !== item.value ? `${item.title} ${item.value}` : item.value;
+        await copyText(txt);
+        toast("已复制该资源条目", "success");
+      } catch (err) {
+        toast(err.message || "复制失败", "error");
+      }
+    };
+    frag.appendChild(el);
+  });
+  if (list.length > visible.length) {
+    const moreBtn = document.createElement("button");
+    moreBtn.type = "button";
+    moreBtn.className = "btn btn-secondary btn-xs load-more-btn";
+    moreBtn.textContent = `加载更多资源（已显示 ${visible.length} / ${list.length} 项）`;
+    moreBtn.onclick = () => {
+      state.resourcePageLimit = limit + LIST_PAGE_SIZE;
+      renderResourceResults(data);
+    };
+    frag.appendChild(moreBtn);
+  }
+  box.appendChild(frag);
+}
+
+async function extractSharedResources() {
+  const groups = selectedGroups();
+  if (!groups.length) return toast("请先连接微信并选择群聊", "error");
+  const start = $("summaryStart").value;
+  const end = $("summaryEnd").value;
+  if (!start || !end) return toast("请先选择时间范围", "error");
+  const btn = $("btnExtractResources");
+  const original = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "提取中…";
+  }
+  try {
+    const data = await api("/api/messages/resources", {
+      method: "POST",
+      body: JSON.stringify({
+        group_ids: groups.map((g) => g.id),
+        start,
+        end,
+        resource_type: state.resourceType || "all",
+        limit: 200,
+      }),
+    });
+    state.resourcePageLimit = LIST_PAGE_SIZE;
+    renderResourceResults(data);
+  } catch (e) {
+    toast(e.message, "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = original;
+    }
+  }
+}
+
+async function copyResourcesMarkdown() {
+  const list = state.lastResources || [];
+  if (!list.length) return toast("暂无可复制的资源条目", "error");
+  const lines = [
+    `# 群内共享资源清单（${list.length} 项）`,
+    "",
+    ...list.map((r) => {
+      const target =
+        r.type === "link" && r.title && r.title !== r.value ? `[${r.title}](${r.value})` : r.value;
+      return `- [${r.label || r.type}] ${target}（${r.sender} · ${r.group} · ${r.time}）`;
+    }),
+  ];
+  try {
+    await copyText(lines.join("\n"));
+    toast(`已复制 ${list.length} 条 Markdown 资源清单`, "success");
+  } catch (err) {
+    toast(err.message || "复制失败", "error");
+  }
+}
+
+async function retrySummaryGroup(jobId, groupId, btn) {
+  const original = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "正在重试…";
+  }
+  try {
+    const res = await api("/api/summary/retry-group", {
+      method: "POST",
+      body: JSON.stringify({ id: jobId, group_id: groupId }),
+    });
+    if (res.job) {
+      renderSummaryResults(res.job);
+      loadSummaryHistory(jobId);
+      loadSummaryBookmarks();
+    }
+    toast("该群总结重试成功", "success");
+  } catch (e) {
+    toast(e.message, "error");
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = original;
+    }
+  }
 }
 
 async function summarizePastedText() {
@@ -2416,6 +2761,7 @@ function exportFilteredMessages(fmt) {
   const end = $("summaryEnd").value;
   if (!start || !end) return toast("请先选择时间范围", "error");
   const keyword = ($("msgSearchInput")?.value || "").trim();
+  const sender = ($("msgSearchSender")?.value || "").trim();
   const params = new URLSearchParams({
     group_id: groups.map((g) => g.id).join(","),
     start,
@@ -2423,7 +2769,115 @@ function exportFilteredMessages(fmt) {
     format: fmt,
   });
   if (keyword) params.set("keyword", keyword);
+  if (sender) params.set("sender", sender);
   window.location.href = `/api/messages/export?${params.toString()}`;
+}
+
+function renderAskThread(loadingQuestion = "") {
+  const box = $("askResult");
+  const resetBtn = $("btnResetAskHistory");
+  const turnBadge = $("askTurnBadge");
+  if (!box) return;
+  const turns = state.askHistory || [];
+  if (resetBtn) resetBtn.classList.toggle("hidden", !turns.length);
+  if (turnBadge) {
+    turnBadge.classList.toggle("hidden", !turns.length);
+    turnBadge.textContent = `${turns.length} 轮`;
+  }
+  if (!turns.length && !loadingQuestion) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  box.classList.remove("hidden");
+  box.innerHTML = "";
+  const thread = document.createElement("div");
+  thread.className = "ask-thread";
+  turns.forEach((turn) => {
+    const item = document.createElement("div");
+    item.className = "ask-turn";
+    const evList = Array.isArray(turn.evidence) ? turn.evidence : [];
+    const evHtml = evList.length
+      ? `<div class="ask-evidence"><h5>原文依据（${evList.length} 条）</h5>${evList
+          .map(
+            (e) =>
+              `<div class="ask-ev-item"><strong>${escapeHtml(e.sender || "未知")}</strong> · <span>${escapeHtml(
+                e.group || ""
+              )} ${escapeHtml(e.time || "")}</span><p>“${escapeHtml(e.quote || "")}”</p></div>`
+          )
+          .join("")}</div>`
+      : "";
+    const metaText = turn.meta ? `<span class="ask-meta">${escapeHtml(turn.meta)}</span>` : "";
+    const titleLabel = turn.seeded
+      ? "📌 总结上下文（可继续追问）"
+      : turn.found
+      ? "💡 AI 回答"
+      : "ℹ️ 未找到直接记录";
+    item.innerHTML = `<div class="ask-q-bubble"><strong>Q：</strong>${escapeHtml(
+      turn.question || ""
+    )}</div><div class="ask-card"><header><strong>${titleLabel}</strong><div class="summary-tools">${metaText}<button type="button" class="btn btn-tonal btn-xs copy-ask-btn">复制问答</button></div></header><p class="ask-answer">${escapeHtml(
+      turn.answer || ""
+    )}</p>${evHtml}</div>`;
+    item.querySelector(".copy-ask-btn").onclick = async () => {
+      const evLines = evList.map((e) => `- ${e.sender} (${e.time}): “${e.quote}”`).join("\n");
+      const plain = `Q: ${turn.question || ""}\nA: ${turn.answer || ""}` + (evLines ? `\n\n依据：\n${evLines}` : "");
+      try {
+        await copyText(plain);
+        toast("已复制问答与依据", "success");
+      } catch (err) {
+        toast(err.message || "复制失败", "error");
+      }
+    };
+    thread.appendChild(item);
+  });
+  if (loadingQuestion) {
+    const pending = document.createElement("div");
+    pending.className = "ask-turn";
+    pending.innerHTML = `<div class="ask-q-bubble"><strong>Q：</strong>${escapeHtml(
+      loadingQuestion
+    )}</div><div class="empty-state compact">小鲸鱼正在结合上下文检索相关聊天记录并整理回答…</div>`;
+    thread.appendChild(pending);
+  }
+  box.appendChild(thread);
+}
+
+function resetAskHistory() {
+  state.askHistory = [];
+  renderAskThread();
+  if ($("askInput")) $("askInput").focus();
+}
+
+function seedFollowupAskFromSummary(summary) {
+  switchExploreTab("ask");
+  if (summary.start && $("summaryStart")) {
+    $("summaryStart").value = String(summary.start).replace(" ", "T").slice(0, 16);
+  }
+  if (summary.end && $("summaryEnd")) {
+    $("summaryEnd").value = String(summary.end).replace(" ", "T").slice(0, 16);
+  }
+  setActivePreset("");
+  const topics = (summary.topics || [])
+    .slice(0, 4)
+    .map((t) => (typeof t === "object" ? `${t.title || "话题"}：${t.summary || ""}` : String(t)))
+    .join("；");
+  const seedAnswer = [summary.core_summary || "", topics ? `主要话题：${topics}` : ""].filter(Boolean).join("\n");
+  state.askHistory = [
+    {
+      question: `请回顾「${summary.group_name || "群聊"}」在 ${summary.start || ""} 至 ${summary.end || ""} 的核心总结`,
+      answer: seedAnswer || "已加载该总结上下文",
+      found: true,
+      seeded: true,
+      evidence: [],
+      meta: `${fmt(summary.message_count)} 条消息`,
+    },
+  ];
+  renderAskThread();
+  $("explorePanel")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  if ($("askInput")) {
+    $("askInput").value = "";
+    $("askInput").focus();
+  }
+  toast("已载入该总结上下文，可直接输入追问细节", "success");
 }
 
 async function askGroupChat() {
@@ -2438,11 +2892,13 @@ async function askGroupChat() {
   if (!start || !end) return toast("请先选择时间范围", "error");
 
   const btn = $("btnAskChat");
-  const box = $("askResult");
   btn.disabled = true;
   btn.textContent = "思考中…";
-  box.classList.remove("hidden");
-  box.innerHTML = '<div class="empty-state compact">小鲸鱼正在检索相关聊天记录并整理回答…</div>';
+  renderAskThread(question);
+  const historyPayload = (state.askHistory || []).slice(-6).map((t) => ({
+    question: t.question,
+    answer: t.answer,
+  }));
   try {
     const data = await api("/api/chat/ask", {
       method: "POST",
@@ -2453,41 +2909,30 @@ async function askGroupChat() {
         provider_id: providerId,
         question,
         redact_pii: !!$("summaryRedactPii")?.checked,
+        history: historyPayload,
       }),
     });
     const evList = Array.isArray(data.evidence) ? data.evidence : [];
-    const evHtml = evList.length
-      ? `<div class="ask-evidence"><h5>原文依据（${evList.length} 条）</h5>${evList
-          .map(
-            (e) =>
-              `<div class="ask-ev-item"><strong>${escapeHtml(e.sender || "未知")}</strong> · <span>${escapeHtml(
-                e.group || ""
-              )} ${escapeHtml(e.time || "")}</span><p>“${escapeHtml(e.quote || "")}”</p></div>`
-          )
-          .join("")}</div>`
-      : "";
     const metaParts = [`检索 ${fmt(data.scanned_messages)} 条（精选 ${fmt(data.matched_context)} 条上下文）`];
     if (data.elapsed_seconds) metaParts.push(`耗时 ${data.elapsed_seconds}s`);
-    if (data.usage?.total_tokens) metaParts.push(`${fmt(data.usage.total_tokens)} Tokens`);
-    box.innerHTML = `<div class="ask-card"><header><strong>${
-      data.found ? "💡 AI 回答" : "ℹ️ 未找到直接记录"
-    }</strong><div class="summary-tools"><span class="ask-meta">${escapeHtml(
-      metaParts.join(" · ")
-    )}</span><button type="button" class="btn btn-tonal btn-xs copy-ask-btn">复制问答</button></div></header><p class="ask-answer">${escapeHtml(
-      data.answer || ""
-    )}</p>${evHtml}</div>`;
-    box.querySelector(".copy-ask-btn").onclick = async () => {
-      const evLines = evList.map((e) => `- ${e.sender} (${e.time}): “${e.quote}”`).join("\n");
-      const plain = `Q: ${question}\nA: ${data.answer || ""}` + (evLines ? `\n\n依据：\n${evLines}` : "");
-      try {
-        await copyText(plain);
-        toast("已复制问答与依据", "success");
-      } catch (err) {
-        toast(err.message || "复制失败", "error");
-      }
-    };
+    if (data.usage?.total_tokens) {
+      recordSessionTokens("", data.usage.total_tokens);
+      metaParts.push(`${fmt(data.usage.total_tokens)} Tokens`);
+    }
+    state.askHistory = [
+      ...(state.askHistory || []).slice(-11),
+      {
+        question,
+        answer: data.answer || "",
+        found: !!data.found,
+        evidence: evList,
+        meta: metaParts.join(" · "),
+      },
+    ];
+    if ($("askInput")) $("askInput").value = "";
+    renderAskThread();
   } catch (e) {
-    box.innerHTML = `<div class="error-note">${escapeHtml(e.message)}</div>`;
+    renderAskThread();
     toast(e.message, "error");
   } finally {
     btn.disabled = false;
@@ -2511,9 +2956,65 @@ function highlightKeywordHtml(text, keyword) {
   }
 }
 
+function renderSearchResultsPage() {
+  const box = $("msgSearchResults");
+  if (!box) return;
+  const list = state.lastSearchResults || [];
+  const keyword = state.lastSearchKeyword || "";
+  box.classList.remove("hidden");
+  box.innerHTML = "";
+  if (!list.length) {
+    box.innerHTML = '<div class="empty-state compact">当前时间范围内未找到匹配消息</div>';
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  const limit = state.searchPageLimit || LIST_PAGE_SIZE;
+  const visible = list.slice(0, limit);
+  visible.forEach((m) => {
+    const el = document.createElement("div");
+    el.className = `live-item${m.is_self ? " is-self" : ""}`;
+    el.innerHTML = `<header><strong title="点击按此发言人筛选">${escapeHtml(m.sender)} · ${escapeHtml(
+      m.group
+    )}</strong><span class="live-item-right"><button type="button" class="live-copy-btn">复制</button><time>${escapeHtml(
+      m.time
+    )}</time></span></header><p>${highlightKeywordHtml(m.content, keyword)}</p>`;
+    const senderStrong = el.querySelector("strong");
+    if (senderStrong) {
+      senderStrong.onclick = () => {
+        if ($("msgSearchSender")) {
+          $("msgSearchSender").value = m.sender || "";
+          searchLocalMessages();
+        }
+      };
+    }
+    el.querySelector(".live-copy-btn").onclick = async () => {
+      try {
+        await copyText(`[${m.time}] ${m.sender} (${m.group}): ${m.content}`);
+        toast("已复制命中消息", "success");
+      } catch (err) {
+        toast(err.message || "复制失败", "error");
+      }
+    };
+    frag.appendChild(el);
+  });
+  if (list.length > visible.length) {
+    const moreBtn = document.createElement("button");
+    moreBtn.type = "button";
+    moreBtn.className = "btn btn-secondary btn-xs load-more-btn";
+    moreBtn.textContent = `加载更多命中消息（已显示 ${visible.length} / ${list.length} 条）`;
+    moreBtn.onclick = () => {
+      state.searchPageLimit = limit + LIST_PAGE_SIZE;
+      renderSearchResultsPage();
+    };
+    frag.appendChild(moreBtn);
+  }
+  box.appendChild(frag);
+}
+
 async function searchLocalMessages() {
   const keyword = ($("msgSearchInput")?.value || "").trim();
-  if (!keyword) return toast("请输入要搜索的关键词", "error");
+  const sender = ($("msgSearchSender")?.value || "").trim();
+  if (!keyword && !sender) return toast("请输入搜索关键词或发言人昵称", "error");
   const groups = selectedGroups();
   if (!groups.length) return toast("请先连接微信并选择群聊", "error");
   const start = $("summaryStart").value;
@@ -2521,7 +3022,6 @@ async function searchLocalMessages() {
   if (!start || !end) return toast("请先选择时间范围", "error");
   const btn = $("btnMsgSearch");
   const badge = $("msgSearchBadge");
-  const box = $("msgSearchResults");
   const aiBtn = $("btnMsgSearchSummarize");
   btn.disabled = true;
   btn.textContent = "检索中…";
@@ -2537,39 +3037,20 @@ async function searchLocalMessages() {
         start,
         end,
         keyword,
+        sender,
         limit: 200,
       }),
     });
     const list = data.results || [];
+    state.lastSearchResults = list;
+    state.lastSearchKeyword = keyword;
+    state.searchPageLimit = LIST_PAGE_SIZE;
     if (badge) {
       badge.className = `badge ${list.length ? "badge-green" : "badge-gray"}`;
       badge.textContent = data.truncated ? `${data.total_matched} 条（显示前 ${list.length}）` : `${list.length} 条命中`;
     }
-    if (aiBtn) aiBtn.classList.toggle("hidden", !list.length);
-    box.classList.remove("hidden");
-    box.innerHTML = "";
-    if (!list.length) {
-      box.innerHTML = '<div class="empty-state compact">当前时间范围内未找到匹配消息</div>';
-      return;
-    }
-    const frag = document.createDocumentFragment();
-    list.forEach((m) => {
-      const el = document.createElement("div");
-      el.className = `live-item${m.is_self ? " is-self" : ""}`;
-      el.innerHTML = `<header><strong>${escapeHtml(m.sender)} · ${escapeHtml(m.group)}</strong><span class="live-item-right"><button type="button" class="live-copy-btn">复制</button><time>${escapeHtml(
-        m.time
-      )}</time></span></header><p>${highlightKeywordHtml(m.content, keyword)}</p>`;
-      el.querySelector(".live-copy-btn").onclick = async () => {
-        try {
-          await copyText(`[${m.time}] ${m.sender} (${m.group}): ${m.content}`);
-          toast("已复制命中消息", "success");
-        } catch (err) {
-          toast(err.message || "复制失败", "error");
-        }
-      };
-      frag.appendChild(el);
-    });
-    box.appendChild(frag);
+    if (aiBtn) aiBtn.classList.toggle("hidden", !list.length || !keyword);
+    renderSearchResultsPage();
   } catch (e) {
     if (badge) {
       badge.className = "badge badge-red";
@@ -2579,6 +3060,49 @@ async function searchLocalMessages() {
   } finally {
     btn.disabled = false;
     btn.textContent = "搜索消息";
+  }
+}
+
+async function searchOfflineTopicHistory() {
+  const q = ($("topicHistoryInput")?.value || "").trim();
+  const box = $("topicHistoryResults");
+  if (!box) return;
+  try {
+    const data = await api(`/api/stats/topics?q=${encodeURIComponent(q)}&limit=24`);
+    const items = Array.isArray(data.topics) ? data.topics : [];
+    box.classList.remove("hidden");
+    box.innerHTML = "";
+    if (!items.length) {
+      box.innerHTML = '<span class="form-help">暂无匹配的离线历史话题索引（刷新群统计后会自动建立热词索引）</span>';
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    items.forEach((item) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "hot-word-chip";
+      btn.innerHTML = `<span>${escapeHtml(item.date)} · ${escapeHtml(item.group_name)} · #${escapeHtml(
+        item.term
+      )}</span><small>${fmt(item.hit_count)}</small>`;
+      btn.title = "点击定位到该日期的统计与总结时间窗";
+      btn.onclick = () => {
+        if ($("summaryStart")) $("summaryStart").value = `${item.date}T00:00`;
+        if ($("summaryEnd")) $("summaryEnd").value = `${item.date}T23:59`;
+        if ($("msgSearchInput")) $("msgSearchInput").value = item.term;
+        setActivePreset("");
+        if ($("statsScope")) $("statsScope").value = "day";
+        if ($("statsGroup") && [...$("statsGroup").options].some((o) => o.value === item.group_id)) {
+          $("statsGroup").value = item.group_id;
+        }
+        if ($("statsDate")) $("statsDate").value = item.date;
+        refreshStats();
+        if (state.status.connected && selectedGroups().length) searchLocalMessages();
+      };
+      frag.appendChild(btn);
+    });
+    box.appendChild(frag);
+  } catch (e) {
+    toast(e.message, "error");
   }
 }
 
@@ -2733,6 +3257,93 @@ async function saveWatchKeywords() {
   }
 }
 
+function syncCustomTemplateControls() {
+  const tplId = $("summaryTemplate")?.value || "general";
+  const delBtn = $("btnDeleteCustomTemplate");
+  const isCustom = tplId.startsWith("custom_");
+  if (delBtn) delBtn.classList.toggle("hidden", !isCustom);
+  if (isCustom) {
+    const customList = Array.isArray(state.settings.custom_templates) ? state.settings.custom_templates : [];
+    const found = customList.find((t) => t && t.id === tplId);
+    if (found && $("customTemplateName")) $("customTemplateName").value = found.name || "";
+  }
+}
+
+async function saveNoiseFilters() {
+  const btn = $("btnSaveNoiseFilters");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("/api/settings/filters", {
+      method: "POST",
+      body: JSON.stringify({
+        ignored_senders: $("ignoredSendersInput")?.value || "",
+        ignored_keywords: $("ignoredKeywordsInput")?.value || "",
+      }),
+    });
+    await loadSettings();
+    const total = (res.ignored_senders || []).length + (res.ignored_keywords || []).length;
+    toast(total ? `已保存 ${total} 条降噪规则（统计、搜索与 AI 总结均自动生效）` : "已清空降噪规则", "success");
+  } catch (e) {
+    toast(e.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function saveCustomTemplate() {
+  const name = ($("customTemplateName")?.value || "").trim();
+  const instruction = ($("summaryCustomPrompt")?.value || "").trim();
+  if (!name) return toast("请填写自定义模板名称", "error");
+  if (!instruction) return toast("请先在上方“自定义补充指令”中填写模板提示词内容", "error");
+  const curId = $("summaryTemplate")?.value || "";
+  const existing = (state.settings.custom_templates || []).find(
+    (t) => t && (t.id === curId || t.name === name)
+  );
+  const btn = $("btnSaveCustomTemplate");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("/api/templates/save", {
+      method: "POST",
+      body: JSON.stringify({
+        id: existing ? existing.id : undefined,
+        name,
+        instruction,
+      }),
+    });
+    await loadSettings();
+    await loadSummaryBookmarks();
+    if ($("summaryTemplate") && res.template?.id) {
+      $("summaryTemplate").value = res.template.id;
+    }
+    syncCustomTemplateControls();
+    toast(`已保存自定义模板「${name}」`, "success");
+  } catch (e) {
+    toast(e.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function deleteCustomTemplate() {
+  const tid = $("summaryTemplate")?.value || "";
+  if (!tid.startsWith("custom_")) return toast("内置模板不可删除", "error");
+  if (!confirm(`确定删除自定义模板「${templateDisplayName(tid)}」吗？`)) return;
+  try {
+    await api("/api/templates/delete", {
+      method: "POST",
+      body: JSON.stringify({ id: tid }),
+    });
+    if ($("customTemplateName")) $("customTemplateName").value = "";
+    await loadSettings();
+    await loadSummaryBookmarks();
+    if ($("summaryTemplate")) $("summaryTemplate").value = "general";
+    syncCustomTemplateControls();
+    toast("已删除自定义模板", "success");
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
 async function bindGroupTemplate() {
   const tpl = $("summaryTemplate")?.value || "general";
   if (tpl === "auto") return toast("请先在左侧选择一个具体模板（如工作协作、技术研发），再绑定到群聊", "error");
@@ -2765,6 +3376,8 @@ async function saveSchedule() {
       body: JSON.stringify({
         enabled: $("scheduleEnabled").checked,
         time: $("scheduleTime").value,
+        schedule_mode: $("scheduleMode")?.value || "daily",
+        schedule_weekday: Number($("scheduleWeekday")?.value ?? 4),
         provider_id: $("summaryProvider").value,
         first_backfill: first,
       }),
@@ -2775,6 +3388,106 @@ async function saveSchedule() {
     toast(e.message, "error");
   } finally {
     if (btn) btn.disabled = false;
+  }
+}
+
+async function togglePrivateChats(enabled) {
+  try {
+    const res = await api("/api/settings/chat-scope", {
+      method: "POST",
+      body: JSON.stringify({ include_private_chats: !!enabled }),
+    });
+    state.settings.include_private_chats = !!enabled;
+    if (Array.isArray(res.groups) && res.groups.length) {
+      state.groups = res.groups;
+      renderGroups();
+    }
+    toast(enabled ? "已加载最近 1 对 1 私聊会话" : "已切换为仅显示群聊", "success");
+  } catch (e) {
+    if ($("togglePrivateChats")) $("togglePrivateChats").checked = !enabled;
+    toast(e.message, "error");
+  }
+}
+
+async function discoverLocalLLMs() {
+  const btn = $("btnDiscoverLocalLLM");
+  const original = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "正在探测本机 Ollama / LM Studio…";
+  }
+  try {
+    const res = await api("/api/providers/discover-local", { method: "POST", body: "{}" });
+    const list = Array.isArray(res.discovered) ? res.discovered : [];
+    if (!list.length) {
+      toast("未检测到运行中的本机 Ollama (11434) / LM Studio (1234) / vLLM (8000)", "error");
+      return;
+    }
+    const first = list[0];
+    $("providerProfile").value = "";
+    $("providerKind").value = "custom";
+    updateProviderAddressVisibility();
+    $("providerName").value = first.name || "本机大模型";
+    $("providerBaseUrl").value = first.base_url || "";
+    $("providerApiKey").value = "";
+    if ($("providerAllowEmptyKey")) $("providerAllowEmptyKey").checked = true;
+    if ($("providerBypassProxy")) $("providerBypassProxy").checked = true;
+    const sel = $("providerModelList");
+    if (sel) {
+      sel.innerHTML = '<option value="">请选择本机模型</option>';
+      (first.models || []).forEach((m) => sel.add(new Option(m, m)));
+    }
+    if (first.models && first.models.length) {
+      $("providerModel").value = first.models[0];
+      if (sel) sel.value = first.models[0];
+    }
+    toast(`已发现 ${first.name}（${(first.models || []).length} 个模型），点击“保存平台”即可零费用本地离线总结`, "success");
+  } catch (e) {
+    toast(e.message, "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = original;
+    }
+  }
+}
+
+async function saveMcpSettings(rotateToken = false) {
+  try {
+    await api("/api/mcp/save", {
+      method: "POST",
+      body: JSON.stringify({
+        enabled: !!$("mcpEnabled")?.checked,
+        redact_pii: !!$("mcpRedactPii")?.checked,
+        rotate_token: !!rotateToken,
+      }),
+    });
+    await loadSettings();
+    toast(
+      rotateToken
+        ? "MCP 令牌已重置，请重新复制配置到客户端"
+        : $("mcpEnabled")?.checked
+        ? "本地只读 MCP 服务已启用"
+        : "本地 MCP 服务已关闭",
+      "success"
+    );
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+async function copyMcpConfig() {
+  try {
+    const res = await api("/api/mcp/config", { method: "POST", body: "{}" });
+    await copyText(res.config_json || "");
+    toast(
+      res.enabled
+        ? "已复制 MCP 配置 JSON，可直接粘贴至 Cursor / Claude / Antigravity"
+        : "已复制 MCP 配置 JSON（请先勾选启用本地 MCP 服务并保存）",
+      "success"
+    );
+  } catch (e) {
+    toast(e.message, "error");
   }
 }
 
@@ -2795,10 +3508,23 @@ function bind() {
     state.selected.clear();
     renderGroups();
   };
+  if ($("togglePrivateChats")) $("togglePrivateChats").onchange = (e) => togglePrivateChats(e.target.checked);
+  if ($("scheduleMode")) {
+    $("scheduleMode").onchange = (e) => {
+      if ($("scheduleWeekdayWrap")) {
+        $("scheduleWeekdayWrap").classList.toggle("hidden", e.target.value !== "weekly");
+      }
+    };
+  }
+  if ($("btnDiscoverLocalLLM")) $("btnDiscoverLocalLLM").onclick = discoverLocalLLMs;
+  if ($("btnSaveMcp")) $("btnSaveMcp").onclick = () => saveMcpSettings(false);
+  if ($("btnRotateMcpToken")) $("btnRotateMcpToken").onclick = () => saveMcpSettings(true);
+  if ($("btnCopyMcpConfig")) $("btnCopyMcpConfig").onclick = copyMcpConfig;
   $("btnSaveGroups").onclick = saveGroups;
   $("btnMonitor").onclick = toggleMonitor;
   $("btnRefreshStats").onclick = refreshStats;
   $("statsGroup").onchange = refreshStats;
+  if ($("statsScope")) $("statsScope").onchange = refreshStats;
   $("statsDate").onchange = refreshStats;
   if ($("btnStatsPrevDay")) $("btnStatsPrevDay").onclick = () => stepStatsDate(-1);
   if ($("btnStatsNextDay")) $("btnStatsNextDay").onclick = () => stepStatsDate(1);
@@ -2860,11 +3586,22 @@ function bind() {
   if ($("btnCancelSummary")) $("btnCancelSummary").onclick = cancelSummary;
   if ($("summaryHistorySelect")) $("summaryHistorySelect").onchange = (e) => viewSummaryHistoryJob(e.target.value);
   if ($("btnMsgSearch")) $("btnMsgSearch").onclick = searchLocalMessages;
-  if ($("msgSearchInput")) {
-    $("msgSearchInput").addEventListener("keydown", (e) => {
+  if ($("btnSearchTopicHistory")) $("btnSearchTopicHistory").onclick = searchOfflineTopicHistory;
+  ["msgSearchInput", "msgSearchSender"].forEach((id) => {
+    if ($(id)) {
+      $(id).addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          searchLocalMessages();
+        }
+      });
+    }
+  });
+  if ($("topicHistoryInput")) {
+    $("topicHistoryInput").addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
-        searchLocalMessages();
+        searchOfflineTopicHistory();
       }
     });
   }
@@ -2880,7 +3617,19 @@ function bind() {
   }
   if ($("tabBtnSearch")) $("tabBtnSearch").onclick = () => switchExploreTab("search");
   if ($("tabBtnAsk")) $("tabBtnAsk").onclick = () => switchExploreTab("ask");
+  if ($("tabBtnResources")) $("tabBtnResources").onclick = () => switchExploreTab("resources");
   if ($("tabBtnPaste")) $("tabBtnPaste").onclick = () => switchExploreTab("paste");
+  if ($("btnExtractResources")) $("btnExtractResources").onclick = extractSharedResources;
+  if ($("btnCopyResourcesMd")) $("btnCopyResourcesMd").onclick = copyResourcesMarkdown;
+  document.querySelectorAll(".resource-type-chip").forEach((chip) => {
+    chip.onclick = () => {
+      state.resourceType = chip.dataset.rtype || "all";
+      document.querySelectorAll(".resource-type-chip").forEach((c) => {
+        c.classList.toggle("preset-active", c === chip);
+      });
+      if (state.status.connected && selectedGroups().length) extractSharedResources();
+    };
+  });
   if ($("btnSummarizePaste")) $("btnSummarizePaste").onclick = summarizePastedText;
   if ($("btnSaveVault")) $("btnSaveVault").onclick = saveVaultSettings;
   if ($("autostartEnabled")) $("autostartEnabled").onchange = (e) => toggleAutostart(e.target.checked);
@@ -2906,6 +3655,7 @@ function bind() {
   if ($("btnExportMsgsMd")) $("btnExportMsgsMd").onclick = () => exportFilteredMessages("md");
   if ($("btnExportMsgsTxt")) $("btnExportMsgsTxt").onclick = () => exportFilteredMessages("txt");
   if ($("btnAskChat")) $("btnAskChat").onclick = askGroupChat;
+  if ($("btnResetAskHistory")) $("btnResetAskHistory").onclick = resetAskHistory;
   if ($("askInput")) {
     $("askInput").addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
@@ -2927,6 +3677,18 @@ function bind() {
       renderLiveFeed();
     };
   }
+  if ($("btnClearLive")) {
+    $("btnClearLive").onclick = async () => {
+      try {
+        await api("/api/messages/live/clear", { method: "POST", body: "{}" });
+      } catch (_) {}
+      state.liveMessages = [];
+      state.liveVersion = -1;
+      $("liveCount").textContent = "0";
+      renderLiveFeed();
+      toast("已清空实时消息列表", "success");
+    };
+  }
   if ($("btnSaveWatchKeywords")) $("btnSaveWatchKeywords").onclick = saveWatchKeywords;
   if ($("watchKeywordsInput")) {
     $("watchKeywordsInput").addEventListener("keydown", (e) => {
@@ -2937,6 +3699,10 @@ function bind() {
     });
   }
   if ($("btnBindGroupTemplate")) $("btnBindGroupTemplate").onclick = bindGroupTemplate;
+  if ($("btnSaveNoiseFilters")) $("btnSaveNoiseFilters").onclick = saveNoiseFilters;
+  if ($("btnSaveCustomTemplate")) $("btnSaveCustomTemplate").onclick = saveCustomTemplate;
+  if ($("btnDeleteCustomTemplate")) $("btnDeleteCustomTemplate").onclick = deleteCustomTemplate;
+  if ($("summaryTemplate")) $("summaryTemplate").onchange = syncCustomTemplateControls;
   if ($("btnSaveWebhook")) $("btnSaveWebhook").onclick = saveWebhook;
   if ($("btnTestWebhook")) $("btnTestWebhook").onclick = testWebhook;
   if ($("btnClearWebhook")) $("btnClearWebhook").onclick = clearWebhook;
@@ -2986,7 +3752,7 @@ function bind() {
     });
   }
   if ($("settingsForm")) $("settingsForm").addEventListener("submit", (e) => e.preventDefault());
-  ["summaryStart", "summaryEnd", "summaryProvider"].forEach((id) => {
+  ["summaryStart", "summaryEnd", "summaryProvider", "summaryKeyword", "summaryCustomPrompt"].forEach((id) => {
     const el = $(id);
     if (el) {
       el.addEventListener("keydown", (e) => {
@@ -2996,6 +3762,13 @@ function bind() {
       });
     }
   });
+  if ($("pasteTextInput")) {
+    $("pasteTextInput").addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !$("btnSummarizePaste")?.disabled) {
+        summarizePastedText();
+      }
+    });
+  }
   $("providerProfile").onchange = (e) => loadProviderForm(e.target.value);
   $("providerKind").onchange = applyProviderDefault;
   $("providerModelList").onchange = (e) => {
@@ -3022,6 +3795,12 @@ function bind() {
     try {
       const check = await api("/api/update/check", { method: "POST", body: "{}" });
       if (!check.available) return toast(check.message, "success");
+      if (check.signed === false && check.release_url) {
+        if (confirm(`发现新版本 ${check.latest_version}，是否前往 GitHub Release 页面下载最新 EXE / ZIP？`)) {
+          window.open(check.release_url, "_blank", "noopener,noreferrer");
+        }
+        return;
+      }
       if (confirm(`发现 ${check.latest_version}，是否下载已签名更新包？`)) {
         btn.textContent = "正在下载验证…";
         const staged = await api("/api/update/stage", { method: "POST", body: "{}" });

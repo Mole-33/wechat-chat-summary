@@ -8,6 +8,7 @@ import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
+import re
 import secrets
 import socket
 import sys
@@ -53,6 +54,38 @@ def ensure_standard_streams() -> None:
             setattr(sys, name, stream)
 
 
+_LOG_SECRET_PATTERNS = (
+    (re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b"), "[REDACTED_KEY]"),
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-~+/=]{8,}"), r"\1[REDACTED_TOKEN]"),
+    (re.compile(r"(?i)([?&](?:token|key|sign|access_token|secret)=)[^&\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"(https?://)([^:@\s/]+):([^@\s/]+)@"), r"\1\2:[REDACTED]@"),
+)
+
+
+def _redact_log_text(text: str) -> str:
+    cleaned = str(text or "")
+    for pattern, repl in _LOG_SECRET_PATTERNS:
+        cleaned = pattern.sub(repl, cleaned)
+    return cleaned
+
+
+class _SecretRedactingFilter(logging.Filter):
+    """Scrub API keys, Bearer/query tokens, and proxy credentials before writing logs to disk."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+            redacted = _redact_log_text(rendered)
+            if redacted != rendered:
+                record.msg = redacted
+                record.args = ()
+            if record.exc_text:
+                record.exc_text = _redact_log_text(record.exc_text)
+        except Exception:
+            pass
+        return True
+
+
 def configure_logging() -> Path:
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     log_path = LOGS_DIR / "app.log"
@@ -60,6 +93,7 @@ def configure_logging() -> Path:
         LOGGER.setLevel(logging.INFO)
         handler = RotatingFileHandler(log_path, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        handler.addFilter(_SecretRedactingFilter())
         LOGGER.addHandler(handler)
     return log_path
 

@@ -1578,6 +1578,504 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         for needle in ("toggleAutostart", "importSettingsFile", "summary-jump-bar", "toggle-all-cards"):
             self.assertIn(needle, js_text)
 
+    def test_v18_mcp_auth_and_endpoint_local_llm_discovery_and_schedule_modes(self):
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+
+        # 1. /mcp is disabled by default (HTTP 403).
+        st_off, _, _ = self._raw_request(
+            "POST",
+            "/mcp",
+            body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_off, 403)
+
+        # 2. Enable MCP via authenticated API, fetch config JSON, reject bad token (401), accept Bearer token (200).
+        st_save, _, body_save = self._raw_request(
+            "POST",
+            "/api/mcp/save",
+            body=json.dumps({"enabled": True, "redact_pii": True}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_save, 200)
+        self.assertTrue(json.loads(body_save)["mcp_enabled"])
+        self.assertTrue(json.loads(body_save)["mcp_token_saved"])
+
+        # Raw settings.json must NOT contain the DPAPI-encrypted MCP token!
+        st_cfg, _, body_cfg = self._raw_request("POST", "/api/mcp/config", body=b"{}", headers=auth)
+        self.assertEqual(st_cfg, 200)
+        cfg_data = json.loads(body_cfg)
+        mcp_json = json.loads(cfg_data["config_json"])
+        bearer_header = mcp_json["mcpServers"]["wechat-ai-summary"]["headers"]["Authorization"]
+        raw_token = bearer_header.split(" ", 1)[1]
+        self.assertNotIn(raw_token, self.manager.settings.settings_path.read_text(encoding="utf-8"))
+
+        st_unauth, _, _ = self._raw_request(
+            "POST",
+            "/mcp",
+            body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": "Bearer wrong-token"},
+        )
+        self.assertEqual(st_unauth, 401)
+
+        st_ok, _, body_ok = self._raw_request(
+            "POST",
+            "/mcp",
+            body=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": bearer_header},
+        )
+        self.assertEqual(st_ok, 200)
+        self.assertGreaterEqual(len(json.loads(body_ok)["result"]["tools"]), 6)
+
+        # 3. Local LLM discovery endpoint.
+        with patch("gui.server.discover_local_llms", return_value=[{"name": "Ollama (本机)", "base_url": "http://127.0.0.1:11434/v1", "models": ["qwen2.5:7b"]}]):
+            st_d, _, body_d = self._raw_request("POST", "/api/providers/discover-local", body=b"{}", headers=auth)
+            self.assertEqual(st_d, 200)
+            self.assertEqual(json.loads(body_d)["discovered"][0]["models"], ["qwen2.5:7b"])
+
+        # 4. Schedule mode weekdays skips Saturday, weekly only fires on matching weekday.
+        meta = {}
+        values = {
+            "schedule_enabled": True,
+            "daily_summary_time": "23:30",
+            "schedule_mode": "weekdays",
+            "schedule_weekday": 4,
+            "active_provider_id": "p1",
+            "selected_groups": [{"id": "g1@chatroom", "name": "工作群"}],
+            "first_backfill": {"g1@chatroom": "2026-09-18T00:00"},
+        }
+        mgr = GUIStateManager.__new__(GUIStateManager)
+        mgr.reader = SimpleNamespace(connected=True)
+        mgr.settings = SimpleNamespace(get=lambda k, d=None: values.get(k, d))
+        mgr.storage = SimpleNamespace(
+            get_meta=lambda k, d=None: meta.get(k, d),
+            set_meta=lambda k, v: meta.__setitem__(k, v),
+        )
+        mgr.should_exit = False
+        mgr._stop_scheduler = threading.Event()
+        mgr.active_summary_job_id = lambda: ""
+        mgr.get_summary_job = lambda _jid: {"status": "completed"}
+        fired = []
+        mgr.start_summary_job = lambda gids, *_a, **_kw: (fired.append(gids) or "j1")
+
+        # 2026-09-19 is Saturday (weekday=5) -> weekdays mode must NOT fire.
+        with patch("gui.server.threading.Thread") as t_cls:
+            mgr._scheduler_tick(now=datetime(2026, 9, 19, 23, 31, 0))
+            t_cls.assert_not_called()
+
+        # Weekly mode set to Friday (4): 2026-09-18 is Friday (weekday=4) -> MUST fire.
+        values["schedule_mode"] = "weekly"
+        values["schedule_weekday"] = 4
+        with patch("gui.server.threading.Thread") as t_cls:
+            mgr._scheduler_tick(now=datetime(2026, 9, 18, 23, 32, 0))
+            t_cls.call_args.kwargs["target"]()
+        self.assertEqual(fired, [["g1@chatroom"]])
+
+        # 5. Static UI hooks for v1.8 present.
+        _, _, html_bytes = self._raw_request("GET", "/")
+        html_text = html_bytes.decode("utf-8")
+        for needle in ('id="togglePrivateChats"', 'id="scheduleMode"', 'id="btnDiscoverLocalLLM"', 'id="mcpEnabled"', 'id="btnCopyMcpConfig"'):
+            self.assertIn(needle, html_text)
+        _, _, js_bytes = self._raw_request("GET", "/app.js")
+        js_text = js_bytes.decode("utf-8")
+        for needle in ("discoverLocalLLMs", "saveMcpSettings", "copyMcpConfig", "togglePrivateChats"):
+            self.assertIn(needle, js_text)
+
+        # 6. Clear live messages endpoint works cleanly.
+        self.manager.live_messages = [{"time": "10:00:00", "sender": "张三", "content": "hi", "group": "研发群"}]
+        st_clr, _, _ = self._raw_request("POST", "/api/messages/live/clear", body=b"{}", headers=auth)
+        self.assertEqual(st_clr, 200)
+        self.assertEqual(self.manager.live_messages, [])
+        self.assertIn('id="btnClearLive"', html_text)
+        self.assertIn("loadCheckedTodoSet", js_text)
+
+    def test_v18_noise_filters_custom_templates_period_stats_and_import_symmetry(self):
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+
+        # 1. Save noise filters via API and verify settings persistence.
+        st_f, _, body_f = self._raw_request(
+            "POST",
+            "/api/settings/filters",
+            body=json.dumps({"ignored_senders": "机器人, 广告号", "ignored_keywords": "签到, 收到"}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_f, 200)
+        f_data = json.loads(body_f)
+        self.assertEqual(f_data["ignored_senders"], ["机器人", "广告号"])
+        self.assertEqual(f_data["ignored_keywords"], ["签到", "收到"])
+
+        # 2. Save custom template, bind it to a group, verify bookmarks expose it, then test export/import round-trip.
+        st_tpl, _, body_tpl = self._raw_request(
+            "POST",
+            "/api/templates/save",
+            body=json.dumps({"name": "周报精简", "instruction": "按完成项、风险项与下周计划三段总结"}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_tpl, 200)
+        saved_tpl = json.loads(body_tpl)["template"]
+        tid = saved_tpl["id"]
+        self.assertTrue(tid.startswith("custom_"))
+
+        st_bind, _, _ = self._raw_request(
+            "POST",
+            "/api/settings/group-templates",
+            body=json.dumps({"group_templates": {"g1@chatroom": tid}}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_bind, 200)
+        self.manager.settings.update({"schedule_mode": "weekly", "schedule_weekday": 2, "summary_template": tid})
+
+        st_ex, _, body_ex = self._raw_request("GET", "/api/settings/export", headers=auth)
+        self.assertEqual(st_ex, 200)
+        ex_payload = json.loads(body_ex)
+        self.assertEqual(ex_payload["settings"]["ignored_senders"], ["机器人", "广告号"])
+        self.assertEqual(ex_payload["settings"]["schedule_mode"], "weekly")
+        self.assertEqual(ex_payload["settings"]["schedule_weekday"], 2)
+        self.assertEqual(len(ex_payload["settings"]["custom_templates"]), 1)
+
+        # Reset settings then import backup -> verify lossless restoration including custom template binding!
+        self.manager.settings.update({
+            "ignored_senders": [],
+            "ignored_keywords": [],
+            "custom_templates": [],
+            "group_templates": {},
+            "summary_template": "general",
+            "schedule_mode": "daily",
+            "schedule_weekday": 4,
+        })
+        st_im, _, _ = self._raw_request(
+            "POST",
+            "/api/settings/import",
+            body=json.dumps(ex_payload, ensure_ascii=False).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_im, 200)
+        self.assertEqual(self.manager.settings.get("ignored_senders"), ["机器人", "广告号"])
+        self.assertEqual(self.manager.settings.get("schedule_mode"), "weekly")
+        self.assertEqual(self.manager.settings.get("schedule_weekday"), 2)
+        self.assertEqual(self.manager.settings.get("summary_template"), tid)
+        self.assertEqual(self.manager.settings.get("group_templates"), {"g1@chatroom": tid})
+
+        # 3. Deleting custom template cleans up summary_template and group_templates automatically.
+        st_del, _, _ = self._raw_request(
+            "POST",
+            "/api/templates/delete",
+            body=json.dumps({"id": tid}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_del, 200)
+        self.assertEqual(self.manager.settings.get("summary_template"), "general")
+        self.assertEqual(self.manager.settings.get("group_templates"), {})
+
+        # 4. Period range stats endpoint aggregates cached multi-day summaries.
+        from core.models import ChatMessage
+        from core.stats_engine import StatsEngine
+        stats_engine = StatsEngine()
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "研发群", "member_count": 3}
+        self.manager.storage.replace_daily_summary(
+            "g1@chatroom",
+            stats_engine.compute_daily_summary(
+                [ChatMessage(datetime(2026, 9, 15, 11, 0), "研发群", "张三", "周二更新", sender_id="u1")],
+                "研发群", "2026-09-15",
+            ),
+        )
+        self.manager.storage.replace_daily_summary(
+            "g1@chatroom",
+            stats_engine.compute_daily_summary(
+                [ChatMessage(datetime(2026, 9, 16, 11, 5), "研发群", "张三", "周三上线", sender_id="u1")],
+                "研发群", "2026-09-16",
+            ),
+        )
+        st_rng, _, body_rng = self._raw_request("GET", "/api/stats/range?group_id=g1@chatroom&days=7", headers=auth)
+        self.assertEqual(st_rng, 200)
+        rng_data = json.loads(body_rng)
+        self.assertEqual(rng_data["days_covered"], 2)
+        self.assertEqual(rng_data["total_messages"], 2)
+
+        # 5. Static HTML & JS hooks for noise filters, custom templates, multi-turn Q&A & period stats.
+        _, _, html_bytes = self._raw_request("GET", "/")
+        html_text = html_bytes.decode("utf-8")
+        for needle in (
+            'id="ignoredSendersInput"',
+            'id="ignoredKeywordsInput"',
+            'id="customTemplateName"',
+            'id="btnResetAskHistory"',
+            'id="statsScope"',
+        ):
+            self.assertIn(needle, html_text)
+        _, _, js_bytes = self._raw_request("GET", "/app.js")
+        js_text = js_bytes.decode("utf-8")
+        for needle in (
+            "saveNoiseFilters",
+            "saveCustomTemplate",
+            "deleteCustomTemplate",
+            "renderAskThread",
+            "seedFollowupAskFromSummary",
+            "/api/stats/range",
+        ):
+            self.assertIn(needle, js_text)
+
+    def test_v18_resource_net_retry_failed_group_and_mcp_streamable_http_compliance(self):
+        from core.models import ChatMessage
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+
+        # 1. Pure-memory resource net endpoint extracts links/files and respects noise filters.
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "研发群", "member_count": 5}
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda gid, gname, _s, _e: [
+                ChatMessage(datetime(2026, 9, 17, 10, 0), gname, "张三", "[链接] 接口文档 (https://docs.example.com/api)", sender_id="u1", msg_type="link"),
+                ChatMessage(datetime(2026, 9, 17, 10, 2), gname, "李四", "[文件] 发布说明.pdf (1.2 MB)", sender_id="u2", msg_type="file"),
+                ChatMessage(datetime(2026, 9, 17, 10, 4), gname, "广告机器人", "https://spam.example.com", sender_id="bot"),
+            ],
+            self_display_names=lambda _gid: [],
+        )
+        self.manager.settings.update({"ignored_senders": ["广告机器人"], "ignored_keywords": []})
+        st_r, _, body_r = self._raw_request(
+            "POST",
+            "/api/messages/resources",
+            body=json.dumps({
+                "group_ids": ["g1@chatroom"],
+                "start": "2026-09-17T00:00",
+                "end": "2026-09-17T23:59",
+                "resource_type": "all",
+            }).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_r, 200)
+        res_data = json.loads(body_r)
+        self.assertTrue(res_data["success"])
+        self.assertEqual(res_data["total"], 2)
+        self.assertEqual(res_data["counts"]["link"], 1)
+        self.assertEqual(res_data["counts"]["file"], 1)
+
+        # 2. Single-group retry endpoint retries only the failed group and merges into existing job.
+        self.manager.summary_jobs["retry-job"] = {
+            "id": "retry-job",
+            "status": "completed",
+            "progress": 100,
+            "message": "总结完成",
+            "provider_id": "p1",
+            "template_id": "general",
+            "keyword": "",
+            "start": "2026-09-17T00:00:00",
+            "end": "2026-09-17T23:59:00",
+            "custom_prompt": "",
+            "recent_limit": None,
+            "redact_pii": False,
+            "results": {"ok@chatroom": {"summary": {"group_name": "正常群", "core_summary": "已有"}, "markdown": "已有"}},
+            "errors": {"g1@chatroom": "临时超时"},
+        }
+        fake_client = SimpleNamespace(
+            profile={"model": "deepseek-chat"},
+            chat=lambda _s, _u: {"content": json.dumps({"core_summary": "重试成功"}, ensure_ascii=False), "usage": {"total_tokens": 20}},
+        )
+        with patch.object(self.manager, "_client", return_value=fake_client):
+            st_retry, _, body_retry = self._raw_request(
+                "POST",
+                "/api/summary/retry-group",
+                body=json.dumps({"id": "retry-job", "group_id": "g1@chatroom"}).encode("utf-8"),
+                headers=auth,
+            )
+        self.assertEqual(st_retry, 200)
+        retry_payload = json.loads(body_retry)
+        self.assertTrue(retry_payload["success"])
+        self.assertIn("g1@chatroom", retry_payload["job"]["results"])
+        self.assertIn("ok@chatroom", retry_payload["job"]["results"])
+        self.assertNotIn("g1@chatroom", retry_payload["job"]["errors"])
+
+        # 3. MCP Streamable HTTP compliance: GET -> 405, DELETE -> 204, POST batch -> list.
+        self.manager.settings.set_mcp(enabled=True, redact_pii=True, rotate_token=True)
+        mcp_token = self.manager.settings.mcp_config()["token"]
+        mcp_headers = {"Content-Type": "application/json", "Authorization": f"Bearer {mcp_token}"}
+        st_get, hdr_get, _ = self._raw_request("GET", "/mcp", headers=mcp_headers)
+        self.assertEqual(st_get, 405)
+        self.assertIn("POST", hdr_get.get("Allow", ""))
+
+        st_del, _, _ = self._raw_request("DELETE", "/mcp", headers=mcp_headers)
+        self.assertEqual(st_del, 204)
+
+        st_batch, _, body_batch = self._raw_request(
+            "POST",
+            "/mcp",
+            body=json.dumps([
+                {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                {"jsonrpc": "2.0", "id": 2, "method": "prompts/list"},
+            ]).encode("utf-8"),
+            headers=mcp_headers,
+        )
+        self.assertEqual(st_batch, 200)
+        batch_data = json.loads(body_batch)
+        self.assertEqual(len(batch_data), 2)
+        self.assertEqual(batch_data[1]["result"]["prompts"][0]["name"], "daily_briefing")
+
+        # 4. Static UI hooks for resource net, single-group retry & session token counter.
+        _, _, html_bytes = self._raw_request("GET", "/")
+        html_text = html_bytes.decode("utf-8")
+        for needle in ('id="tabBtnResources"', 'id="btnExtractResources"', 'id="btnCopyResourcesMd"', 'id="sessionTokenBadge"'):
+            self.assertIn(needle, html_text)
+        _, _, js_bytes = self._raw_request("GET", "/app.js")
+        js_text = js_bytes.decode("utf-8")
+        for needle in ("extractSharedResources", "copyResourcesMarkdown", "retrySummaryGroup", "recordSessionTokens"):
+            self.assertIn(needle, js_text)
+
+    def test_duplicate_summary_deduplication_and_force_refresh(self):
+        from core.models import ChatMessage
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "研发群", "member_count": 3}
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda gid, gname, _s, _e, progress=None: [
+                ChatMessage(datetime(2026, 9, 17, 10, 0), gname, "张三", "今晚发版确认", sender_id="u1"),
+            ],
+            self_display_names=lambda _gid: [],
+        )
+        llm_calls = {"n": 0}
+
+        class CountingClient:
+            profile = {"model": "deepseek-chat"}
+
+            def chat(self, _s, _u):
+                llm_calls["n"] += 1
+                return {
+                    "content": json.dumps({"core_summary": f"第 {llm_calls['n']} 次生成"}, ensure_ascii=False),
+                    "usage": {"total_tokens": 30},
+                }
+
+        def run_and_wait(force_refresh=False):
+            with patch.object(self.manager, "_client", return_value=CountingClient()):
+                st, _, body = self._raw_request(
+                    "POST",
+                    "/api/summary/run",
+                    body=json.dumps({
+                        "group_ids": ["g1@chatroom"],
+                        "start": "2026-09-17T00:00",
+                        "end": "2026-09-17T23:59",
+                        "provider_id": "p1",
+                        "force_refresh": force_refresh,
+                    }).encode("utf-8"),
+                    headers=auth,
+                )
+                self.assertEqual(st, 200)
+                jid = json.loads(body)["job_id"]
+                for _ in range(80):
+                    job = self.manager.get_summary_job(jid)
+                    if job and job.get("status") in {"completed", "failed"}:
+                        return job
+                    time.sleep(0.02)
+            raise AssertionError("job timed out")
+
+        job1 = run_and_wait(force_refresh=False)
+        self.assertEqual(llm_calls["n"], 1)
+        self.assertFalse(job1["results"]["g1@chatroom"]["summary"].get("deduplicated", False))
+
+        # Second identical run hits in-memory deduplication cache (0 extra LLM calls!).
+        job2 = run_and_wait(force_refresh=False)
+        self.assertEqual(llm_calls["n"], 1)
+        self.assertTrue(job2["results"]["g1@chatroom"]["summary"].get("deduplicated"))
+
+        # Third run with force_refresh=True bypasses dedup and calls LLM fresh.
+        job3 = run_and_wait(force_refresh=True)
+        self.assertEqual(llm_calls["n"], 2)
+
+    def test_anonymized_download_sender_filtered_search_and_offline_topic_history_api(self):
+        from core.models import ChatMessage
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+
+        # 1. Anonymized download strips real member names and phones from Markdown & HTML.
+        self.manager.summary_jobs["anon-job"] = {
+            "id": "anon-job",
+            "status": "completed",
+            "results": {
+                "g1@chatroom": {
+                    "summary": {
+                        "group_name": "研发群",
+                        "start": "2026-09-17 00:00:00",
+                        "end": "2026-09-17 23:59:00",
+                        "message_count": 5,
+                        "core_summary": "张三确认联系 13900001111。",
+                        "topics": [],
+                        "decisions": [],
+                        "action_items": [{"task": "跟进", "owner": "张三", "deadline": "今晚", "evidence": []}],
+                        "links_files": [],
+                        "open_questions": [],
+                        "active_members": [{"name": "张三", "contribution": "推进"}],
+                    },
+                    "markdown": "# 研发群\n张三 13900001111\n",
+                }
+            },
+            "errors": {},
+        }
+        st_md, _, body_md = self._raw_request(
+            "GET", "/api/summary/download?id=anon-job&group_id=g1@chatroom&format=md&anonymize=1", headers=auth,
+        )
+        self.assertEqual(st_md, 200)
+        md_text = body_md.decode("utf-8")
+        self.assertNotIn("张三", md_text)
+        self.assertNotIn("13900001111", md_text)
+        self.assertIn("成员A", md_text)
+
+        # 2. Search messages supports sender-only and sender+keyword filtering with facets.
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "研发群", "member_count": 3}
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda gid, gname, _s, _e: [
+                ChatMessage(datetime(2026, 9, 17, 10, 0), gname, "张三", "发版准备好了", sender_id="u1"),
+                ChatMessage(datetime(2026, 9, 17, 10, 1), gname, "李四", "发版检查通过", sender_id="u2"),
+            ],
+        )
+        st_s, _, body_s = self._raw_request(
+            "POST",
+            "/api/messages/search",
+            body=json.dumps({
+                "group_ids": ["g1@chatroom"],
+                "start": "2026-09-17T00:00",
+                "end": "2026-09-17T23:59",
+                "keyword": "",
+                "sender": "李四",
+            }).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_s, 200)
+        s_data = json.loads(body_s)
+        self.assertEqual(s_data["total_matched"], 1)
+        self.assertEqual(s_data["results"][0]["sender"], "李四")
+        self.assertEqual(s_data["senders"][0]["sender"], "李四")
+
+        # 3. Offline topic history API returns cached SQLite topic hits & sender-filtered export works cleanly.
+        self.manager.storage.replace_daily_topics("g1@chatroom", "2026-09-17", [{"word": "压测", "count": 6}])
+        st_t, _, body_t = self._raw_request("GET", "/api/stats/topics?q=%E5%8E%8B%E6%B5%8B", headers=auth)
+        self.assertEqual(st_t, 200)
+        t_data = json.loads(body_t)
+        self.assertEqual(len(t_data["topics"]), 1)
+        self.assertEqual(t_data["topics"][0]["hit_count"], 6)
+
+        st_exp, _, body_exp = self._raw_request(
+            "GET",
+            "/api/messages/export?group_id=g1@chatroom&start=2026-09-17T00:00&end=2026-09-17T23:59&format=md&sender=%E6%9D%8E%E5%9B%9B",
+            headers=auth,
+        )
+        self.assertEqual(st_exp, 200)
+        exp_text = body_exp.decode("utf-8")
+        self.assertIn("李四", exp_text)
+        self.assertNotIn("张三", exp_text)
+
+        # 4. Static UI hooks for windowed pagination, sender search, offline topic history, anonymized export & force refresh.
+        _, _, html_bytes = self._raw_request("GET", "/")
+        html_text = html_bytes.decode("utf-8")
+        for needle in (
+            'id="msgSearchSender"',
+            'id="topicHistoryInput"',
+            'id="btnSearchTopicHistory"',
+            'id="summaryForceRefresh"',
+        ):
+            self.assertIn(needle, html_text)
+        _, _, js_bytes = self._raw_request("GET", "/app.js")
+        js_text = js_bytes.decode("utf-8")
+        for needle in ("LIST_PAGE_SIZE", "anonymize=1", "searchOfflineTopicHistory", "renderSearchResultsPage"):
+            self.assertIn(needle, js_text)
+
 
 if __name__ == "__main__":
     unittest.main()

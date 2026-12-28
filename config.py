@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 APP_NAME = "微信群聊 AI 总结助手"
-APP_VERSION = "1.7"
+APP_VERSION = "1.8"
 GITHUB_REPOSITORY = "Mole-33/wechat-chat-summary"
 
 if getattr(sys, "frozen", False):
@@ -63,6 +63,14 @@ DEFAULT_CONFIG = {
     "vault_dir": "",
     "vault_auto_schedule": False,
     "poster_theme": "deepseek",
+    "include_private_chats": False,
+    "schedule_mode": "daily",
+    "schedule_weekday": 4,
+    "mcp_enabled": False,
+    "mcp_redact_pii": True,
+    "ignored_senders": [],
+    "ignored_keywords": [],
+    "custom_templates": [],
 }
 
 PROVIDER_DEFAULTS = {
