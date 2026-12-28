@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 APP_NAME = "微信群聊 AI 总结助手"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.3"
 GITHUB_REPOSITORY = "Mole-33/wechat-chat-summary"
 
 if getattr(sys, "frozen", False):
@@ -50,15 +50,20 @@ DEFAULT_CONFIG = {
     "proxy_url": "",
     "schedule_enabled": False,
     "first_backfill": {},
+    "summary_template": "general",
+    "custom_prompt": "",
 }
 
 PROVIDER_DEFAULTS = {
     "openai": {"name": "OpenAI", "base_url": "https://api.openai.com/v1"},
     "deepseek": {"name": "DeepSeek", "base_url": "https://api.deepseek.com"},
+    "kimi": {"name": "Kimi (Moonshot)", "base_url": "https://api.moonshot.cn/v1"},
+    "gemini": {"name": "Google Gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai"},
     "qwen": {"name": "通义千问", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1"},
     "zhipu": {"name": "智谱", "base_url": "https://open.bigmodel.cn/api/paas/v4"},
     "doubao": {"name": "豆包", "base_url": "https://ark.cn-beijing.volces.com/api/v3"},
     "siliconflow": {"name": "硅基流动", "base_url": "https://api.siliconflow.cn/v1"},
     "minimax": {"name": "MiniMax", "base_url": "https://api.minimax.cn/v1"},
+    "openrouter": {"name": "OpenRouter", "base_url": "https://openrouter.ai/api/v1"},
     "custom": {"name": "自定义兼容接口", "base_url": ""},
 }

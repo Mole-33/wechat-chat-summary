@@ -430,6 +430,37 @@ select.form-control{cursor:pointer}
   border-color:color-mix(in srgb,var(--ds-blue) 45%,transparent);
 }
 .summary-controls{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px}
+.summary-controls-4{grid-template-columns:1fr 1fr 1fr 1fr}
+.preset-bookmark{border-color:color-mix(in srgb,var(--amber) 45%,var(--line-strong));color:var(--amber)}
+.preset-bookmark:hover{background:var(--amber-bg);color:var(--amber)}
+.summary-extra{
+  margin-top:12px;padding:9px 13px;
+  border:1px solid var(--line);border-radius:var(--radius-md);
+  background:var(--surface);
+}
+.summary-extra summary{cursor:pointer;color:var(--ds-blue-bright);font-size:12px;font-weight:500;user-select:none}
+.summary-extra-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px 12px;margin-top:8px}
+.summary-extra-grid label{margin:2px 0 0}
+.highlights-list{display:flex;flex-direction:column;gap:8px;margin:6px 0}
+.hl-quote{
+  margin:0;padding:10px 14px;
+  border-radius:var(--radius-md);
+  background:var(--surface);
+  border:1px solid var(--line);
+  border-left:3px solid var(--ds-sky);
+}
+.hl-quote p{margin:0;color:var(--text);font-size:13.5px;line-height:1.6}
+.hl-quote footer{margin-top:4px;font-size:11.5px;color:var(--muted)}
+.hl-quote footer strong{color:var(--ds-blue-bright)}
+.hl-ctx{margin-left:6px;color:var(--text-soft)}
+.search-results{
+  margin-top:12px;max-height:320px;overflow:auto;
+  display:flex;flex-direction:column;gap:8px;padding-right:2px;
+}
+.search-results mark{
+  background:color-mix(in srgb,var(--amber) 34%,transparent);
+  color:var(--text);padding:0 3px;border-radius:4px;
+}
 .summary-action-row{margin-top:14px;align-items:center}
 .action-row{margin-top:14px;flex-wrap:wrap}
 .summary-history-select{width:auto;min-width:220px;max-width:350px;height:36px;margin-left:auto;font-size:12px;border-radius:var(--radius-pill)}
@@ -770,7 +801,7 @@ select.form-control{cursor:pointer}
   .app-header{position:relative;top:0;border-radius:20px;align-items:flex-start;flex-wrap:wrap;padding:14px}
   .header-actions{width:100%;flex-wrap:wrap;justify-content:flex-start}
   .brand-copy p{display:none}
-  .setup-grid,.kpi-grid,.summary-controls,.settings-columns,.dashboard-side{grid-template-columns:1fr}
+  .setup-grid,.kpi-grid,.summary-controls,.summary-controls-4,.summary-extra-grid,.settings-columns,.dashboard-side{grid-template-columns:1fr}
   .setup-grid article:last-child{grid-column:auto}
   .kpi-grid{grid-template-columns:1fr 1fr}
   .panel-header{flex-wrap:wrap}

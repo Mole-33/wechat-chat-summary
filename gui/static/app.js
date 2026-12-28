@@ -20,6 +20,8 @@ const state = {
   statsSortDir: "desc",
   status: {},
   connecting: false,
+  bookmarks: {},
+  templates: [],
   startupNotice: "",
   monitorNotice: "",
   sessionExpired: false,
@@ -94,11 +96,14 @@ function renderSafeValue(value) {
 const providerDefaults = {
   openai: ["OpenAI", "https://api.openai.com/v1"],
   deepseek: ["DeepSeek", "https://api.deepseek.com"],
+  kimi: ["Kimi (Moonshot)", "https://api.moonshot.cn/v1"],
+  gemini: ["Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai"],
   qwen: ["通义千问", "https://dashscope.aliyuncs.com/compatible-mode/v1"],
   zhipu: ["智谱", "https://open.bigmodel.cn/api/paas/v4"],
   doubao: ["豆包", "https://ark.cn-beijing.volces.com/api/v3"],
   siliconflow: ["硅基流动", "https://api.siliconflow.cn/v1"],
   minimax: ["MiniMax", "https://api.minimax.cn/v1"],
+  openrouter: ["OpenRouter", "https://openrouter.ai/api/v1"],
   custom: ["自定义兼容接口", ""],
 };
 
@@ -126,6 +131,7 @@ async function api(path, options = {}) {
     path === "/api/providers/models" ||
     path === "/api/wechat/connect" ||
     path === "/api/monitor/start" ||
+    path === "/api/messages/search" ||
     path.startsWith("/api/stats/today") ||
     path === "/api/report/excel";
   const effectiveTimeout = typeof timeoutMs === "number" ? timeoutMs : isLongOp ? 180000 : 30000;
@@ -255,11 +261,57 @@ async function loadSettings() {
   if (firstSelected && savedBackfill[firstSelected.id]) {
     $("firstBackfill").value = savedBackfill[firstSelected.id].slice(0, 16);
   }
+  if ($("summaryTemplate") && state.settings.summary_template) {
+    if ([...$("summaryTemplate").options].some((o) => o.value === state.settings.summary_template)) {
+      $("summaryTemplate").value = state.settings.summary_template;
+    }
+  }
+  if ($("summaryCustomPrompt") && typeof state.settings.custom_prompt === "string") {
+    $("summaryCustomPrompt").value = state.settings.custom_prompt;
+  }
   if (state.settings.secrets_warning) {
     toast(state.settings.secrets_warning, "error");
   }
   renderProviders();
   refreshGroupSelects();
+}
+
+async function loadSummaryBookmarks() {
+  try {
+    const data = await api("/api/summary/bookmarks");
+    state.bookmarks = data.bookmarks || {};
+    if (Array.isArray(data.templates) && data.templates.length) {
+      state.templates = data.templates;
+      const sel = $("summaryTemplate");
+      if (sel) {
+        const prev = sel.value || state.settings.summary_template || "general";
+        sel.innerHTML = "";
+        data.templates.forEach((t) => sel.add(new Option(t.name, t.id)));
+        if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+      }
+    }
+    updateBookmarkButtonState();
+  } catch (_) {}
+}
+
+function latestBookmarkForSelected() {
+  const chosen = statsGroupOptions();
+  const stamps = chosen
+    .map((g) => state.bookmarks[g.id])
+    .filter((v) => typeof v === "string" && v.trim());
+  if (!stamps.length) return "";
+  // Use the earliest bookmark among selected groups so no group misses messages.
+  stamps.sort();
+  return stamps[0];
+}
+
+function updateBookmarkButtonState() {
+  const btn = $("btnPresetBookmark");
+  if (!btn) return;
+  const stamp = latestBookmarkForSelected();
+  btn.title = stamp
+    ? `从上次总结截止时间（${stamp.replace("T", " ").slice(0, 16)}）继续增量总结`
+    : "完成任意一次总结后，可一键接续上次截止时间";
 }
 
 async function syncGroupsFromServer() {
@@ -398,10 +450,23 @@ async function connectWechat() {
     const data = await api("/api/wechat/connect", { method: "POST", body: JSON.stringify({ account }) });
     state.groups = data.groups || [];
     state.liveVersion = -1;
-    state.status = { ...state.status, connected: true, account: data.account || { account } };
+    state.status = {
+      ...state.status,
+      connected: true,
+      account: data.account || { account },
+      startup_state: data.auto_monitor_started ? "starting_monitor" : state.status.startup_state,
+    };
     renderGroups();
     await refreshStatus();
-    toast(`已连接 ${data.account.nickname || data.account.wxid || data.account.account || "当前账号"}`, "success");
+    loadSummaryBookmarks();
+    const label = data.account.nickname || data.account.wxid || data.account.account || "当前账号";
+    toast(
+      data.auto_monitor_started ? `已连接 ${label}，正在自动启动实时读取` : `已连接 ${label}`,
+      "success"
+    );
+    if (data.auto_monitor_started) {
+      setTimeout(() => refreshStatus(), 1500);
+    }
     if ($("statsGroup").value) {
       refreshStats().catch(() => {});
     }
@@ -554,8 +619,17 @@ async function saveGroups() {
     await api("/api/groups/select", { method: "POST", body: JSON.stringify({ groups }) });
     await loadSettings();
     refreshGroupSelects();
+    updateBookmarkButtonState();
     toggleGroupDropdown(false);
-    toast("群聊选择已保存", "success");
+    toast(
+      state.status.connected && !state.status.is_monitoring
+        ? "群聊选择已保存，已自动启动实时读取"
+        : "群聊选择已保存",
+      "success"
+    );
+    if (state.status.connected && !state.status.is_monitoring) {
+      setTimeout(() => refreshStatus(), 1200);
+    }
     if ($("statsGroup").value) refreshStats().catch(() => {});
   } catch (e) {
     toast(e.message, "error");
@@ -1044,7 +1118,9 @@ function applySummaryPreset(preset) {
   const now = new Date();
   let start = new Date(now);
   let end = new Date(now);
-  if (preset === "today") {
+  if (preset === "last1h") {
+    start = new Date(now.getTime() - 60 * 60 * 1000);
+  } else if (preset === "today") {
     start.setHours(0, 0, 0, 0);
   } else if (preset === "yesterday") {
     start.setDate(start.getDate() - 1);
@@ -1053,9 +1129,26 @@ function applySummaryPreset(preset) {
     end.setHours(23, 59, 0, 0);
   } else if (preset === "last24h") {
     start = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+  } else if (preset === "thisweek") {
+    const day = now.getDay();
+    const diffToMonday = day === 0 ? 6 : day - 1;
+    start.setDate(now.getDate() - diffToMonday);
+    start.setHours(0, 0, 0, 0);
   } else if (preset === "last7d") {
     start = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
     start.setHours(0, 0, 0, 0);
+  } else if (preset === "since_last") {
+    const stamp = latestBookmarkForSelected();
+    if (!stamp) {
+      toast("暂无上次总结书签，完成一次总结后即可一键续读", "error");
+      return;
+    }
+    const parsed = new Date(stamp);
+    if (Number.isNaN(parsed.getTime()) || parsed >= now) {
+      toast("上次总结时间已是最新，无需续读或请手动调整时间", "error");
+      return;
+    }
+    start = parsed;
   }
   $("summaryStart").value = inputTime(start);
   $("summaryEnd").value = inputTime(end);
@@ -1146,9 +1239,20 @@ async function runSummary() {
   setSummaryStatusBadge("queued", "准备中");
   $("summaryResults").innerHTML = '<div class="empty-state whale-empty"><p><strong>小鲸鱼正在潜海提炼</strong> · 正在读取聊天记录并调用 AI 生成结构化总结…</p></div>';
   try {
+    const templateId = $("summaryTemplate")?.value || "general";
+    const customPrompt = ($("summaryCustomPrompt")?.value || "").trim();
+    const keyword = ($("summaryKeyword")?.value || "").trim();
     const data = await api("/api/summary/run", {
       method: "POST",
-      body: JSON.stringify({ group_ids: groups.map((g) => g.id), start, end, provider_id: providerId }),
+      body: JSON.stringify({
+        group_ids: groups.map((g) => g.id),
+        start,
+        end,
+        provider_id: providerId,
+        template_id: templateId,
+        custom_prompt: customPrompt,
+        keyword,
+      }),
     });
     state.jobId = data.job_id;
     state.jobPollFailures = 0;
@@ -1264,6 +1368,7 @@ async function pollJob() {
       setSummaryRunningUI(false);
       $("btnRunSummary").textContent = "再次开始总结";
       loadSummaryHistory(jobId);
+      loadSummaryBookmarks();
       return;
     }
     scheduleJobPoll(900);
@@ -1316,7 +1421,19 @@ function renderSummaryResults(job) {
   if (entries.length > 1) {
     const bar = document.createElement("div");
     bar.className = "summary-batch-bar";
-    bar.innerHTML = `<span>本次共生成 <strong>${entries.length}</strong> 个群聊总结</span><button type="button" class="btn btn-tonal btn-xs copy-all-summary">一键复制全部 Markdown</button>`;
+    bar.innerHTML = `<span>本次共生成 <strong>${entries.length}</strong> 个群聊总结</span><div class="summary-tools"><button type="button" class="btn btn-tonal btn-xs copy-all-wechat">复制全部微信纯文本</button><button type="button" class="btn btn-secondary btn-xs copy-all-summary">复制全部 Markdown</button></div>`;
+    bar.querySelector(".copy-all-wechat").onclick = async () => {
+      try {
+        const combined = entries
+          .map(([, item]) => String(item.wechat_text || item.markdown || "").trim())
+          .filter(Boolean)
+          .join("\n\n────────────\n\n");
+        await copyText(combined);
+        toast(`已复制全部 ${entries.length} 个群的微信纯文本总结`, "success");
+      } catch (err) {
+        toast(err.message || "复制失败", "error");
+      }
+    };
     bar.querySelector(".copy-all-summary").onclick = async () => {
       try {
         const combined = entries
@@ -1324,7 +1441,7 @@ function renderSummaryResults(job) {
           .filter(Boolean)
           .join("\n\n---\n\n");
         await copyText(combined);
-        toast(`已复制全部 ${entries.length} 个群聊总结`, "success");
+        toast(`已复制全部 ${entries.length} 个群聊 Markdown`, "success");
       } catch (err) {
         toast(err.message || "复制失败", "error");
       }
@@ -1338,45 +1455,82 @@ function renderSummaryResults(job) {
     const chunkText = Number(s.chunk_count) > 1 ? ` · 分 ${fmt(s.chunk_count)} 段` : "";
     const elapsedText =
       typeof s.elapsed_seconds === "number" && s.elapsed_seconds > 0 ? ` · 耗时 ${s.elapsed_seconds}s` : "";
+    const tplBadge = s.template_name ? `<span class="meta-pill">${escapeHtml(s.template_name)}</span>` : "";
+    const kwBadge = s.keyword ? `<span class="meta-pill">关键词：${escapeHtml(s.keyword)}</span>` : "";
     const actionItems = Array.isArray(s.action_items) ? s.action_items : [];
+    const highlights = Array.isArray(s.highlights) ? s.highlights : [];
     const copyTodosBtn = actionItems.length
       ? '<button type="button" class="btn btn-tonal btn-xs copy-todos-btn">复制待办</button>'
       : "";
+    const optionalSection = (title, items, format, extraHeader = "") => {
+      if (!Array.isArray(items) || !items.length) return "";
+      const head = extraHeader
+        ? `<h4 class="section-row"><span>${title}</span>${extraHeader}</h4>`
+        : `<h4>${title}</h4>`;
+      return `${head}${listHtml(items, format)}`;
+    };
+    const highlightsBlock = highlights.length
+      ? `<h4>群聊金句</h4><div class="highlights-list">${highlights
+          .map((h) => {
+            if (h && typeof h === "object") {
+              const ctx = h.context ? `<span class="hl-ctx">${escapeHtml(h.context)}</span>` : "";
+              return `<blockquote class="hl-quote"><p>“${escapeHtml(h.quote || "")}”</p><footer>— <strong>${escapeHtml(
+                h.sender || "群友"
+              )}</strong> ${escapeHtml(h.time || "")} ${ctx}</footer></blockquote>`;
+            }
+            return `<blockquote class="hl-quote"><p>“${escapeHtml(h)}”</p></blockquote>`;
+          })
+          .join("")}</div>`
+      : "";
     const card = document.createElement("article");
     card.className = "summary-card";
-    card.innerHTML = `<header><div><h3>${escapeHtml(s.group_name)}</h3><p>${escapeHtml(s.start)} 至 ${escapeHtml(
+    card.innerHTML = `<header><div><h3>${escapeHtml(s.group_name)}${tplBadge}${kwBadge}</h3><p>${escapeHtml(s.start)} 至 ${escapeHtml(
       s.end
-    )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button type="button" class="btn btn-tonal btn-xs copy-summary">复制</button><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
+    )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button type="button" class="btn btn-tonal btn-xs copy-wechat" title="无星号纯文本排版，适合直接粘贴发到微信群">复制微信纯文本</button><button type="button" class="btn btn-secondary btn-xs copy-summary">复制 MD</button><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
-    )}&group_id=${encodeURIComponent(gid)}&format=md">Markdown</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
+    )}&group_id=${encodeURIComponent(gid)}&format=md">MD</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
     )}&group_id=${encodeURIComponent(gid)}&format=html">HTML</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
-    )}&group_id=${encodeURIComponent(gid)}&format=txt">文本</a><button type="button" class="btn btn-secondary btn-xs toggle-summary-card" aria-expanded="true">收起</button></div></header><div class="summary-content"><h4>核心摘要</h4><p class="summary-hero">${escapeHtml(
+    )}&group_id=${encodeURIComponent(gid)}&format=wechat">纯文本</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
+      job.id
+    )}&group_id=${encodeURIComponent(gid)}&format=json">JSON</a><button type="button" class="btn btn-secondary btn-xs toggle-summary-card" aria-expanded="true">收起</button></div></header><div class="summary-content"><h4>核心摘要</h4><p class="summary-hero">${escapeHtml(
       s.core_summary || "暂无"
     )}</p><h4>主要话题</h4>${listHtml(
       s.topics,
       (x) => `<strong>${escapeHtml(x.title || "话题")}</strong>：${escapeHtml(x.summary || "")}`
-    )}<h4>关键结论</h4>${listHtml(s.decisions, (x) => escapeHtml(x.text || ""))}<h4 class="section-row"><span>待办事项</span>${copyTodosBtn}</h4>${listHtml(
+    )}${optionalSection("关键结论", s.decisions, (x) => escapeHtml(x.text || ""))}${optionalSection(
+      "待办事项",
       actionItems,
       (x) =>
         `${escapeHtml(x.task || "")}<span class="meta-pill">负责人：${escapeHtml(x.owner || "未明确")}</span><span class="meta-pill">截止：${escapeHtml(
           x.deadline || "未明确"
-        )}</span>`
-    )}<h4>重要链接/文件</h4>${listHtml(
+        )}</span>`,
+      copyTodosBtn
+    )}${highlightsBlock}${optionalSection(
+      "重要链接/文件",
       s.links_files,
       (x) =>
         `${escapeHtml(x.type || "内容")}：${renderSafeValue(x.value || "")}（${escapeHtml(x.sender || "")} ${escapeHtml(
           x.time || ""
         )}）`
-    )}<h4>未解决问题</h4>${listHtml(s.open_questions, (x) => escapeHtml(x.question || ""))}<h4>活跃成员</h4>${listHtml(
+    )}${optionalSection("未解决问题", s.open_questions, (x) => escapeHtml(x.question || ""))}${optionalSection(
+      "活跃成员",
       s.active_members,
       (x) => `<strong>${escapeHtml(x.name || "")}</strong>：${escapeHtml(x.contribution || "")}`
     )}</div>`;
+    card.querySelector(".copy-wechat").onclick = async () => {
+      try {
+        await copyText(item.wechat_text || item.markdown || "");
+        toast("已复制微信纯文本总结，可直接粘贴发群", "success");
+      } catch (err) {
+        toast(err.message || "复制失败", "error");
+      }
+    };
     card.querySelector(".copy-summary").onclick = async () => {
       try {
         await copyText(item.markdown || "");
-        toast("总结已复制", "success");
+        toast("Markdown 总结已复制", "success");
       } catch (err) {
         toast(err.message || "复制失败", "error");
       }
@@ -1424,6 +1578,93 @@ function renderSummaryResults(job) {
     box.appendChild(e);
   });
   if (!box.children.length) box.innerHTML = '<div class="empty-state">没有生成可用结果</div>';
+}
+
+function highlightKeywordHtml(text, keyword) {
+  const escaped = escapeHtml(text || "");
+  const terms = String(keyword || "")
+    .split(/[\s|]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 1)
+    .slice(0, 8);
+  if (!terms.length) return escaped;
+  const pattern = terms.map((t) => escapeHtml(t).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  try {
+    return escaped.replace(new RegExp(`(${pattern})`, "gi"), "<mark>$1</mark>");
+  } catch (_) {
+    return escaped;
+  }
+}
+
+async function searchLocalMessages() {
+  const keyword = ($("msgSearchInput")?.value || "").trim();
+  if (!keyword) return toast("请输入要搜索的关键词", "error");
+  const groups = selectedGroups();
+  if (!groups.length) return toast("请先连接微信并选择群聊", "error");
+  const start = $("summaryStart").value;
+  const end = $("summaryEnd").value;
+  if (!start || !end) return toast("请先选择时间范围", "error");
+  const btn = $("btnMsgSearch");
+  const badge = $("msgSearchBadge");
+  const box = $("msgSearchResults");
+  const aiBtn = $("btnMsgSearchSummarize");
+  btn.disabled = true;
+  btn.textContent = "检索中…";
+  if (badge) {
+    badge.className = "badge badge-cyan";
+    badge.textContent = "检索中";
+  }
+  try {
+    const data = await api("/api/messages/search", {
+      method: "POST",
+      body: JSON.stringify({
+        group_ids: groups.map((g) => g.id),
+        start,
+        end,
+        keyword,
+        limit: 200,
+      }),
+    });
+    const list = data.results || [];
+    if (badge) {
+      badge.className = `badge ${list.length ? "badge-green" : "badge-gray"}`;
+      badge.textContent = data.truncated ? `${data.total_matched} 条（显示前 ${list.length}）` : `${list.length} 条命中`;
+    }
+    if (aiBtn) aiBtn.classList.toggle("hidden", !list.length);
+    box.classList.remove("hidden");
+    box.innerHTML = "";
+    if (!list.length) {
+      box.innerHTML = '<div class="empty-state compact">当前时间范围内未找到匹配消息</div>';
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    list.forEach((m) => {
+      const el = document.createElement("div");
+      el.className = `live-item${m.is_self ? " is-self" : ""}`;
+      el.innerHTML = `<header><strong>${escapeHtml(m.sender)} · ${escapeHtml(m.group)}</strong><span class="live-item-right"><button type="button" class="live-copy-btn">复制</button><time>${escapeHtml(
+        m.time
+      )}</time></span></header><p>${highlightKeywordHtml(m.content, keyword)}</p>`;
+      el.querySelector(".live-copy-btn").onclick = async () => {
+        try {
+          await copyText(`[${m.time}] ${m.sender} (${m.group}): ${m.content}`);
+          toast("已复制命中消息", "success");
+        } catch (err) {
+          toast(err.message || "复制失败", "error");
+        }
+      };
+      frag.appendChild(el);
+    });
+    box.appendChild(frag);
+  } catch (e) {
+    if (badge) {
+      badge.className = "badge badge-red";
+      badge.textContent = "检索失败";
+    }
+    toast(e.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "搜索消息";
+  }
 }
 
 async function saveSchedule() {
@@ -1532,6 +1773,25 @@ function bind() {
   $("btnRunSummary").onclick = runSummary;
   if ($("btnCancelSummary")) $("btnCancelSummary").onclick = cancelSummary;
   if ($("summaryHistorySelect")) $("summaryHistorySelect").onchange = (e) => viewSummaryHistoryJob(e.target.value);
+  if ($("btnMsgSearch")) $("btnMsgSearch").onclick = searchLocalMessages;
+  if ($("msgSearchInput")) {
+    $("msgSearchInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        searchLocalMessages();
+      }
+    });
+  }
+  if ($("btnMsgSearchSummarize")) {
+    $("btnMsgSearchSummarize").onclick = () => {
+      const kw = ($("msgSearchInput")?.value || "").trim();
+      if (!kw) return;
+      if ($("summaryKeyword")) $("summaryKeyword").value = kw;
+      if ($("summaryExtraDetails")) $("summaryExtraDetails").open = true;
+      $("summaryPanel")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      runSummary();
+    };
+  }
   $("btnSaveSchedule").onclick = saveSchedule;
   document.addEventListener("click", (event) => {
     if (!$("groupSelect").contains(event.target)) toggleGroupDropdown(false);
@@ -1690,6 +1950,7 @@ async function init() {
   await loadAccounts();
   await refreshStatus();
   await loadSummaryHistory();
+  await loadSummaryBookmarks();
   if (state.status.connected) {
     await syncGroupsFromServer();
   } else if ($("statsGroup").value) {

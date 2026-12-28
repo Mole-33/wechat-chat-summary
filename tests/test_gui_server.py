@@ -978,6 +978,143 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         mgr._restore_saved_session_worker("acct", [{"id": "g1@chatroom", "name": "旧名"}])
         self.assertNotEqual(mgr.startup_state, "error")
 
+    def test_connect_and_select_groups_auto_start_monitoring_in_background(self):
+        mgr = GUIStateManager.__new__(GUIStateManager)
+        saved_values = {
+            "selected_account": "",
+            "selected_groups": [{"id": "g1@chatroom", "name": "研发群"}],
+        }
+        mgr.settings = SimpleNamespace(
+            get=lambda k, d=None: saved_values.get(k, d),
+            set=lambda k, v: saved_values.__setitem__(k, v),
+        )
+        mgr._lock = threading.RLock()
+        mgr._db_lock = threading.RLock()
+        mgr.should_exit = False
+        mgr.is_monitoring = False
+        mgr._conn_generation = 0
+        mgr._connecting = False
+        mgr.startup_state = "idle"
+        mgr.startup_message = ""
+        mgr.account_info = {}
+        mgr.groups = {}
+        mgr.stop_monitoring = lambda: None
+
+        started = []
+
+        class FakeReader:
+            connected = True
+
+            def connect(self, _acct):
+                return {"account": "acct-1", "wxid": "wxid_1", "nickname": "测试"}
+
+            def groups(self):
+                return [{"id": "g1@chatroom", "name": "研发群", "member_count": 5}]
+
+            def close(self):
+                pass
+
+        mgr.reader = FakeReader()
+        mgr.start_monitoring = lambda: (started.append("started"), {"success": True, "message": "已自动开启"})[1]
+
+        with patch("gui.server.threading.Thread") as thread_cls:
+            res = mgr.connect("acct-1")
+            self.assertTrue(res["auto_monitor_started"])
+            self.assertEqual(mgr.startup_state, "starting_monitor")
+            thread_cls.call_args.kwargs["target"]()
+
+        self.assertEqual(started, ["started"])
+        self.assertEqual(mgr.startup_state, "monitoring")
+
+        # Also auto-starts when saving groups after connecting with no prior selection.
+        started.clear()
+        mgr.is_monitoring = False
+        with patch("gui.server.threading.Thread") as thread_cls:
+            mgr.select_groups([{"id": "g1@chatroom", "name": "研发群"}])
+            thread_cls.call_args.kwargs["target"]()
+        self.assertEqual(started, ["started"])
+
+    def test_bookmarks_templates_wechat_download_and_local_message_search(self):
+        from config import PROVIDER_DEFAULTS
+        from core.models import ChatMessage
+        from core.stats_engine import StatsEngine
+
+        for kind in ("kimi", "gemini", "openrouter"):
+            self.assertIn(kind, PROVIDER_DEFAULTS)
+
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+        self.manager.groups = {"g1@chatroom": {"id": "g1@chatroom", "name": "研发群"}}
+        self.manager.storage.set_meta("last_manual_summary_end:g1@chatroom", "2026-09-17T18:00:00")
+
+        st, _, body = self._raw_request("GET", "/api/summary/bookmarks", headers=auth)
+        self.assertEqual(st, 200)
+        parsed = json.loads(body)
+        self.assertEqual(parsed["bookmarks"]["g1@chatroom"], "2026-09-17T18:00:00")
+        self.assertGreaterEqual(len(parsed["templates"]), 6)
+
+        self.manager.summary_jobs["w-job"] = {
+            "id": "w-job",
+            "status": "completed",
+            "results": {
+                "g1@chatroom": {
+                    "summary": {
+                        "group_name": "研发群",
+                        "start": "2026-09-17 00:00:00",
+                        "end": "2026-09-17 18:00:00",
+                        "message_count": 3,
+                        "core_summary": "完成发布准备",
+                        "topics": [],
+                        "decisions": [],
+                        "action_items": [],
+                        "highlights": [],
+                        "links_files": [],
+                        "open_questions": [],
+                        "active_members": [],
+                    },
+                    "markdown": "# 研发群",
+                }
+            },
+            "errors": {},
+        }
+        st_w, _, body_w = self._raw_request(
+            "GET", "/api/summary/download?id=w-job&group_id=g1@chatroom&format=wechat", headers=auth
+        )
+        self.assertEqual(st_w, 200)
+        self.assertIn("【核心摘要】", body_w.decode("utf-8"))
+
+        self.manager.engine = StatsEngine(filter_system_messages=True)
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda _gid, _gname, _s, _e: [
+                ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", "发版清单已确认", sender_id="u1"),
+                ChatMessage(datetime(2026, 9, 17, 10, 5), "研发群", "系统", '"张三"撤回了一条消息', sender_id="sys"),
+                ChatMessage(datetime(2026, 9, 17, 10, 10), "研发群", "李四", "午饭吃什么", sender_id="u2"),
+            ],
+        )
+        st_s, _, body_s = self._raw_request(
+            "POST",
+            "/api/messages/search",
+            body=json.dumps({
+                "group_ids": ["g1@chatroom"],
+                "start": "2026-09-17T00:00",
+                "end": "2026-09-17T23:59",
+                "keyword": "发版",
+            }).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_s, 200)
+        res_s = json.loads(body_s)
+        self.assertEqual(res_s["total_matched"], 1)
+        self.assertEqual(res_s["results"][0]["sender"], "张三")
+
+        _, _, html_bytes = self._raw_request("GET", "/")
+        html_text = html_bytes.decode("utf-8")
+        self.assertIn('id="summaryTemplate"', html_text)
+        self.assertIn('id="btnPresetBookmark"', html_text)
+        self.assertIn('id="btnMsgSearch"', html_text)
+        _, _, js_bytes = self._raw_request("GET", "/app.js")
+        self.assertIn("复制微信纯文本", js_bytes.decode("utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
