@@ -92,7 +92,11 @@ def _probe_instance_port(port: int, timeout: float = 0.2) -> bool:
         try:
             req = urllib.request.Request(f"http://127.0.0.1:{port}{endpoint}", method="GET")
             with _LOCAL_OPENER.open(req, timeout=timeout) as response:
-                payload = json.loads(response.read().decode("utf-8"))
+                try:
+                    raw = response.read(65536)
+                except TypeError:
+                    raw = response.read()
+                payload = json.loads(raw.decode("utf-8"))
             if payload.get("app_name") == APP_NAME:
                 return True
         except Exception:
@@ -173,6 +177,8 @@ def find_free_port(start_port: int = PORT_START) -> int:
     for port in range(start_port, PORT_END + 1):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             try:
+                if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
                 sock.bind(("127.0.0.1", port))
                 return port
             except OSError:
@@ -235,11 +241,11 @@ def launch_default_browser(url: str) -> bool:
 def _create_single_instance_mutex():
     if sys.platform != "win32":
         return None, False
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
     kernel32.CreateMutexW.restype = wintypes.HANDLE
     handle = kernel32.CreateMutexW(None, False, "Local\\WeChatAISummary-0E5F9A31")
-    already_exists = kernel32.GetLastError() == 183
+    already_exists = ctypes.get_last_error() == 183
     return handle, already_exists
 
 

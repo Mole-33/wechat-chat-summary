@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import concurrent.futures
+import html
 import json
 import re
 import threading
 import time
+import urllib.parse
 from datetime import datetime
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from core.ai_client import APIClientCancelledError, CompatibleAIClient
+from core.ai_client import APIClientCancelledError, APIClientError, CompatibleAIClient
 from core.models import ChatMessage
 
 
@@ -280,14 +282,17 @@ def _call_and_parse(
     repair_prompt = (
         "上一次输出未能解析为合法 JSON。请仅将以下内容修复并转换为符合要求的合法 JSON，"
         "不得新增事实，不要包含解释或 Markdown 代码围栏。\n"
-        f"{SCHEMA_INSTRUCTION}\n\n待修复内容：\n{cleaned}"
+        f"{SCHEMA_INSTRUCTION}\n\n待修复内容：\n{cleaned[:24_000]}"
     )
-    repair_resp = _invoke_chat(client, SYSTEM_PROMPT, repair_prompt, cancel_event=cancel_event)
+    try:
+        repair_resp = _invoke_chat(client, SYSTEM_PROMPT, repair_prompt, cancel_event=cancel_event)
+    except APIClientError:
+        return parsed
     with usage_lock:
         usage_totals["repair_calls"] = usage_totals.get("repair_calls", 0) + 1
         _accumulate_usage(usage_totals, repair_resp.get("usage"))
-    repaired, _ = _try_parse_json(str(repair_resp.get("content") or ""))
-    return repaired
+    repaired, repair_ok = _try_parse_json(str(repair_resp.get("content") or ""))
+    return repaired if repair_ok else parsed
 
 
 def _group_partials_by_token_limit(partials: List[Dict], limit: int) -> List[List[Dict]]:
@@ -336,6 +341,47 @@ def _resolve_int_setting(
     return max(low, min(value, high))
 
 
+def _run_parallel_indexed(
+    fn: Callable[[Any, Optional[threading.Event]], Tuple[int, Dict]],
+    items: List[Any],
+    max_workers: int,
+    cancel_event: Optional[threading.Event],
+) -> List[Dict]:
+    """Run indexed worker tasks concurrently with responsive cancel and sibling abort."""
+    results: List[Optional[Dict]] = [None] * len(items)
+    worker_cancel = threading.Event()
+    if cancel_event is not None and cancel_event.is_set():
+        worker_cancel.set()
+        raise SummaryCancelledError("总结任务已取消")
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+    pending = {executor.submit(fn, item, worker_cancel) for item in items}
+    try:
+        while pending:
+            if cancel_event is not None and cancel_event.is_set():
+                worker_cancel.set()
+                raise SummaryCancelledError("总结任务已取消")
+            wait_timeout = 0.2 if cancel_event is not None else None
+            done, pending = concurrent.futures.wait(
+                pending,
+                timeout=wait_timeout,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            for future in done:
+                if cancel_event is not None and cancel_event.is_set():
+                    worker_cancel.set()
+                    raise SummaryCancelledError("总结任务已取消")
+                slot, value = future.result()
+                results[slot] = value
+    except BaseException:
+        worker_cancel.set()
+        executor.shutdown(wait=False, cancel_futures=True)
+        raise
+    else:
+        executor.shutdown(wait=True)
+    return [item for item in results if item is not None]
+
+
 def summarize_messages(
     client: CompatibleAIClient,
     group_name: str,
@@ -379,53 +425,48 @@ def summarize_messages(
         "api_calls": 0, "repair_calls": 0,
     }
 
-    def check_cancelled() -> None:
-        if cancel_event is not None and cancel_event.is_set():
+    def check_cancelled(active_cancel: Optional[threading.Event] = None) -> None:
+        if (cancel_event is not None and cancel_event.is_set()) or (
+            active_cancel is not None and active_cancel.is_set()
+        ):
             raise SummaryCancelledError("总结任务已取消")
 
     def emit_progress(step: int, total: int, text: str) -> None:
         if progress:
             progress(min(step, total), total, text)
 
-    def summarize_chunk(index: int, chunk: str) -> Tuple[int, Dict]:
+    def summarize_chunk(
+        index: int, chunk: str, active_cancel: Optional[threading.Event] = None,
+    ) -> Tuple[int, Dict]:
         nonlocal completed_calls
-        check_cancelled()
+        effective_cancel = active_cancel if active_cancel is not None else cancel_event
+        check_cancelled(effective_cancel)
         with progress_lock:
             emit_progress(completed_calls, total_calls, f"正在调用 AI 总结第 {index}/{total_chunks} 段")
         prompt = (
             f"群聊：{group_name}\n时间范围：{start:%Y-%m-%d %H:%M:%S} 至 {end:%Y-%m-%d %H:%M:%S}\n"
             f"这是第 {index}/{total_chunks} 段消息。\n{SCHEMA_INSTRUCTION}\n\n消息：\n{chunk}"
         )
-        parsed = _call_and_parse(client, prompt, usage_totals, usage_lock, cancel_event=cancel_event)
+        parsed = _call_and_parse(client, prompt, usage_totals, usage_lock, cancel_event=effective_cancel)
         with progress_lock:
             completed_calls += 1
             emit_progress(completed_calls, total_calls, f"已完成第 {index}/{total_chunks} 段")
         return index - 1, parsed
 
-    partials: List[Optional[Dict]] = [None] * total_chunks
     if total_chunks == 1 or workers == 1:
+        partials: List[Optional[Dict]] = [None] * total_chunks
         for index, chunk in enumerate(chunks, 1):
-            slot, parsed = summarize_chunk(index, chunk)
+            slot, parsed = summarize_chunk(index, chunk, cancel_event)
             partials[slot] = parsed
+        current_level: List[Dict] = [item for item in partials if item is not None]
     else:
         pool_size = min(workers, total_chunks)
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=pool_size)
-        futures = [
-            executor.submit(summarize_chunk, index, chunk)
-            for index, chunk in enumerate(chunks, 1)
-        ]
-        try:
-            for future in concurrent.futures.as_completed(futures):
-                check_cancelled()
-                slot, parsed = future.result()
-                partials[slot] = parsed
-        except BaseException:
-            executor.shutdown(wait=False, cancel_futures=True)
-            raise
-        else:
-            executor.shutdown(wait=True)
-
-    current_level: List[Dict] = [item for item in partials if item is not None]
+        current_level = _run_parallel_indexed(
+            lambda item, ev: summarize_chunk(item[0], item[1], ev),
+            list(enumerate(chunks, 1)),
+            pool_size,
+            cancel_event,
+        )
 
     # Hierarchical reduce: keep every merge payload within effective_merge_limit.
     round_num = 0
@@ -442,11 +483,14 @@ def summarize_messages(
 
         is_final_merge = len(batches) == 1
 
-        def merge_batch(batch_index: int, batch: List[Dict]) -> Tuple[int, Dict]:
+        def merge_batch(
+            batch_index: int, batch: List[Dict], active_cancel: Optional[threading.Event] = None,
+        ) -> Tuple[int, Dict]:
             nonlocal completed_calls
             if len(batch) == 1:
                 return batch_index, batch[0]
-            check_cancelled()
+            effective_cancel = active_cancel if active_cancel is not None else cancel_event
+            check_cancelled(effective_cancel)
             label = (
                 "正在调用 AI 合并分段总结"
                 if is_final_merge
@@ -461,7 +505,7 @@ def summarize_messages(
                 f"{SCHEMA_INSTRUCTION}\n\n分段结果：\n"
                 f"{json.dumps(batch, ensure_ascii=False, separators=(',', ':'))}"
             )
-            merged = _call_and_parse(client, merge_prompt, usage_totals, usage_lock, cancel_event=cancel_event)
+            merged = _call_and_parse(client, merge_prompt, usage_totals, usage_lock, cancel_event=effective_cancel)
             done_label = (
                 "分段总结合并完成"
                 if is_final_merge
@@ -472,31 +516,21 @@ def summarize_messages(
                 emit_progress(completed_calls, total_calls, done_label)
             return batch_index, merged
 
-        next_level: List[Optional[Dict]] = [None] * len(batches)
         mergeable_count = sum(1 for b in batches if len(b) > 1)
         if mergeable_count <= 1 or workers == 1:
+            next_level: List[Optional[Dict]] = [None] * len(batches)
             for idx, batch in enumerate(batches):
-                slot, merged = merge_batch(idx, batch)
+                slot, merged = merge_batch(idx, batch, cancel_event)
                 next_level[slot] = merged
+            current_level = [item for item in next_level if item is not None]
         else:
             pool_size = min(workers, mergeable_count)
-            executor = concurrent.futures.ThreadPoolExecutor(max_workers=pool_size)
-            futures = [
-                executor.submit(merge_batch, idx, batch)
-                for idx, batch in enumerate(batches)
-            ]
-            try:
-                for future in concurrent.futures.as_completed(futures):
-                    check_cancelled()
-                    slot, merged = future.result()
-                    next_level[slot] = merged
-            except BaseException:
-                executor.shutdown(wait=False, cancel_futures=True)
-                raise
-            else:
-                executor.shutdown(wait=True)
-
-        current_level = [item for item in next_level if item is not None]
+            current_level = _run_parallel_indexed(
+                lambda item, ev: merge_batch(item[0], item[1], ev),
+                list(enumerate(batches)),
+                pool_size,
+                cancel_event,
+            )
 
     result = current_level[0]
     result["group_name"] = group_name
@@ -529,7 +563,10 @@ def summary_to_markdown(summary: Dict) -> str:
     ]
     usage = summary.get("usage")
     if isinstance(usage, dict) and int(usage.get("total_tokens") or 0) > 0:
-        meta_parts.append(f"消耗 {int(usage['total_tokens']):,} Tokens")
+        prompt_t = int(usage.get("prompt_tokens") or 0)
+        comp_t = int(usage.get("completion_tokens") or 0)
+        detail = f"（输入 {prompt_t:,} / 输出 {comp_t:,}）" if (prompt_t or comp_t) else ""
+        meta_parts.append(f"消耗 {int(usage['total_tokens']):,} Tokens{detail}")
     elapsed = summary.get("elapsed_seconds")
     if isinstance(elapsed, (int, float)) and elapsed > 0:
         meta_parts.append(f"耗时 {elapsed}s")
@@ -574,3 +611,132 @@ def summary_to_markdown(summary: Dict) -> str:
                 evidence = ""
             lines.append(f"- {line}" + (f"\n  - 依据：{evidence}" if evidence else ""))
     return "\n".join(lines).strip() + "\n"
+
+
+def _safe_html_link(value: object) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if raw.lower().startswith(("http://", "https://")) and not any(ch.isspace() for ch in raw):
+        parsed = urllib.parse.urlsplit(raw)
+        if parsed.scheme in {"http", "https"} and parsed.netloc:
+            escaped = html.escape(raw, quote=True)
+            return f'<a href="{escaped}" target="_blank" rel="noopener noreferrer">{escaped}</a>'
+    return html.escape(raw, quote=True)
+
+
+def summary_to_html(summary: Dict) -> str:
+    """Render a self-contained, XSS-safe, print-ready DeepSeek-styled HTML summary report."""
+    esc = lambda v: html.escape(str(v or ""), quote=True)
+
+    def evidence_html(items) -> str:
+        if not isinstance(items, list):
+            return f'<div class="ev">依据：{esc(items)}</div>' if items else ""
+        out = []
+        for item in items:
+            if isinstance(item, dict):
+                out.append(
+                    f'<div class="ev">依据：{esc(item.get("sender", "未知"))} · '
+                    f'{esc(item.get("time", ""))}：“{esc(item.get("quote", ""))}”</div>'
+                )
+            elif item:
+                out.append(f'<div class="ev">依据：{esc(item)}</div>')
+        return "".join(out)
+
+    meta_parts = [
+        f"时间：{esc(summary.get('start', ''))} 至 {esc(summary.get('end', ''))}",
+        f"{int(summary.get('message_count') or 0):,} 条文字消息",
+    ]
+    usage = summary.get("usage")
+    if isinstance(usage, dict) and int(usage.get("total_tokens") or 0) > 0:
+        prompt_t = int(usage.get("prompt_tokens") or 0)
+        comp_t = int(usage.get("completion_tokens") or 0)
+        detail = f"（输入 {prompt_t:,} / 输出 {comp_t:,}）" if (prompt_t or comp_t) else ""
+        meta_parts.append(f"消耗 {int(usage['total_tokens']):,} Tokens{detail}")
+    elapsed = summary.get("elapsed_seconds")
+    if isinstance(elapsed, (int, float)) and elapsed > 0:
+        meta_parts.append(f"耗时 {elapsed}s")
+
+    sections_spec = [
+        ("主要话题", "topics", lambda x: f"<strong>{esc(x.get('title', '话题'))}</strong>：{esc(x.get('summary', ''))}"),
+        ("关键结论", "decisions", lambda x: esc(x.get("text", ""))),
+        (
+            "待办事项",
+            "action_items",
+            lambda x: (
+                f"{esc(x.get('task', ''))}"
+                f'<span class="pill">负责人：{esc(x.get("owner", "未明确"))}</span>'
+                f'<span class="pill">截止：{esc(x.get("deadline", "未明确"))}</span>'
+            ),
+        ),
+        (
+            "重要链接/文件",
+            "links_files",
+            lambda x: (
+                f"{esc(x.get('type', '内容'))}：{_safe_html_link(x.get('value', ''))}"
+                f"（{esc(x.get('sender', ''))} {esc(x.get('time', ''))}）"
+            ),
+        ),
+        ("未解决问题", "open_questions", lambda x: esc(x.get("question", ""))),
+        ("活跃成员", "active_members", lambda x: f"<strong>{esc(x.get('name', ''))}</strong>：{esc(x.get('contribution', ''))}"),
+    ]
+
+    section_blocks = []
+    for title, key, formatter in sections_spec:
+        items = summary.get(key) or []
+        if not items:
+            body = '<p class="muted">暂无</p>'
+        else:
+            li_parts = []
+            for item in items:
+                if isinstance(item, dict):
+                    li_parts.append(f"<li>{formatter(item)}{evidence_html(item.get('evidence', []))}</li>")
+                else:
+                    li_parts.append(f"<li>{esc(item)}</li>")
+            body = f"<ul>{''.join(li_parts)}</ul>"
+        section_blocks.append(f"<section><h2>{esc(title)}</h2>{body}</section>")
+
+    group_title = esc(summary.get("group_name") or "群聊")
+    core_summary = esc(summary.get("core_summary") or "暂无")
+    meta_html = " · ".join(meta_parts)
+
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{group_title} 群聊总结</title>
+<style>
+  :root{{--bg:#f6f8fd;--card:#ffffff;--ink:#1b2234;--soft:#424e6b;--muted:#677494;--blue:#4d6bfe;--line:#e2e8f6;}}
+  *{{box-sizing:border-box}}
+  body{{margin:0;padding:28px 16px;background:var(--bg);color:var(--ink);font:14px/1.7 "Segoe UI","Microsoft YaHei UI",system-ui,sans-serif}}
+  main{{max-width:860px;margin:auto;background:var(--card);border:1px solid var(--line);border-radius:20px;padding:28px 32px;box-shadow:0 12px 32px rgba(37,63,135,.07)}}
+  header{{border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:20px}}
+  h1{{margin:0;font-size:22px;color:var(--blue)}}
+  .meta{{margin:6px 0 0;font-size:12px;color:var(--muted)}}
+  .hero{{padding:14px 18px;background:#f4f7fe;border:1px solid var(--line);border-left:4px solid var(--blue);border-radius:12px;margin:12px 0 22px;white-space:pre-wrap}}
+  h2{{margin:20px 0 8px;font-size:15px;color:var(--blue)}}
+  ul{{margin:6px 0;padding-left:20px}}
+  li{{margin:8px 0}}
+  .pill{{display:inline-block;margin-left:6px;padding:1px 8px;border-radius:999px;background:#eef2ff;color:#334899;font-size:12px}}
+  .ev{{margin-top:4px;padding-left:10px;border-left:2px solid #cbd5f5;color:var(--muted);font-size:12px}}
+  .muted{{color:var(--muted)}}
+  a{{color:var(--blue);word-break:break-all}}
+  @media print{{body{{background:#fff;padding:0}}main{{box-shadow:none;border:0;padding:0}}}}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>{group_title} 群聊总结</h1>
+    <p class="meta">{meta_html}</p>
+  </header>
+  <section>
+    <h2>核心摘要</h2>
+    <div class="hero">{core_summary}</div>
+  </section>
+  {"".join(section_blocks)}
+</main>
+</body>
+</html>
+"""

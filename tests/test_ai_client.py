@@ -381,6 +381,137 @@ class TestCompatibleAIClient(unittest.TestCase):
         self.assertIn("response_format", seen_bodies[0])
         self.assertNotIn("response_format", seen_bodies[1])
 
+    def test_json_mode_chinese_400_fallback_and_truncated_length_error(self):
+        client = CompatibleAIClient({
+            "base_url": "https://api.example/v1",
+            "api_key": "test",
+            "model": "cn-model",
+            "json_mode": True,
+        })
+
+        def respond(request, **_kwargs):
+            body = json.loads(request.data.decode("utf-8"))
+            if "response_format" in body:
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    400,
+                    "Bad Request",
+                    Message(),
+                    io.BytesIO('{"error":{"message":"该模型不支持 JSON 格式参数"}}'.encode("utf-8")),
+                )
+            return _Response({"choices": [{"message": {"content": '{"core_summary":"中文降级成功"}'}}]})
+
+        with patch.object(client.opener, "open", side_effect=respond):
+            res = client.chat("system", "user")
+        self.assertEqual(res["content"], '{"core_summary":"中文降级成功"}')
+
+        truncated_client = CompatibleAIClient({
+            "base_url": "https://api.example/v1",
+            "api_key": "test",
+            "model": "reasoner",
+        })
+        with patch.object(
+            truncated_client.opener,
+            "open",
+            return_value=_Response({"choices": [{"finish_reason": "length", "message": {"content": ""}}]}),
+        ):
+            with self.assertRaisesRegex(APIClientError, "长度上限截断"):
+                truncated_client.chat("system", "user")
+
+    def test_updater_respects_cleared_proxy_and_rejects_empty_zip_stem(self):
+        import urllib.request
+        from core.updater import UpdateManager
+
+        active_mgr = UpdateManager(
+            proxy_provider=lambda: {"proxy_url": "http://127.0.0.1:7890", "proxy_username": "", "proxy_password": ""},
+        )
+        active_handlers = [h for h in active_mgr._build_opener().handlers if isinstance(h, urllib.request.ProxyHandler)]
+        self.assertTrue(any("127.0.0.1:7890" in str(getattr(h, "proxies", {})) for h in active_handlers))
+
+        cleared_mgr = UpdateManager(
+            proxy_url="http://127.0.0.1:7890",
+            proxy_provider=lambda: {"proxy_url": "", "proxy_username": "", "proxy_password": ""},
+        )
+        cleared_handlers = [h for h in cleared_mgr._build_opener().handlers if isinstance(h, urllib.request.ProxyHandler)]
+        self.assertFalse(any("127.0.0.1:7890" in str(getattr(h, "proxies", {})) for h in cleared_handlers))
+
+        with self.assertRaisesRegex(ValueError, "必须是 .zip"):
+            cleared_mgr.stage({
+                "name": ".zip",
+                "url": "https://github.com/Mole-33/wechat-chat-summary/releases/download/v1.2/.zip",
+                "sha256": "0" * 64,
+            })
+
+    def test_provider_boolean_strings_parsed_safely(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            store = SettingsStore(root / "settings.json", root / "secrets.bin")
+            saved = store.upsert_provider({
+                "kind": "openai",
+                "api_key": "sk-test",
+                "json_mode": "false",
+                "allow_empty_api_key": "0",
+                "bypass_system_proxy": "true",
+            })
+            self.assertNotIn("json_mode", saved)
+            self.assertNotIn("allow_empty_api_key", saved)
+            self.assertTrue(saved.get("bypass_system_proxy"))
+
+    def test_bypass_system_proxy_overrides_configured_global_proxy(self):
+        import urllib.request
+
+        proxied = CompatibleAIClient(
+            {"kind": "custom", "base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5"},
+            proxy_url="http://127.0.0.1:7890",
+        )
+        proxied_handlers = [h for h in proxied.opener.handlers if isinstance(h, urllib.request.ProxyHandler)]
+        self.assertTrue(any("127.0.0.1:7890" in str(getattr(h, "proxies", {})) for h in proxied_handlers))
+
+        client = CompatibleAIClient(
+            {
+                "kind": "custom",
+                "base_url": "http://127.0.0.1:11434/v1",
+                "model": "qwen2.5",
+                "bypass_system_proxy": True,
+            },
+            proxy_url="http://127.0.0.1:7890",
+        )
+        # OpenerDirector omits ProxyHandler({}) because it adds no scheme proxy methods,
+        # ensuring neither global nor system proxies are registered.
+        proxy_handlers = [h for h in client.opener.handlers if isinstance(h, urllib.request.ProxyHandler)]
+        self.assertEqual(proxy_handlers, [])
+
+        error = urllib.error.URLError(ConnectionRefusedError(10061, "refused"))
+        with patch.object(client.opener, "open", side_effect=error):
+            with self.assertRaisesRegex(APIClientError, "目标服务器拒绝连接"):
+                client.chat("system", "user", timeout=15, max_attempts=1)
+
+    def test_non_dict_json_response_raises_api_client_error(self):
+        client = CompatibleAIClient({
+            "base_url": "https://api.example/v1",
+            "api_key": "test",
+            "model": "model-a",
+        })
+        with patch.object(client.opener, "open", return_value=_Response(["unexpected", "list"])):
+            with self.assertRaisesRegex(APIClientError, "格式异常"):
+                client.chat("system", "user")
+
+    def test_settings_store_tolerates_corrupted_collection_types(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "settings.json").write_text(
+                json.dumps({
+                    "providers": "invalid",
+                    "selected_groups": 123,
+                    "first_backfill": ["not-a-dict"],
+                }),
+                encoding="utf-8",
+            )
+            store = SettingsStore(root / "settings.json", root / "secrets.bin")
+            self.assertEqual(store.list_providers(), [])
+            self.assertEqual(store.get("selected_groups"), [])
+            self.assertEqual(store.get("first_backfill"), {})
+
 
 if __name__ == "__main__":
     unittest.main()

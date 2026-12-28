@@ -14,7 +14,8 @@
 - 支持 OpenAI、DeepSeek、通义千问、智谱、豆包、硅基流动、MiniMax 及自定义兼容接口（原生支持 Ollama / LM Studio 等本地与局域网免 API Key 接口，并可在折叠高级参数中配置超时、分段 Token、并发数、采样温度、JSON 模式与绕过系统代理）。
 - 支持多个平台配置、模型列表获取、手动模型名、删除配置、自动记住当前平台，以及带鉴权的 HTTP/HTTPS 代理（支持单独清空代理密码）。
 - 支持应用运行期间的每日增量总结（含 15 分钟休眠唤醒补触发窗口）与非阻塞异步 Windows 桌面通知。
-- 支持一键复制、Markdown/TXT 下载，以及带 Ed25519 签名、仓库绑定与 SHA-256 校验的更新检查。
+- 支持一键复制、Markdown / 可打印 HTML / JSON / TXT 下载，以及带 Ed25519 签名、仓库绑定与 SHA-256 校验的更新检查。
+- 看板采用 DeepSeek 风格与 Q 版大鲸鱼视觉，支持深色/浅色双主题切换、可排序发言排行榜、日期快捷步进、多群总结批量复制与一键复制待办清单。
 
 ## 隐私与安全设计
 
@@ -45,6 +46,7 @@ py -3.12 -m venv .venv
 ```
 
 - 仓库内置 [.github/workflows/ci.yml](.github/workflows/ci.yml)，在 `main` 分支的 `push` / `pull_request` 上自动运行 Windows Python 3.11 / 3.12 语法检查、完整 `pytest` 测试套件与前端 `node --check gui/static/app.js`。
+- 仓库内置 [.github/workflows/release.yml](.github/workflows/release.yml)，在推送/合并到 `main` 或推送 `v*` 标签时自动跑通测试、通过 PyInstaller 打包 Windows x64 便携版压缩包，并自动创建或更新对应的 GitHub Release（若在仓库 Secrets 中配置了 `UPDATE_SIGNING_PRIVATE_KEY`，将一并生成并上传 Ed25519 签名清单 `update-manifest.json`）。
 - 真实微信测试默认跳过。只有在用户明确授权了测试群和时间范围后，才可设置 `WECHAT_REAL_TEST=1` 运行 `tests/test_integration.py`。测试不得输出正文。
 
 ## 构建便携版
@@ -61,14 +63,14 @@ powershell -ExecutionPolicy Bypass -File .\tools\build_portable.ps1
 
 ```powershell
 .\.venv\Scripts\python.exe tools\build_update_manifest.py `
-  --asset "dist\WeChatAISummary-v1.1-windows-x64.zip" `
-  --url "https://github.com/Mole-33/wechat-chat-summary/releases/download/v1.1/WeChatAISummary-v1.1-windows-x64.zip" `
-  --version "1.1" --adapter-version "wechat4-1.2.2.3" `
+  --asset "dist\WeChatAISummary-v1.2-windows-x64.zip" `
+  --url "https://github.com/Mole-33/wechat-chat-summary/releases/download/v1.2/WeChatAISummary-v1.2-windows-x64.zip" `
+  --version "1.2" --adapter-version "wechat4-1.2.2.3" `
   --private-key ".secrets\update-signing-key.pem" `
   --output "dist\update-manifest.json"
 ```
 
-把 ZIP 与 `update-manifest.json` 一起上传到 GitHub Release。应用只会下载签名有效且 SHA-256 匹配的更新包。
+把 ZIP 与 `update-manifest.json` 一起上传到 GitHub Release（或在仓库 Settings → Secrets and variables → Actions 中配置 `UPDATE_SIGNING_PRIVATE_KEY` 为私钥 PEM 内容，由 `release.yml` 自动签发上传）。应用只会下载签名有效且 SHA-256 匹配的更新包。
 
 ## 第三方组件
 

@@ -30,7 +30,7 @@ class ChatMessage:
     def word_count(self) -> int:
         if self.msg_type != "text":
             return 0
-        return len(self.content.strip())
+        return len((self.content or "").strip())
 
 
 @dataclass

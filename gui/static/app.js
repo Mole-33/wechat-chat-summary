@@ -8,16 +8,88 @@ const state = {
   jobId: "",
   lastJobId: "",
   jobPollFailures: 0,
+  jobPollTimer: null,
+  jobStartedAt: 0,
+  jobElapsedTimer: null,
   liveVersion: -1,
   liveMessages: [],
   lastStats: null,
   lastStatsBrief: "",
+  statsSeq: 0,
+  statsSortKey: "count",
+  statsSortDir: "desc",
   status: {},
   startupNotice: "",
   monitorNotice: "",
   sessionExpired: false,
   timers: [],
 };
+
+function stopElapsedTicker() {
+  if (state.jobElapsedTimer) {
+    clearInterval(state.jobElapsedTimer);
+    state.jobElapsedTimer = null;
+  }
+  state.jobStartedAt = 0;
+  if ($("progressElapsed")) $("progressElapsed").textContent = "";
+}
+
+function startElapsedTicker(createdAt = "") {
+  stopElapsedTicker();
+  const parsed = createdAt ? Date.parse(createdAt) : NaN;
+  state.jobStartedAt = Number.isFinite(parsed) ? parsed : Date.now();
+  const update = () => {
+    const el = $("progressElapsed");
+    if (!el || !state.jobStartedAt) return;
+    const sec = Math.max(0, Math.floor((Date.now() - state.jobStartedAt) / 1000));
+    el.textContent = sec >= 60 ? `已用 ${Math.floor(sec / 60)}m ${sec % 60}s` : `已用 ${sec}s`;
+  };
+  update();
+  state.jobElapsedTimer = setInterval(update, 1000);
+}
+
+function clearBackgroundTimers() {
+  state.timers.forEach((id) => clearInterval(id));
+  state.timers = [];
+  if (state.jobPollTimer) {
+    clearTimeout(state.jobPollTimer);
+    state.jobPollTimer = null;
+  }
+  stopElapsedTicker();
+}
+
+function applyTheme(theme) {
+  if (theme === "light") {
+    document.documentElement.dataset.theme = "light";
+  } else {
+    delete document.documentElement.dataset.theme;
+  }
+  try {
+    localStorage.setItem("ds_theme", theme === "light" ? "light" : "dark");
+  } catch (_) {}
+}
+
+function initTheme() {
+  try {
+    const saved = localStorage.getItem("ds_theme");
+    if (saved === "light") applyTheme("light");
+  } catch (_) {}
+}
+
+function renderSafeValue(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  if (/^https?:\/\/\S+$/i.test(raw)) {
+    try {
+      const u = new URL(raw);
+      if (u.protocol === "http:" || u.protocol === "https:") {
+        const safeHref = escapeHtml(u.href);
+        return `<a class="summary-link" href="${safeHref}" target="_blank" rel="noopener noreferrer">${escapeHtml(raw)}</a>`;
+      }
+    } catch (_) {}
+  }
+  return escapeHtml(raw);
+}
 const providerDefaults = {
   openai: ["OpenAI", "https://api.openai.com/v1"],
   deepseek: ["DeepSeek", "https://api.deepseek.com"],
@@ -79,8 +151,7 @@ async function api(path, options = {}) {
     const msg = (typeof data === "object" && data?.message) || `请求失败 (${response.status})`;
     if (response.status === 403 && !state.sessionExpired) {
       state.sessionExpired = true;
-      state.timers.forEach((id) => clearInterval(id));
-      state.timers = [];
+      clearBackgroundTimers();
       toast("本地会话已失效，请重新从应用打开看板", "error");
     }
     const err = new Error(msg);
@@ -114,10 +185,9 @@ function inputTime(value) {
   return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}T${z(d.getHours())}:${z(d.getMinutes())}`;
 }
 
+const _HTML_ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 function escapeHtml(value) {
-  const d = document.createElement("div");
-  d.textContent = value == null ? "" : String(value);
-  return d.innerHTML;
+  return value == null ? "" : String(value).replace(/[&<>"']/g, (ch) => _HTML_ESC[ch]);
 }
 
 async function copyText(text) {
@@ -145,6 +215,8 @@ function debounce(fn, waitMs) {
 }
 
 async function loadAccounts() {
+  const btn = $("btnReloadAccounts");
+  if (btn) btn.disabled = true;
   try {
     const data = await api("/api/accounts");
     const select = $("accountSelect");
@@ -154,9 +226,13 @@ async function loadAccounts() {
       select.add(new Option(`${a.wxid} · ${new Date(a.last_activity * 1000).toLocaleString()}`, a.account))
     );
     const saved = state.settings.selected_account;
-    if (saved) select.value = saved;
+    if (saved && [...select.options].some((o) => o.value === saved)) {
+      select.value = saved;
+    }
   } catch (e) {
     toast(e.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -318,6 +394,7 @@ function renderGroups() {
   if (!filtered.length) {
     box.innerHTML = '<div class="empty-state compact">没有匹配的群聊</div>';
   }
+  const frag = document.createDocumentFragment();
   filtered.forEach((g) => {
     const label = document.createElement("label");
     label.className = "group-option";
@@ -333,8 +410,9 @@ function renderGroups() {
     const count = document.createElement("small");
     count.textContent = `${g.member_count || 0} 人`;
     label.append(cb, name, count);
-    box.appendChild(label);
+    frag.appendChild(label);
   });
+  box.appendChild(frag);
   updateGroupCount();
   refreshGroupSelects();
 }
@@ -430,6 +508,8 @@ async function saveGroups() {
 }
 
 async function toggleMonitor() {
+  const btn = $("btnMonitor");
+  if (btn) btn.disabled = true;
   try {
     await api(state.status.is_monitoring ? "/api/monitor/stop" : "/api/monitor/start", {
       method: "POST",
@@ -439,6 +519,8 @@ async function toggleMonitor() {
     if (state.status.is_monitoring) await loadLive(true);
   } catch (e) {
     toast(e.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -461,9 +543,31 @@ function renderLiveFeed() {
   filtered.forEach((m) => {
     const el = document.createElement("div");
     el.className = `live-item${m.is_self ? " is-self" : ""}`;
-    el.innerHTML = `<header><strong>${escapeHtml(m.sender)} · ${escapeHtml(m.group)}</strong><time>${escapeHtml(
+    el.innerHTML = `<header><strong title="点击按此发送人筛选">${escapeHtml(m.sender)} · ${escapeHtml(m.group)}</strong><span class="live-item-right"><button type="button" class="live-copy-btn" title="复制该条消息">复制</button><time>${escapeHtml(
       m.time
-    )}</time></header><p>${escapeHtml(m.content)}</p>`;
+    )}</time></span></header><p>${escapeHtml(m.content)}</p>`;
+    const senderEl = el.querySelector("strong");
+    if (senderEl) {
+      senderEl.onclick = () => {
+        const input = $("liveFilter");
+        if (!input) return;
+        const target = String(m.sender || "").trim();
+        input.value = input.value.trim() === target ? "" : target;
+        renderLiveFeed();
+      };
+    }
+    const copyBtn = el.querySelector(".live-copy-btn");
+    if (copyBtn) {
+      copyBtn.onclick = async (ev) => {
+        ev.stopPropagation();
+        try {
+          await copyText(`[${m.time}] ${m.sender} (${m.group}): ${m.content}`);
+          toast("已复制该条消息", "success");
+        } catch (err) {
+          toast(err.message || "复制失败", "error");
+        }
+      };
+    }
     frag.appendChild(el);
   });
   box.appendChild(frag);
@@ -497,6 +601,7 @@ async function loadAvailableStatsDates(groupId) {
   if (!groupId) return;
   try {
     const data = await api(`/api/stats/dates?group_id=${encodeURIComponent(groupId)}`);
+    if ($("statsGroup").value !== groupId) return;
     (data.dates || []).slice(0, 60).forEach((d) => {
       const opt = document.createElement("option");
       opt.value = d;
@@ -505,43 +610,98 @@ async function loadAvailableStatsDates(groupId) {
   } catch (_) {}
 }
 
+function todayDateStr() {
+  return inputTime(new Date()).slice(0, 10);
+}
+
+function updateStatsDayButtons() {
+  const nextBtn = $("btnStatsNextDay");
+  if (!nextBtn) return;
+  const cur = $("statsDate")?.value || "";
+  nextBtn.disabled = !cur || cur >= todayDateStr();
+}
+
+function stepStatsDate(deltaDays) {
+  const input = $("statsDate");
+  if (!input) return;
+  const base = input.value ? new Date(`${input.value}T00:00:00`) : new Date();
+  if (Number.isNaN(base.getTime())) return;
+  base.setDate(base.getDate() + deltaDays);
+  const nextStr = inputTime(base).slice(0, 10);
+  const maxStr = todayDateStr();
+  input.value = nextStr > maxStr ? maxStr : nextStr;
+  updateStatsDayButtons();
+  refreshStats();
+}
+
 async function refreshStats() {
   const groupId = $("statsGroup").value;
   const day = $("statsDate").value;
+  updateStatsDayButtons();
   if (!groupId || !day) return;
+  const seq = ++state.statsSeq;
   const btn = $("btnRefreshStats");
   btn.disabled = true;
   try {
     const s = await api(`/api/stats/today?group_id=${encodeURIComponent(groupId)}&date=${encodeURIComponent(day)}`);
+    if (seq !== state.statsSeq) return;
     renderStats(s);
     loadAvailableStatsDates(groupId);
   } catch (e) {
-    toast(e.message, "error");
+    if (seq === state.statsSeq) toast(e.message, "error");
   } finally {
-    btn.disabled = false;
+    if (seq === state.statsSeq) btn.disabled = false;
   }
+}
+
+function updateSortHeaders() {
+  document.querySelectorAll(".th-sort").forEach((th) => {
+    const key = th.dataset.sort;
+    const active = key === state.statsSortKey;
+    th.classList.toggle("sort-active", active);
+    th.setAttribute("aria-sort", active ? (state.statsSortDir === "asc" ? "ascending" : "descending") : "none");
+    const mark = th.querySelector(".sort-mark");
+    if (mark) mark.textContent = active ? (state.statsSortDir === "asc" ? "↑" : "↓") : "↕";
+  });
 }
 
 function renderLeaderboardRows() {
   const s = state.lastStats;
   const body = $("leaderboardBody");
   body.innerHTML = "";
-  const rows = s?.leaderboard || [];
+  const rows = [...(s?.leaderboard || [])];
   const q = ($("statsSearch")?.value || "").trim().toLowerCase();
   const filtered = q ? rows.filter((m) => String(m.nickname || "").toLowerCase().includes(q)) : rows;
+  const sortKey = state.statsSortKey || "count";
+  const dir = state.statsSortDir === "asc" ? 1 : -1;
+  filtered.sort((a, b) => {
+    if (sortKey === "first_time") {
+      const av = a.first_time || "99:99:99";
+      const bv = b.first_time || "99:99:99";
+      if (av !== bv) return av < bv ? -dir : dir;
+      return (a.rank || 0) - (b.rank || 0);
+    }
+    const diff = (Number(a[sortKey]) || 0) - (Number(b[sortKey]) || 0);
+    if (diff !== 0) return diff * dir;
+    return (a.rank || 0) - (b.rank || 0);
+  });
+  updateSortHeaders();
+  const frag = document.createDocumentFragment();
   filtered.forEach((m) => {
     const rank = Number(m.rank) || 0;
     const ratio = Math.max(0, Math.min(Number(m.ratio) || 0, 100));
     const tr = document.createElement("tr");
     tr.title = `平均 ${m.avg_words ?? 0} 字/条 · 末条 ${m.last_time || "--"}`;
     const selfTag = m.is_self ? '<span class="self-tag">我</span>' : "";
-    tr.innerHTML = `<td><span class="rank ${rank <= 3 ? "top" : ""}">${rank}</span></td><td><strong>${escapeHtml(
+    const rankClass = rank >= 1 && rank <= 3 ? `rank top rank-${rank}` : "rank";
+    tr.innerHTML = `<td><span class="${rankClass}">${rank}</span></td><td><strong>${escapeHtml(
       m.nickname
     )}</strong>${selfTag}</td><td>${fmt(m.count)}</td><td><div class="ratio-wrap"><span class="ratio-line"><i style="width:${ratio}%"></i></span>${ratio}%</div></td><td>${fmt(
       m.words
     )}</td><td>${escapeHtml(m.first_time || "--")}</td>`;
-    body.appendChild(tr);
+    frag.appendChild(tr);
   });
+  body.appendChild(frag);
   if (!body.children.length) {
     body.innerHTML = `<tr><td colspan="6" class="empty-cell">${
       q && rows.length ? "没有匹配的群员" : "该日期没有文字消息"
@@ -570,13 +730,15 @@ function renderStats(s) {
   const max = Math.max(...values, 1);
   values.forEach((v, h) => {
     const count = Number(v) || 0;
+    const hh = String(h).padStart(2, "0");
     const w = document.createElement("div");
-    w.className = "hour-bar-wrap";
-    w.dataset.hour = String(h).padStart(2, "0");
-    w.title = `${h}:00–${h + 1}:00 · ${count} 条`;
+    w.className = `hour-bar-wrap${s.peak_hour === h && count > 0 ? " is-peak" : ""}`;
+    w.dataset.hour = hh;
+    w.dataset.tip = `${hh}:00 · ${count}条`;
+    w.title = `${hh}:00–${String(h + 1).padStart(2, "0")}:00 · ${count} 条`;
     const b = document.createElement("i");
     b.className = "hour-bar";
-    b.style.height = `${Math.max((count / max) * 100, count ? 4 : 1)}%`;
+    b.style.height = `${Math.max((count / max) * 100, count ? 5 : 2)}%`;
     w.appendChild(b);
     chart.appendChild(w);
   });
@@ -741,7 +903,9 @@ async function fetchModels() {
 
 async function testProvider() {
   const btn = $("btnTestProvider");
+  const original = btn.textContent;
   btn.disabled = true;
+  btn.textContent = "测试中…";
   try {
     const id = await saveProvider(true);
     const data = await api("/api/providers/test", { method: "POST", body: JSON.stringify({ id }) });
@@ -750,6 +914,7 @@ async function testProvider() {
     toast(e.message, "error");
   } finally {
     btn.disabled = false;
+    btn.textContent = original;
   }
 }
 
@@ -775,14 +940,38 @@ async function saveProxy() {
   }
 }
 
+function setSummaryStatusBadge(status, text) {
+  const el = $("summaryStatus");
+  if (!el) return;
+  const clsMap = {
+    queued: "badge-cyan",
+    running: "badge-cyan",
+    cancelling: "badge-cyan",
+    completed: "badge-green",
+    failed: "badge-red",
+    cancelled: "badge-gray",
+  };
+  el.className = `badge ${clsMap[status] || "badge-gray"}`;
+  el.textContent = text;
+}
+
 function setSummaryRunningUI(running) {
   $("btnRunSummary").disabled = running;
+  if ($("summaryPanel")) $("summaryPanel").classList.toggle("is-running", running);
+  if ($("jobProgress")) $("jobProgress").classList.toggle("is-active", running);
   const cancelBtn = $("btnCancelSummary");
   if (cancelBtn) {
     cancelBtn.classList.toggle("hidden", !running);
     cancelBtn.disabled = false;
     cancelBtn.textContent = "取消总结";
   }
+  if (!running) stopElapsedTicker();
+}
+
+function setActivePreset(preset) {
+  document.querySelectorAll("[data-preset]").forEach((btn) => {
+    btn.classList.toggle("preset-active", !!preset && btn.dataset.preset === preset);
+  });
 }
 
 function applySummaryPreset(preset) {
@@ -804,6 +993,7 @@ function applySummaryPreset(preset) {
   }
   $("summaryStart").value = inputTime(start);
   $("summaryEnd").value = inputTime(end);
+  setActivePreset(preset);
 }
 
 async function cancelSummary() {
@@ -828,13 +1018,29 @@ async function cancelSummary() {
   }
 }
 
+function scheduleJobPoll(delayMs) {
+  if (state.jobPollTimer) clearTimeout(state.jobPollTimer);
+  if (state.sessionExpired) {
+    state.jobPollTimer = null;
+    return;
+  }
+  state.jobPollTimer = setTimeout(() => {
+    state.jobPollTimer = null;
+    pollJob();
+  }, delayMs);
+}
+
 function resumeActiveJob(jobId) {
+  if (state.jobPollTimer) {
+    clearTimeout(state.jobPollTimer);
+    state.jobPollTimer = null;
+  }
   state.jobId = jobId;
   state.jobPollFailures = 0;
   setSummaryRunningUI(true);
   $("btnRunSummary").textContent = "总结进行中";
   $("jobProgress").classList.remove("hidden");
-  $("summaryStatus").textContent = "正在恢复";
+  setSummaryStatusBadge("running", "正在恢复");
   $("progressText").textContent = "正在恢复总结进度";
   pollJob();
 }
@@ -871,8 +1077,8 @@ async function runSummary() {
   $("progressText").textContent = "正在创建总结任务";
   $("progressPercent").textContent = "0%";
   $("progressBar").style.width = "0%";
-  $("summaryStatus").textContent = "准备中";
-  $("summaryResults").innerHTML = '<div class="empty-state"><span>⏳</span><p>正在读取聊天记录并生成总结</p></div>';
+  setSummaryStatusBadge("queued", "准备中");
+  $("summaryResults").innerHTML = '<div class="empty-state whale-empty"><p><strong>小鲸鱼正在潜海提炼</strong> · 正在读取聊天记录并调用 AI 生成结构化总结…</p></div>';
   try {
     const data = await api("/api/summary/run", {
       method: "POST",
@@ -880,10 +1086,11 @@ async function runSummary() {
     });
     state.jobId = data.job_id;
     state.jobPollFailures = 0;
+    startElapsedTicker();
     btn.textContent = "总结进行中";
     pollJob();
   } catch (e) {
-    $("summaryStatus").textContent = "启动失败";
+    setSummaryStatusBadge("failed", "启动失败");
     $("progressText").textContent = e.message;
     setSummaryRunningUI(false);
     btn.textContent = "立即开始总结";
@@ -935,6 +1142,7 @@ async function viewSummaryHistoryJob(jobId) {
     const job = await api(`/api/summary/job?id=${encodeURIComponent(jobId)}`);
     state.lastJobId = jobId;
     $("jobProgress").classList.remove("hidden");
+    $("jobProgress").classList.toggle("is-active", ["queued", "running", "cancelling"].includes(job.status));
     $("progressText").textContent = job.message || "";
     $("progressPercent").textContent = `${job.progress || 0}%`;
     $("progressBar").style.width = `${job.progress || 0}%`;
@@ -946,7 +1154,7 @@ async function viewSummaryHistoryJob(jobId) {
       failed: "失败",
       cancelled: "已取消",
     };
-    $("summaryStatus").textContent = labels[job.status] || "处理中";
+    setSummaryStatusBadge(job.status, labels[job.status] || "处理中");
     if (job.status === "cancelled" && !Object.keys(job.results || {}).length) {
       $("summaryResults").innerHTML = '<div class="empty-state"><span>⏹</span><p>总结任务已取消</p></div>';
     } else {
@@ -964,6 +1172,9 @@ async function pollJob() {
     const job = await api(`/api/summary/job?id=${encodeURIComponent(jobId)}`);
     if (state.jobId !== jobId) return;
     state.jobPollFailures = 0;
+    if (!state.jobStartedAt && ["queued", "running", "cancelling"].includes(job.status)) {
+      startElapsedTicker(job.created_at);
+    }
     $("progressText").textContent = job.message;
     $("progressPercent").textContent = `${job.progress}%`;
     $("progressBar").style.width = `${job.progress}%`;
@@ -975,7 +1186,7 @@ async function pollJob() {
       failed: "失败",
       cancelled: "已取消",
     };
-    $("summaryStatus").textContent = labels[job.status] || "处理中";
+    setSummaryStatusBadge(job.status, labels[job.status] || "处理中");
     if (["completed", "failed", "cancelled"].includes(job.status)) {
       if (job.status === "cancelled" && !Object.keys(job.results || {}).length) {
         $("summaryResults").innerHTML = '<div class="empty-state"><span>⏹</span><p>总结任务已取消</p></div>';
@@ -989,17 +1200,17 @@ async function pollJob() {
       loadSummaryHistory(jobId);
       return;
     }
-    setTimeout(pollJob, 900);
+    scheduleJobPoll(900);
   } catch (e) {
     if (state.jobId !== jobId) return;
     state.jobPollFailures += 1;
     if (state.jobPollFailures <= 3 && e.status !== 403) {
       $("progressText").textContent = `进度连接短暂中断，正在重试（${state.jobPollFailures}/3）`;
-      setTimeout(pollJob, 1200 * state.jobPollFailures);
+      scheduleJobPoll(1200 * state.jobPollFailures);
       return;
     }
     state.jobId = "";
-    $("summaryStatus").textContent = "查询失败";
+    setSummaryStatusBadge("failed", "查询失败");
     toast(e.message, "error");
     setSummaryRunningUI(false);
     $("btnRunSummary").textContent = "重新开始总结";
@@ -1035,41 +1246,66 @@ function listHtml(items, format) {
 function renderSummaryResults(job) {
   const box = $("summaryResults");
   box.innerHTML = "";
-  Object.entries(job.results || {}).forEach(([gid, item]) => {
+  const entries = Object.entries(job.results || {});
+  if (entries.length > 1) {
+    const bar = document.createElement("div");
+    bar.className = "summary-batch-bar";
+    bar.innerHTML = `<span>本次共生成 <strong>${entries.length}</strong> 个群聊总结</span><button type="button" class="btn btn-tonal btn-xs copy-all-summary">一键复制全部 Markdown</button>`;
+    bar.querySelector(".copy-all-summary").onclick = async () => {
+      try {
+        const combined = entries
+          .map(([, item]) => String(item.markdown || "").trim())
+          .filter(Boolean)
+          .join("\n\n---\n\n");
+        await copyText(combined);
+        toast(`已复制全部 ${entries.length} 个群聊总结`, "success");
+      } catch (err) {
+        toast(err.message || "复制失败", "error");
+      }
+    };
+    box.appendChild(bar);
+  }
+  entries.forEach(([gid, item]) => {
     const s = item.summary || {};
     const usageText =
       s.usage && Number(s.usage.total_tokens) > 0 ? ` · 消耗 ${fmt(s.usage.total_tokens)} Tokens` : "";
     const chunkText = Number(s.chunk_count) > 1 ? ` · 分 ${fmt(s.chunk_count)} 段` : "";
     const elapsedText =
       typeof s.elapsed_seconds === "number" && s.elapsed_seconds > 0 ? ` · 耗时 ${s.elapsed_seconds}s` : "";
+    const actionItems = Array.isArray(s.action_items) ? s.action_items : [];
+    const copyTodosBtn = actionItems.length
+      ? '<button type="button" class="btn btn-tonal btn-xs copy-todos-btn">复制待办</button>'
+      : "";
     const card = document.createElement("article");
     card.className = "summary-card";
     card.innerHTML = `<header><div><h3>${escapeHtml(s.group_name)}</h3><p>${escapeHtml(s.start)} 至 ${escapeHtml(
       s.end
-    )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button class="btn btn-secondary copy-summary">复制</button><a class="btn btn-secondary" href="/api/summary/download?id=${encodeURIComponent(
+    )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button type="button" class="btn btn-tonal btn-xs copy-summary">复制</button><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
-    )}&group_id=${encodeURIComponent(gid)}&format=md">Markdown</a><a class="btn btn-secondary" href="/api/summary/download?id=${encodeURIComponent(
+    )}&group_id=${encodeURIComponent(gid)}&format=md">Markdown</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
-    )}&group_id=${encodeURIComponent(gid)}&format=txt">文本</a></div></header><div class="summary-content"><h4>核心摘要</h4><p>${escapeHtml(
+    )}&group_id=${encodeURIComponent(gid)}&format=html">HTML</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
+      job.id
+    )}&group_id=${encodeURIComponent(gid)}&format=txt">文本</a><button type="button" class="btn btn-secondary btn-xs toggle-summary-card" aria-expanded="true">收起</button></div></header><div class="summary-content"><h4>核心摘要</h4><p class="summary-hero">${escapeHtml(
       s.core_summary || "暂无"
     )}</p><h4>主要话题</h4>${listHtml(
       s.topics,
       (x) => `<strong>${escapeHtml(x.title || "话题")}</strong>：${escapeHtml(x.summary || "")}`
-    )}<h4>关键结论</h4>${listHtml(s.decisions, (x) => escapeHtml(x.text || ""))}<h4>待办事项</h4>${listHtml(
-      s.action_items,
+    )}<h4>关键结论</h4>${listHtml(s.decisions, (x) => escapeHtml(x.text || ""))}<h4 class="section-row"><span>待办事项</span>${copyTodosBtn}</h4>${listHtml(
+      actionItems,
       (x) =>
-        `${escapeHtml(x.task || "")}（负责人：${escapeHtml(x.owner || "未明确")}；截止：${escapeHtml(
+        `${escapeHtml(x.task || "")}<span class="meta-pill">负责人：${escapeHtml(x.owner || "未明确")}</span><span class="meta-pill">截止：${escapeHtml(
           x.deadline || "未明确"
-        )}）`
+        )}</span>`
     )}<h4>重要链接/文件</h4>${listHtml(
       s.links_files,
       (x) =>
-        `${escapeHtml(x.type || "内容")}：${escapeHtml(x.value || "")}（${escapeHtml(x.sender || "")} ${escapeHtml(
+        `${escapeHtml(x.type || "内容")}：${renderSafeValue(x.value || "")}（${escapeHtml(x.sender || "")} ${escapeHtml(
           x.time || ""
         )}）`
     )}<h4>未解决问题</h4>${listHtml(s.open_questions, (x) => escapeHtml(x.question || ""))}<h4>活跃成员</h4>${listHtml(
       s.active_members,
-      (x) => `${escapeHtml(x.name || "")}：${escapeHtml(x.contribution || "")}`
+      (x) => `<strong>${escapeHtml(x.name || "")}</strong>：${escapeHtml(x.contribution || "")}`
     )}</div>`;
     card.querySelector(".copy-summary").onclick = async () => {
       try {
@@ -1079,19 +1315,55 @@ function renderSummaryResults(job) {
         toast(err.message || "复制失败", "error");
       }
     };
+    const toggleBtn = card.querySelector(".toggle-summary-card");
+    const contentEl = card.querySelector(".summary-content");
+    if (toggleBtn && contentEl) {
+      toggleBtn.onclick = () => {
+        const collapsed = contentEl.classList.toggle("hidden");
+        toggleBtn.textContent = collapsed ? "展开" : "收起";
+        toggleBtn.setAttribute("aria-expanded", String(!collapsed));
+      };
+    }
+    const todosBtn = card.querySelector(".copy-todos-btn");
+    if (todosBtn) {
+      todosBtn.onclick = async () => {
+        const checklist = actionItems
+          .map((x) => {
+            if (x && typeof x === "object") {
+              return `- [ ] ${x.task || ""}（负责人：${x.owner || "未明确"}；截止：${x.deadline || "未明确"}）`;
+            }
+            return `- [ ] ${String(x || "")}`;
+          })
+          .join("\n");
+        try {
+          await copyText(`【${s.group_name || "群聊"}】待办事项\n${checklist}`);
+          toast(`已复制 ${actionItems.length} 条待办清单`, "success");
+        } catch (err) {
+          toast(err.message || "复制失败", "error");
+        }
+      };
+    }
     box.appendChild(card);
   });
   Object.entries(job.errors || {}).forEach(([gid, msg]) => {
     const e = document.createElement("div");
-    e.className = "security-note";
-    e.textContent = `${state.groups.find((g) => g.id === gid)?.name || gid}：${msg}`;
+    e.className = "error-note";
+    const groupName =
+      gid === "_global"
+        ? "任务异常"
+        : state.groups.find((g) => g.id === gid)?.name ||
+          (state.settings.selected_groups || []).find((g) => g.id === gid)?.name ||
+          gid;
+    e.textContent = `${groupName}：${msg}`;
     box.appendChild(e);
   });
   if (!box.children.length) box.innerHTML = '<div class="empty-state">没有生成可用结果</div>';
 }
 
 async function saveSchedule() {
-  const groups = selectedGroups();
+  const btn = $("btnSaveSchedule");
+  if (btn) btn.disabled = true;
+  const groups = statsGroupOptions();
   const first = {};
   if ($("firstBackfill").value) groups.forEach((g) => (first[g.id] = $("firstBackfill").value));
   try {
@@ -1108,6 +1380,8 @@ async function saveSchedule() {
     await loadSettings();
   } catch (e) {
     toast(e.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -1132,7 +1406,44 @@ function bind() {
   $("btnRefreshStats").onclick = refreshStats;
   $("statsGroup").onchange = refreshStats;
   $("statsDate").onchange = refreshStats;
-  if ($("statsSearch")) $("statsSearch").oninput = debounce(renderLeaderboardRows, 100);
+  if ($("btnStatsPrevDay")) $("btnStatsPrevDay").onclick = () => stepStatsDate(-1);
+  if ($("btnStatsNextDay")) $("btnStatsNextDay").onclick = () => stepStatsDate(1);
+  if ($("liveFilter")) {
+    $("liveFilter").addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && $("liveFilter").value) {
+        $("liveFilter").value = "";
+        renderLiveFeed();
+      }
+    });
+  }
+  if ($("statsSearch")) {
+    $("statsSearch").oninput = debounce(renderLeaderboardRows, 100);
+    $("statsSearch").addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && $("statsSearch").value) {
+        $("statsSearch").value = "";
+        renderLeaderboardRows();
+      }
+    });
+  }
+  document.querySelectorAll(".th-sort").forEach((th) => {
+    const toggleSort = () => {
+      const key = th.dataset.sort;
+      if (state.statsSortKey === key) {
+        state.statsSortDir = state.statsSortDir === "desc" ? "asc" : "desc";
+      } else {
+        state.statsSortKey = key;
+        state.statsSortDir = key === "first_time" ? "asc" : "desc";
+      }
+      renderLeaderboardRows();
+    };
+    th.onclick = toggleSort;
+    th.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        toggleSort();
+      }
+    });
+  });
   $("summaryProvider").onchange = (e) => {
     const providerId = e.target.value;
     state.settings.active_provider_id = providerId;
@@ -1141,8 +1452,15 @@ function bind() {
       body: JSON.stringify({ provider_id: providerId }),
     }).catch(() => {});
   };
+  if ($("btnTheme")) $("btnTheme").onclick = () => {
+    const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+    applyTheme(next);
+  };
   document.querySelectorAll("[data-preset]").forEach((btn) => {
     btn.onclick = () => applySummaryPreset(btn.dataset.preset);
+  });
+  ["summaryStart", "summaryEnd"].forEach((id) => {
+    if ($(id)) $(id).addEventListener("input", () => setActivePreset(""));
   });
   $("btnRunSummary").onclick = runSummary;
   if ($("btnCancelSummary")) $("btnCancelSummary").onclick = cancelSummary;
@@ -1155,6 +1473,18 @@ function bind() {
     if (event.key==="Escape" && !$("groupDropdown").classList.contains("hidden")) {
       toggleGroupDropdown(false);
       $("groupToggle").focus();
+      return;
+    }
+    if (
+      event.key === "/" &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName || "") &&
+      !$("settingsDialog")?.open
+    ) {
+      event.preventDefault();
+      if ($("liveFilter")) $("liveFilter").focus();
     }
   });
   document.addEventListener("visibilitychange", () => {
@@ -1165,8 +1495,22 @@ function bind() {
   });
   window.addEventListener("resize", positionGroupDropdown);
   window.addEventListener("scroll", positionGroupDropdown, { passive: true });
+  window.addEventListener("storage", (event) => {
+    if (event.key === "ds_theme") {
+      if (event.newValue === "light") {
+        document.documentElement.dataset.theme = "light";
+      } else {
+        delete document.documentElement.dataset.theme;
+      }
+    }
+  });
   $("btnSettings").onclick = () => $("settingsDialog").showModal();
   if ($("btnCloseSettings")) $("btnCloseSettings").onclick = () => $("settingsDialog").close();
+  if ($("settingsDialog")) {
+    $("settingsDialog").addEventListener("click", (e) => {
+      if (e.target === $("settingsDialog")) $("settingsDialog").close();
+    });
+  }
   if ($("settingsForm")) $("settingsForm").addEventListener("submit", (e) => e.preventDefault());
   ["summaryStart", "summaryEnd", "summaryProvider"].forEach((id) => {
     const el = $(id);
@@ -1198,11 +1542,14 @@ function bind() {
   };
   $("btnUpdate").onclick = async () => {
     const btn = $("btnUpdate");
+    const original = btn.textContent;
     btn.disabled = true;
+    btn.textContent = "正在检查…";
     try {
       const check = await api("/api/update/check", { method: "POST", body: "{}" });
       if (!check.available) return toast(check.message, "success");
       if (confirm(`发现 ${check.latest_version}，是否下载已签名更新包？`)) {
+        btn.textContent = "正在下载验证…";
         const staged = await api("/api/update/stage", { method: "POST", body: "{}" });
         toast(staged.message, "success");
       }
@@ -1210,6 +1557,7 @@ function bind() {
       toast(e.message, "error");
     } finally {
       btn.disabled = false;
+      btn.textContent = original;
     }
   };
   if ($("btnCopyBrief")) $("btnCopyBrief").onclick = async () => {
@@ -1222,14 +1570,24 @@ function bind() {
     }
   };
   $("btnExcel").onclick = async () => {
+    const groupId = $("statsGroup").value;
+    const day = $("statsDate").value;
+    if (!groupId || !day) return toast("请先选择群聊和日期", "error");
+    const btn = $("btnExcel");
+    const original = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "正在导出…";
     try {
       await api("/api/report/excel", {
         method: "POST",
-        body: JSON.stringify({ group_id: $("statsGroup").value, date: $("statsDate").value }),
+        body: JSON.stringify({ group_id: groupId, date: day }),
       });
       toast("Excel 已生成并打开", "success");
     } catch (e) {
       toast(e.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = original;
     }
   };
   $("btnReports").onclick = () =>
@@ -1237,11 +1595,12 @@ function bind() {
   if ($("btnOpenLogs")) $("btnOpenLogs").onclick = () =>
     api("/api/logs/open-folder", { method: "POST", body: "{}" }).catch((e) => toast(e.message, "error"));
   $("btnExit").onclick = async () => {
+    if (state.jobId && !confirm("当前有 AI 总结任务正在运行，确定要退出应用吗？")) return;
     try {
       await api("/api/shutdown", { method: "POST", body: "{}" });
     } catch (_) {}
     state.sessionExpired = true;
-    state.timers.forEach((id) => clearInterval(id));
+    clearBackgroundTimers();
     window.close();
     document.body.innerHTML =
       '<main style="max-width:480px;margin:20vh auto;padding:24px;text-align:center;font-family:system-ui,sans-serif"><h2>应用已安全退出</h2><p style="color:#666">本地服务已停止，现在可以直接关闭此浏览器标签页。</p></main>';
@@ -1249,6 +1608,7 @@ function bind() {
 }
 
 async function init() {
+  initTheme();
   bind();
   const now = new Date();
   const start = new Date(now);
@@ -1257,6 +1617,7 @@ async function init() {
   $("summaryEnd").value = inputTime(now);
   $("firstBackfill").value = inputTime(start);
   $("statsDate").value = inputTime(now).slice(0, 10);
+  updateStatsDayButtons();
   if ($("btnCopyBrief")) $("btnCopyBrief").disabled = true;
   await loadSettings();
   await loadAccounts();

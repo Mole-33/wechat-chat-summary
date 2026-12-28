@@ -30,6 +30,14 @@ _OPTIONAL_PROVIDER_KEYS = (
 )
 
 
+def _parse_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() not in {"", "0", "false", "no", "off", "none"}
+    return bool(value)
+
+
 def _looks_like_api_key(value: str) -> bool:
     value = str(value or "").strip()
     return value.startswith(("sk-", "sk_")) and "://" not in value
@@ -198,6 +206,20 @@ class SettingsStore:
                 except (OSError, json.JSONDecodeError) as exc:
                     LOGGER.warning("读取设置文件失败，将使用默认配置：%s", exc)
             self._settings.setdefault("providers", [])
+            if not isinstance(self._settings.get("providers"), list):
+                self._settings["providers"] = []
+            else:
+                self._settings["providers"] = [
+                    item for item in self._settings["providers"] if isinstance(item, dict)
+                ]
+            if not isinstance(self._settings.get("selected_groups"), list):
+                self._settings["selected_groups"] = []
+            else:
+                self._settings["selected_groups"] = [
+                    item for item in self._settings["selected_groups"] if isinstance(item, dict)
+                ]
+            if not isinstance(self._settings.get("first_backfill"), dict):
+                self._settings["first_backfill"] = {}
 
             self._secrets = {}
             self._secrets_load_failed = False
@@ -432,7 +454,7 @@ class SettingsStore:
                             raise ValueError("温度参数必须在 0.0–2.0 之间")
                         profile[opt_key] = round(temp_val, 3)
                     elif opt_key in {"json_mode", "allow_empty_api_key", "bypass_system_proxy"}:
-                        if bool(raw_val):
+                        if _parse_bool(raw_val):
                             profile[opt_key] = True
                     else:
                         profile[opt_key] = raw_val

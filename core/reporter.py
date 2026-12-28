@@ -63,16 +63,19 @@ class ReportGenerator:
             )
 
         lines.append("═" * 32)
-        lines.append(f"🏆 今日发言活跃榜 TOP {min(top_n, len(summary.member_stats))}：")
+        if not summary.member_stats:
+            lines.append("🏆 今日暂无群员发言记录")
+        else:
+            lines.append(f"🏆 今日发言活跃榜 TOP {min(top_n, len(summary.member_stats))}：")
 
-        medal_map = {1: "🥇", 2: "🥈", 3: "🥉"}
-        for stat in summary.member_stats[:top_n]:
-            rank_icon = medal_map.get(stat.rank, f" {stat.rank}.")
-            pct = f"{stat.ratio * 100:.1f}%"
-            lines.append(f"{rank_icon} {stat.nickname}：{stat.message_count} 条 ({pct})")
+            medal_map = {1: "🥇", 2: "🥈", 3: "🥉"}
+            for stat in summary.member_stats[:top_n]:
+                rank_icon = medal_map.get(stat.rank, f" {stat.rank}.")
+                pct = f"{stat.ratio * 100:.1f}%"
+                lines.append(f"{rank_icon} {stat.nickname}：{stat.message_count} 条 ({pct})")
 
-        if len(summary.member_stats) > top_n:
-            lines.append(f"... 还有 {len(summary.member_stats) - top_n} 位群友参与了互动")
+            if len(summary.member_stats) > top_n:
+                lines.append(f"... 还有 {len(summary.member_stats) - top_n} 位群友参与了互动")
 
         lines.append("═" * 32)
         lines.append("祝大家交流愉快，期待明天的精彩话题！✨")
@@ -326,13 +329,18 @@ class ReportGenerator:
                 ws.column_dimensions[col_letter].width = min(max(max_len + 3, MIN_COL_WIDTH), MAX_COL_WIDTH)
 
         try:
-            wb.save(output_path)
-            return output_path
-        except PermissionError:
-            if not auto_named:
-                raise
-            # Excel on Windows locks open workbooks; fall back to a timestamped copy.
-            stamp = datetime.now().strftime("%H%M%S")
-            fallback = output_path.with_stem(f"{output_path.stem}_{stamp}")
-            wb.save(fallback)
-            return fallback
+            try:
+                wb.save(output_path)
+                return output_path
+            except PermissionError:
+                if not auto_named:
+                    raise
+                # Excel on Windows locks open workbooks; fall back to a timestamped copy.
+                now = datetime.now()
+                fallback = output_path.with_stem(f"{output_path.stem}_{now:%H%M%S}")
+                if fallback.exists():
+                    fallback = output_path.with_stem(f"{output_path.stem}_{now:%H%M%S_%f}")
+                wb.save(fallback)
+                return fallback
+        finally:
+            wb.close()

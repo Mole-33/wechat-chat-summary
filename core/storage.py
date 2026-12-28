@@ -118,8 +118,6 @@ class StorageManager:
                 );
                 CREATE INDEX IF NOT EXISTS idx_daily_group_stats_group_date
                     ON daily_group_stats(group_id, date_str DESC);
-                CREATE INDEX IF NOT EXISTS idx_daily_member_stats_group_date_rank
-                    ON daily_member_stats(group_id, date_str, rank_no);
                 """
             )
             columns = {
@@ -152,6 +150,10 @@ class StorageManager:
                     FROM daily_member_stats_legacy"""
                 )
                 conn.execute("DROP TABLE daily_member_stats_legacy")
+            conn.execute(
+                """CREATE INDEX IF NOT EXISTS idx_daily_member_stats_group_date_rank
+                ON daily_member_stats(group_id, date_str, rank_no)"""
+            )
             current_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
             if current_version < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")

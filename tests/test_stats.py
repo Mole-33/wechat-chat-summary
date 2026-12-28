@@ -298,6 +298,164 @@ class TestStatsAndPrivacy(unittest.TestCase):
         restored = settings.provider_with_secret(profile["id"])
         self.assertEqual(restored["api_key"], "secret-api-key-value")
 
+    def test_legacy_storage_migration_preserves_member_rank_index(self):
+        import sqlite3
+
+        legacy_db = Path(self.tmp.name) / "legacy_stats.db"
+        conn = sqlite3.connect(legacy_db)
+        conn.executescript(
+            """
+            CREATE TABLE daily_group_stats (
+                group_id TEXT NOT NULL,
+                group_name TEXT NOT NULL,
+                date_str TEXT NOT NULL,
+                total_messages INTEGER NOT NULL,
+                total_members INTEGER NOT NULL,
+                total_words INTEGER NOT NULL,
+                peak_hour INTEGER,
+                peak_hour_count INTEGER NOT NULL,
+                refreshed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (group_id, date_str)
+            );
+            CREATE TABLE daily_member_stats (
+                group_id TEXT NOT NULL,
+                date_str TEXT NOT NULL,
+                nickname TEXT NOT NULL,
+                message_count INTEGER NOT NULL,
+                total_words INTEGER NOT NULL,
+                first_time TEXT,
+                last_time TEXT,
+                rank_no INTEGER NOT NULL,
+                PRIMARY KEY (group_id, date_str, nickname)
+            );
+            INSERT INTO daily_member_stats VALUES ('g1', '2026-09-17', '张三', 3, 20, '09:00:00', '10:00:00', 1);
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        StorageManager(legacy_db)
+        verify = sqlite3.connect(legacy_db)
+        try:
+            indexes = {row[1] for row in verify.execute("PRAGMA index_list(daily_member_stats)").fetchall()}
+            rows = verify.execute("SELECT member_key, nickname FROM daily_member_stats").fetchall()
+        finally:
+            verify.close()
+        self.assertIn("idx_daily_member_stats_group_date_rank", indexes)
+        self.assertEqual(rows, [("legacy:张三", "张三")])
+
+    def test_parallel_summarizer_cancels_promptly_while_workers_block(self):
+        import threading
+        import time
+        from core.summarizer import SummaryCancelledError, summarize_messages
+
+        started = threading.Event()
+        release = threading.Event()
+        cancel = threading.Event()
+
+        class SlowClient:
+            profile = {"chunk_token_limit": 1000, "max_concurrency": 2}
+
+            def chat(self, _system, _user):
+                started.set()
+                release.wait(timeout=5.0)
+                return {"content": '{"core_summary":"晚到的结果"}', "usage": {}}
+
+        messages = [
+            ChatMessage(
+                timestamp=datetime(2026, 9, 17, 10, i % 60),
+                group_name="并发测试群",
+                sender_nickname=f"成员{i}",
+                content="测试超长内容" * 120,
+            )
+            for i in range(6)
+        ]
+
+        def trigger_cancel():
+            started.wait(timeout=2.0)
+            cancel.set()
+
+        t = threading.Thread(target=trigger_cancel, daemon=True)
+        t.start()
+        t0 = time.monotonic()
+        try:
+            with self.assertRaises(SummaryCancelledError):
+                summarize_messages(
+                    SlowClient(),
+                    "并发测试群",
+                    datetime(2026, 9, 17, 9, 0),
+                    datetime(2026, 9, 17, 12, 0),
+                    messages,
+                    cancel_event=cancel,
+                )
+            self.assertLess(time.monotonic() - t0, 1.5)
+        finally:
+            release.set()
+
+    def test_summary_to_html_escapes_xss_and_links_only_http_urls(self):
+        from core.summarizer import summary_to_html
+
+        doc = summary_to_html({
+            "group_name": "研发<script>alert(1)</script>群",
+            "start": "2026-09-17 09:00:00",
+            "end": "2026-09-17 18:00:00",
+            "message_count": 42,
+            "core_summary": "完成 <b>发布</b> 评审",
+            "topics": [{"title": "发布", "summary": "确认上线窗口", "evidence": []}],
+            "decisions": [],
+            "action_items": [{"task": "回归测试", "owner": "张三", "deadline": "今晚", "evidence": []}],
+            "links_files": [
+                {"type": "链接", "value": "https://example.com/report?a=1&b=2", "sender": "张三", "time": "10:00"},
+                {"type": "恶意", "value": "javascript:alert(1)", "sender": "李四", "time": "10:01"},
+            ],
+            "open_questions": [],
+            "active_members": [],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+            "elapsed_seconds": 3.2,
+        })
+        self.assertNotIn("<script>alert(1)</script>", doc)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", doc)
+        self.assertIn('href="https://example.com/report?a=1&amp;b=2"', doc)
+        self.assertNotIn('href="javascript:alert(1)"', doc)
+        self.assertIn("javascript:alert(1)", doc)
+
+    def test_repair_failure_preserves_original_fallback_summary(self):
+        import threading
+        from core.ai_client import APIClientError
+        from core.summarizer import _call_and_parse
+
+        class FailingRepairClient:
+            def __init__(self, fail_with_error: bool):
+                self.calls = 0
+                self.fail_with_error = fail_with_error
+
+            def chat(self, _system, _user):
+                self.calls += 1
+                if self.calls == 1:
+                    return {"content": "原始可读中文总结内容，但不是JSON", "usage": {"total_tokens": 10}}
+                if self.fail_with_error:
+                    raise APIClientError("repair rate limited")
+                return {"content": "", "usage": {"total_tokens": 5}}
+
+        totals1 = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "api_calls": 0, "repair_calls": 0}
+        res1 = _call_and_parse(FailingRepairClient(False), "prompt", totals1, threading.Lock())
+        self.assertEqual(res1["core_summary"], "原始可读中文总结内容，但不是JSON")
+        self.assertEqual(totals1["repair_calls"], 1)
+
+        totals2 = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "api_calls": 0, "repair_calls": 0}
+        res2 = _call_and_parse(FailingRepairClient(True), "prompt", totals2, threading.Lock())
+        self.assertEqual(res2["core_summary"], "原始可读中文总结内容，但不是JSON")
+
+    def test_empty_daily_brief_omits_top_zero_heading(self):
+        from core.models import GroupDailySummary
+        from core.reporter import ReportGenerator
+
+        brief = ReportGenerator(Path(self.tmp.name)).generate_text_brief(
+            GroupDailySummary(group_name="安静群", date_str="2026-09-17")
+        )
+        self.assertNotIn("TOP 0", brief)
+        self.assertIn("暂无群员发言记录", brief)
+
 
 if __name__ == "__main__":
     unittest.main()

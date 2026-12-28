@@ -192,15 +192,15 @@ class CompatibleAIClient:
         self.proxy_url = str(proxy_url or "").strip()
         self._proxy_auth_url = _build_proxy_url(self.proxy_url, proxy_username, proxy_password)
         handlers: List[urllib.request.BaseHandler] = [_NoRedirectHandler()]
-        if self._proxy_auth_url:
+        if self.profile.get("bypass_system_proxy"):
+            handlers.append(urllib.request.ProxyHandler({}))
+        elif self._proxy_auth_url:
             handlers.append(
                 urllib.request.ProxyHandler({
                     "http": self._proxy_auth_url,
                     "https": self._proxy_auth_url,
                 })
             )
-        elif self.profile.get("bypass_system_proxy"):
-            handlers.append(urllib.request.ProxyHandler({}))
         self.opener = urllib.request.build_opener(*handlers)
 
     def _sleep_backoff(self, delay: float, cancel_event: Optional[threading.Event]) -> None:
@@ -246,6 +246,8 @@ class CompatibleAIClient:
                     if len(raw_bytes) > MAX_RESPONSE_BYTES:
                         raise APIClientError("AI 平台响应内容过大，已中止读取")
                     raw = raw_bytes.decode("utf-8", errors="replace")
+                if cancel_event is not None and cancel_event.is_set():
+                    raise APIClientCancelledError("请求已取消")
                 return json.loads(raw)
             except APIClientError:
                 raise
@@ -291,7 +293,11 @@ class CompatibleAIClient:
                         "请重新保存“硅基流动”内置平台，程序会自动使用官方 API 地址"
                     ) from None
                 raise APIClientError(f"API 地址被重定向到 {host}，请检查是否填写了开放平台 API 地址") from None
-            detail = exc.read().decode("utf-8", errors="replace")[:800]
+            try:
+                raw_err = exc.read(65536)
+            except TypeError:
+                raw_err = exc.read()
+            detail = raw_err.decode("utf-8", errors="replace")[:800]
             try:
                 parsed = json.loads(detail)
                 detail = _error_message(parsed) or detail
@@ -320,7 +326,7 @@ class CompatibleAIClient:
             ) from None
         winerror = getattr(reason, "winerror", None)
         if winerror == 10061 or isinstance(reason, ConnectionRefusedError):
-            if self.proxy_url:
+            if self.proxy_url and not self.profile.get("bypass_system_proxy"):
                 proxy_target = _format_proxy_target(self.proxy_url)
                 raise APIClientError(
                     f"无法连接代理 {proxy_target}；请启动代理软件，或在“AI 与代理设置”中清空代理地址"
@@ -362,6 +368,8 @@ class CompatibleAIClient:
         *,
         temperature: float | None = None,
         json_mode: bool = False,
+        timeout: int | None = None,
+        max_attempts: int = 3,
         cancel_event: Optional[threading.Event] = None,
     ) -> Dict:
         model = str(self.profile.get("model") or "").strip()
@@ -388,26 +396,38 @@ class CompatibleAIClient:
             # direct JSON output and lower latency rather than a visible chain of thought.
             body["thinking"] = {"type": "disabled"}
         try:
-            payload = self._request("POST", url, body, max_attempts=3, cancel_event=cancel_event)
+            payload = self._request(
+                "POST", url, body, timeout=timeout, max_attempts=max_attempts, cancel_event=cancel_event,
+            )
         except APIClientError as exc:
             msg = str(exc).lower()
             if (
                 "response_format" in body
                 and "http 400" in msg
-                and any(tok in msg for tok in ("response_format", "json_object", "not support", "unsupported"))
+                and any(
+                    tok in msg
+                    for tok in ("response_format", "json_object", "not support", "unsupported", "不支持")
+                )
             ):
                 fallback_body = dict(body)
                 fallback_body.pop("response_format", None)
-                payload = self._request("POST", url, fallback_body, max_attempts=3, cancel_event=cancel_event)
+                payload = self._request(
+                    "POST", url, fallback_body, timeout=timeout, max_attempts=max_attempts, cancel_event=cancel_event,
+                )
             else:
                 raise
+        if not isinstance(payload, dict):
+            raise APIClientError("平台返回了格式异常的 JSON 响应")
         error = _error_message(payload)
         if error and not payload.get("choices"):
             raise APIClientError(f"平台返回错误：{error}")
         try:
-            content = _extract_message_text(payload["choices"][0]["message"]["content"])
+            choice = payload["choices"][0]
+            content = _extract_message_text(choice["message"]["content"])
         except (KeyError, IndexError, TypeError):
             raise APIClientError("平台响应中缺少模型输出文本") from None
+        if not content.strip() and str(choice.get("finish_reason") or "").lower() == "length":
+            raise APIClientError("模型输出被长度上限截断，请调小“单段 Token 上限”后重试")
         return {"content": content, "usage": payload.get("usage", {})}
 
     def _resolve_temperature(self, model: str, override: float | None) -> float | None:

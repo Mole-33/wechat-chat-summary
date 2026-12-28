@@ -37,6 +37,7 @@ import threading
 import time
 import unicodedata
 from ctypes import wintypes
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -48,6 +49,9 @@ _SQLITE_MAGIC = b"SQLite format 3\x00"
 _SMALL_DECRYPT_THRESHOLD = 2 * 1024 * 1024
 _MSG_DB_RE = re.compile(r"^message[\\/](?:message(?:_\d+)?|msg_\d+)\.db$", re.IGNORECASE)
 _ANY_MSG_DB_RE = re.compile(r"^message[\\/].*\.db$", re.IGNORECASE)
+_BLOB_CTRL_RE = re.compile(r"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]+")
+_GROUP_SENDER_PREFIX_RE = re.compile(r"^([A-Za-z0-9_@.\-]{3,128}):\r?\n")
+_COMPACT_COL_RE = re.compile(r"[^a-z0-9]")
 STAMP_VERSION = 4  # v4: 记录 WAL salt，安全区分 checkpoint 前后的 WAL 世代
 CONFIG_CIPHER_NAME = b"com.Tencent.WCDB.Config.Cipher"
 CONFIG_XOR_MASK = bytes.fromhex(
@@ -156,7 +160,13 @@ def _split_key(key: bytes) -> Tuple[bytes, Optional[bytes]]:
     return key, None
 
 
-def _verify_enc_key(enc_key: bytes, page1: bytes, salt: Optional[bytes] = None) -> bool:
+def _verify_enc_key(
+    enc_key: bytes,
+    page1: bytes,
+    salt: Optional[bytes] = None,
+    *,
+    precomputed_mac_key: Optional[bytes] = None,
+) -> bool:
     """验证 enc_key 是否为 page1 的 SQLCipher 4 密钥。
 
     - enc_key 为 32 字节裸 key：默认用文件头前 16 字节作 salt（标准形式）；
@@ -167,17 +177,20 @@ def _verify_enc_key(enc_key: bytes, page1: bytes, salt: Optional[bytes] = None) 
         return False
     if len(enc_key) == 48 and salt is None:
         enc_key, salt = enc_key[:32], enc_key[32:]
-    if salt is None:
-        salt = page1[:16]
-    elif len(salt) != 16:
-        return False
-    mac_salt = bytes(b ^ 0x3A for b in salt)
-    mac_key = _pbkdf2(enc_key, mac_salt, 2)
+    if precomputed_mac_key is not None:
+        mac_key = precomputed_mac_key
+    else:
+        if salt is None:
+            salt = page1[:16]
+        elif len(salt) != 16:
+            return False
+        mac_salt = bytes(b ^ 0x3A for b in salt)
+        mac_key = _pbkdf2(enc_key, mac_salt, 2)
     hmac_data = page1[16: PAGE_SZ - RESERVE_SZ + 16]
     stored_hmac = page1[PAGE_SZ - 64: PAGE_SZ]
     hm = hmac_mod.new(mac_key, hmac_data, hashlib.sha512)
     hm.update(struct.pack("<I", 1))
-    return hm.digest() == stored_hmac
+    return hmac_mod.compare_digest(hm.digest(), stored_hmac)
 
 
 def _sqlite_text_factory(data: bytes):
@@ -186,6 +199,11 @@ def _sqlite_text_factory(data: bytes):
         return data.decode("utf-8")
     except UnicodeDecodeError:
         return data
+
+
+def _sqlite_ro_uri(path: str) -> str:
+    """Build a percent-encoded SQLite read-only URI safe for #, ?, and % in paths."""
+    return Path(path).resolve().as_uri() + "?mode=ro"
 
 
 def _protobuf_fields(data: bytes) -> List[Tuple[int, int, object]]:
@@ -426,7 +444,7 @@ def extract_master_key_from_cfg(pid: int) -> Optional[Tuple[str, int, str]]:
             buf = ctypes.create_string_buffer(n)
             br = ctypes.c_size_t(0)
             if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, n, ctypes.byref(br)) and br.value:
-                return buf.raw[: br.value]
+                return ctypes.string_at(buf, br.value)
             return None
 
         image = read(base, mod_size)
@@ -535,7 +553,7 @@ def _extract_text_from_blob(content: bytes) -> Optional[str]:
         except UnicodeDecodeError:
             return None
         # 保留换行符(\n和\r)，删除其他控制字符
-        t = re.sub(r"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]+", "", t).strip()
+        t = _BLOB_CTRL_RE.sub("", t).strip()
         if not t:
             return None
         if not _looks_like_text(t):
@@ -688,7 +706,11 @@ class WeChatDB:
                 if not lowered.endswith(".db") or lowered.endswith("-wal") or lowered.endswith("-shm"):
                     continue
                 path = os.path.join(root, name)
-                files.append((os.path.relpath(path, base), path, os.path.getsize(path)))
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    continue
+                files.append((os.path.relpath(path, base), path, size))
         return files
 
     @property
@@ -1051,7 +1073,7 @@ class WeChatDB:
                 br = ctypes.c_size_t(0)
                 if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, n,
                                           ctypes.byref(br)) and br.value:
-                    return buf.raw[: br.value]
+                    return ctypes.string_at(buf, br.value)
                 return None
 
             needles = self._find_bytes(h, read, CONFIG_CIPHER_NAME)
@@ -1135,13 +1157,33 @@ class WeChatDB:
         """把候选材料对**当前 self._db_files** 逐个 HMAC 校验，返回可用密钥。"""
         keys: Dict[str, bytes] = {}
         page1_cache = self._read_db_page1_cache()
+        salt_index: Dict[bytes, List[str]] = {}
+        for rel, page1 in page1_cache.items():
+            salt_index.setdefault(page1[:16], []).append(rel)
         for cand, salt in cands:
             if len(keys) >= len(page1_cache):
                 break
+            precomputed = (
+                _pbkdf2(cand, bytes(b ^ 0x3A for b in salt), 2)
+                if salt is not None and len(salt) == 16
+                else None
+            )
+            ordered_rels = list(salt_index.get(salt, ())) if salt is not None else []
+            if ordered_rels:
+                matched = False
+                for rel in ordered_rels:
+                    if rel in keys:
+                        continue
+                    if _verify_enc_key(cand, page1_cache[rel], salt=salt, precomputed_mac_key=precomputed):
+                        keys[rel] = cand + (salt or b"")
+                        matched = True
+                        break
+                if matched:
+                    continue
             for rel, page1 in page1_cache.items():
                 if rel in keys:
                     continue
-                if _verify_enc_key(cand, page1, salt=salt):
+                if _verify_enc_key(cand, page1, salt=salt, precomputed_mac_key=precomputed):
                     keys[rel] = cand + (salt or b"")
                     break
         return keys
@@ -1249,12 +1291,15 @@ class WeChatDB:
                 buf = ctypes.create_string_buffer(n)
                 br = ctypes.c_size_t(0)
                 if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, n, ctypes.byref(br)) and br.value:
-                    return buf.raw[: br.value]
+                    return ctypes.string_at(buf, br.value)
                 return None
 
             page1_cache = self._read_db_page1_cache()
             if not page1_cache:
                 return {}
+            salt_index: Dict[bytes, List[str]] = {}
+            for rel, page1 in page1_cache.items():
+                salt_index.setdefault(page1[:16], []).append(rel)
             needles = self._find_bytes(h, read, CONFIG_CIPHER_NAME)
             needle_set = set(needles)
             pairs = [
@@ -1307,21 +1352,44 @@ class WeChatDB:
                                 continue
                             tested.add(cand)
                             # 96hex 形式：后 32 hex 是显式 salt（Raw Key with
-                            # Explicit Salt），与文件头 salt 都要尝试
+                            # Explicit Salt）。先按文件头 salt O(1) 精准命中，再兜底全量验证。
                             explicit = None
                             if s + 96 <= len(run):
                                 explicit = bytes.fromhex(run[s + 64: s + 96])
-                            salt_choices = [None]
-                            if explicit:
-                                salt_choices.append(explicit)
-                            for salt_opt in salt_choices:
+                            matched_rel = False
+                            if explicit is not None:
+                                explicit_mac_key = _pbkdf2(
+                                    cand, bytes(b ^ 0x3A for b in explicit), 2
+                                )
+                                for rel in salt_index.get(explicit, ()):
+                                    if rel in keys:
+                                        continue
+                                    if _verify_enc_key(
+                                        cand, page1_cache[rel], precomputed_mac_key=explicit_mac_key,
+                                    ):
+                                        keys[rel] = cand
+                                        matched_rel = True
+                                        break
+                            else:
+                                explicit_mac_key = None
+                            if matched_rel:
+                                continue
+                            for rel, page1 in page1_cache.items():
+                                if rel in keys:
+                                    continue
+                                if _verify_enc_key(cand, page1, salt=None):
+                                    keys[rel] = cand
+                                    matched_rel = True
+                                    break
+                            if not matched_rel and explicit is not None:
                                 for rel, page1 in page1_cache.items():
                                     if rel in keys:
                                         continue
-                                    if _verify_enc_key(cand, page1, salt=salt_opt):
-                                        # 显式 salt 通过 → 存 key+salt（明文头模式）；
-                                        # 文件头 salt 通过 → 存裸 key
-                                        keys[rel] = cand + (salt_opt or b"")
+                                    if _verify_enc_key(
+                                        cand, page1, salt=explicit,
+                                        precomputed_mac_key=explicit_mac_key,
+                                    ):
+                                        keys[rel] = cand + explicit
                                         break
         finally:
             _k32.CloseHandle(h)
@@ -1350,7 +1418,7 @@ class WeChatDB:
                 r = _k32.VirtualQueryEx(
                     h, ctypes.c_void_p(addr), ctypes.byref(mbi), ctypes.sizeof(mbi),
                 )
-                if r == 0:
+                if r == 0 or mbi.RegionSize <= 0:
                     break
                 if (
                     mbi.State == 0x1000
@@ -1610,7 +1678,7 @@ class WeChatDB:
                 raise RuntimeError("数据库合并失败(文件被微信并发改写): %s" % rel)
             else:
                 old = None  # 合并结果损坏 → 全量重建重试
-        conn = sqlite3.connect(f"file:{dst}?mode=ro", uri=True)
+        conn = sqlite3.connect(_sqlite_ro_uri(dst), uri=True)
         conn.row_factory = sqlite3.Row
         conn.text_factory = _sqlite_text_factory
         return conn
@@ -1625,7 +1693,7 @@ class WeChatDB:
         全库校验（含数据页与索引页），损坏时返回 False，触发全量重建重试。
         """
         try:
-            conn = sqlite3.connect(f"file:{dst}?mode=ro", uri=True)
+            conn = sqlite3.connect(_sqlite_ro_uri(dst), uri=True)
             try:
                 # 大型消息库逐页 quick_check 会额外完整扫描数百 MB，让用户在
                 # “正在读取”阶段等待数分钟。先验证 schema 可读；实际范围查询
@@ -1657,6 +1725,8 @@ class WeChatDB:
         """
         if not os.path.exists(dst):
             return 0
+        raw_key = key[:32] if len(key) == 48 else key
+        aes_alg = algorithms.AES(raw_key)
         out = open(dst, "r+b")
         try:
             db_pages = (os.path.getsize(dst) + 4095) // PAGE_SZ
@@ -1678,7 +1748,7 @@ class WeChatDB:
                     last = i + 1
                     if hdr[8:16] != wal_salt:
                         continue
-                    pt = _decrypt_page(key, page, pgno)
+                    pt = _decrypt_page(key, page, pgno, aes_alg=aes_alg)
                     if pgno == 1:
                         # 明文头模式（48B key）页 1 解密后保留明文头，
                         # 头部 magic 可能不是标准 SQLite；用版本字节兜底校验。
@@ -1696,12 +1766,13 @@ class WeChatDB:
             db_pages = (os.path.getsize(dst) + 4095) // PAGE_SZ
             out.seek(0)
             page1 = out.read(PAGE_SZ)
-            hdr_pages = struct.unpack(">I", page1[28:32])[0]
-            new_pages = max(hdr_pages, max_pgno, db_pages)
-            if new_pages != hdr_pages:
-                page1 = page1[:28] + struct.pack(">I", new_pages) + page1[32:]
-                out.seek(0)
-                out.write(page1)
+            if len(page1) >= 32:
+                hdr_pages = struct.unpack(">I", page1[28:32])[0]
+                new_pages = max(hdr_pages, max_pgno, db_pages)
+                if new_pages != hdr_pages:
+                    page1 = page1[:28] + struct.pack(">I", new_pages) + page1[32:]
+                    out.seek(0)
+                    out.write(page1)
             out.flush()
         finally:
             out.close()
@@ -1731,7 +1802,7 @@ class WeChatDB:
             src_size = os.path.getsize(src)
         except OSError:
             src_size = 0
-        tmp_dst = f"{dst}.decrypt.{os.getpid()}.tmp"
+        tmp_dst = f"{dst}.decrypt.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
             if src_size <= _SMALL_DECRYPT_THRESHOLD:
                 with open(src, "rb") as fin, open(tmp_dst, "wb") as fout:
@@ -2318,7 +2389,7 @@ class WeChatDB:
         """
         if not isinstance(content, str):
             return "", content
-        match = re.match(r"^([A-Za-z0-9_@.\-]{3,128}):\r?\n", content)
+        match = _GROUP_SENDER_PREFIX_RE.match(content)
         if not match:
             return "", content
         return match.group(1), content[match.end():]
@@ -2535,6 +2606,13 @@ class WeChatDB:
     @staticmethod
     def _table_name(conn: sqlite3.Connection, *candidates: str) -> str:
         """Resolve table spelling/casing used by a particular WeChat build."""
+        if len(candidates) == 1:
+            exact = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+                (str(candidates[0]),),
+            ).fetchone()
+            if exact:
+                return str(exact[0])
         rows = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'"
         ).fetchall()
@@ -2554,14 +2632,14 @@ class WeChatDB:
         """Resolve common snake/camel-case column spelling changes."""
         folded = {str(column).casefold(): str(column) for column in columns}
         compact = {
-            re.sub(r"[^a-z0-9]", "", str(column).casefold()): str(column)
+            _COMPACT_COL_RE.sub("", str(column).casefold()): str(column)
             for column in columns
         }
         for candidate in candidates:
             found = folded.get(str(candidate).casefold())
             if found:
                 return found
-            found = compact.get(re.sub(r"[^a-z0-9]", "", str(candidate).casefold()))
+            found = compact.get(_COMPACT_COL_RE.sub("", str(candidate).casefold()))
             if found:
                 return found
         return ""
@@ -2569,7 +2647,14 @@ class WeChatDB:
     @classmethod
     def _table_columns(cls, conn: sqlite3.Connection, table: str) -> set:
         """Return a table's columns without assuming one WeChat 4.x schema."""
-        actual = cls._table_name(conn, table)
+        table_str = str(table or "")
+        if re.fullmatch(r"[A-Za-z0-9_]+", table_str):
+            direct = conn.execute(
+                f"PRAGMA table_info({cls._quote_identifier(table_str)})"
+            ).fetchall()
+            if direct:
+                return {row[1] for row in direct}
+        actual = cls._table_name(conn, table_str)
         if not actual:
             return set()
         quoted = cls._quote_identifier(actual)
@@ -2636,8 +2721,12 @@ class WeChatDB:
                 )
         return translated
 
-    def get_groups(self) -> List[dict]:
+    def get_groups(self, *, include_members: bool = True) -> List[dict]:
         """列出所有群聊。
+
+        Args:
+            include_members: 为 False 时仅聚合各群成员数，跳过加载全量联系人详情，
+                适合仅展示群列表和成员数量的连接阶段。
 
         Returns:
             List[dict]，每条：username(群 wxid), name(群名), owner(群主 wxid),
@@ -2645,6 +2734,7 @@ class WeChatDB:
         """
         room_by_id = {}
         members = []
+        member_counts_by_room: Dict[object, int] = {}
         contact = {}
         room_names = {}
         conn = self._contact_conn()
@@ -2720,44 +2810,56 @@ class WeChatDB:
                     member_table_q = self._quote_identifier(member_table)
                     member_room_q = self._quote_identifier(member_room_col)
                     member_id_q = self._quote_identifier(member_id_col)
-                    for start in range(0, len(room_ids), 500):
-                        chunk = room_ids[start:start + 500]
-                        placeholders = ",".join("?" * len(chunk))
-                        members.extend(
-                            conn.execute(
-                                f"SELECT {member_room_q} AS room_id, "
-                                f"{member_id_q} AS member_id "
-                                f"FROM {member_table_q} WHERE "
-                                f"{member_room_q} IN ({placeholders})",
+                    if not include_members:
+                        for start in range(0, len(room_ids), 500):
+                            chunk = room_ids[start:start + 500]
+                            placeholders = ",".join("?" * len(chunk))
+                            for row in conn.execute(
+                                f"SELECT {member_room_q} AS room_id, COUNT(*) AS cnt "
+                                f"FROM {member_table_q} WHERE {member_room_q} IN ({placeholders}) "
+                                f"GROUP BY {member_room_q}",
                                 tuple(chunk),
-                            ).fetchall()
-                        )
-                    member_ids = sorted({item["member_id"] for item in members})
-                    if member_ids and contact_table and contact_id_col and contact_username_col:
-                        nick_expr = (
-                            f"{self._quote_identifier(contact_nick_col)} AS nick_name"
-                            if contact_nick_col else "'' AS nick_name"
-                        )
-                        remark_expr = (
-                            f"{self._quote_identifier(contact_remark_col)} AS remark"
-                            if contact_remark_col else "'' AS remark"
-                        )
-                        contact_table_q = self._quote_identifier(contact_table)
-                        contact_id_q = self._quote_identifier(contact_id_col)
-                        contact_user_q = self._quote_identifier(contact_username_col)
-                        for start in range(0, len(member_ids), 500):
-                            chunk = member_ids[start:start + 500]
-                            mp = ",".join("?" * len(chunk))
-                            rows = conn.execute(
-                                f"SELECT {contact_id_q} AS id, "
-                                f"{contact_user_q} AS username, "
-                                f"{nick_expr}, {remark_expr} FROM "
-                                f"{contact_table_q} WHERE "
-                                f"{contact_id_q} IN ({mp})",
-                                tuple(chunk),
-                            ).fetchall()
-                            for row in rows:
-                                contact[row["id"]] = row
+                            ).fetchall():
+                                member_counts_by_room[row["room_id"]] = int(row["cnt"] or 0)
+                    else:
+                        for start in range(0, len(room_ids), 500):
+                            chunk = room_ids[start:start + 500]
+                            placeholders = ",".join("?" * len(chunk))
+                            members.extend(
+                                conn.execute(
+                                    f"SELECT {member_room_q} AS room_id, "
+                                    f"{member_id_q} AS member_id "
+                                    f"FROM {member_table_q} WHERE "
+                                    f"{member_room_q} IN ({placeholders})",
+                                    tuple(chunk),
+                                ).fetchall()
+                            )
+                        member_ids = sorted({item["member_id"] for item in members})
+                        if member_ids and contact_table and contact_id_col and contact_username_col:
+                            nick_expr = (
+                                f"{self._quote_identifier(contact_nick_col)} AS nick_name"
+                                if contact_nick_col else "'' AS nick_name"
+                            )
+                            remark_expr = (
+                                f"{self._quote_identifier(contact_remark_col)} AS remark"
+                                if contact_remark_col else "'' AS remark"
+                            )
+                            contact_table_q = self._quote_identifier(contact_table)
+                            contact_id_q = self._quote_identifier(contact_id_col)
+                            contact_user_q = self._quote_identifier(contact_username_col)
+                            for start in range(0, len(member_ids), 500):
+                                chunk = member_ids[start:start + 500]
+                                mp = ",".join("?" * len(chunk))
+                                rows = conn.execute(
+                                    f"SELECT {contact_id_q} AS id, "
+                                    f"{contact_user_q} AS username, "
+                                    f"{nick_expr}, {remark_expr} FROM "
+                                    f"{contact_table_q} WHERE "
+                                    f"{contact_id_q} IN ({mp})",
+                                    tuple(chunk),
+                                ).fetchall()
+                                for row in rows:
+                                    contact[row["id"]] = row
             finally:
                 conn.close()
 
@@ -2793,27 +2895,35 @@ class WeChatDB:
             break
 
         members_by_room: Dict[object, List[object]] = {}
-        for m in members:
-            members_by_room.setdefault(m["room_id"], []).append(m["member_id"])
+        if include_members:
+            for m in members:
+                members_by_room.setdefault(m["room_id"], []).append(m["member_id"])
 
         groups = []
         for rid, room in room_by_id.items():
             ms = []
-            for member_id in members_by_room.get(rid, ()):
-                c = contact.get(member_id)
-                if c is None:
-                    continue
-                ms.append({
-                    "username": c["username"],
-                    "nick_name": c["nick_name"],
-                    "remark": c["remark"],
-                    "is_owner": bool(room["owner"] and c["username"] == room["owner"]),
-                })
+            if include_members:
+                for member_id in members_by_room.get(rid, ()):
+                    c = contact.get(member_id)
+                    if c is None:
+                        continue
+                    ms.append({
+                        "username": c["username"],
+                        "nick_name": c["nick_name"],
+                        "remark": c["remark"],
+                        "is_owner": bool(room["owner"] and c["username"] == room["owner"]),
+                    })
+                member_count = max(len(ms), room.get("ext_member_count", 0))
+            else:
+                member_count = max(
+                    member_counts_by_room.get(rid, 0),
+                    room.get("ext_member_count", 0),
+                )
             groups.append({
                 "username": room["username"],
                 "name": room_names.get(room["username"], room["username"]),
                 "owner": room["owner"],
-                "member_count": max(len(ms), room.get("ext_member_count", 0)),
+                "member_count": member_count,
                 "members": ms,
             })
         known = {item["username"] for item in groups}

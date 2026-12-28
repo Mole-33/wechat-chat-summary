@@ -12,6 +12,7 @@ import mimetypes
 import os
 import re
 import secrets
+import socket
 import sys
 import threading
 import time
@@ -39,6 +40,7 @@ from core.summarizer import (
     SummaryCancelledError,
     _strip_reasoning_blocks,
     summarize_messages,
+    summary_to_html,
     summary_to_markdown,
 )
 from core.updater import UpdateManager
@@ -75,7 +77,7 @@ def _parse_datetime(value: str, field: str) -> datetime:
 
 
 def _sanitize_filename_part(value: str, fallback: str = "群聊") -> str:
-    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", str(value or "").strip())
+    cleaned = re.sub(r'[\x00-\x1f\\/:*?"<>|]+', "_", str(value or "").strip())
     cleaned = cleaned.strip(" ._")
     return cleaned[:48] or fallback
 
@@ -203,14 +205,17 @@ class GUIStateManager:
         selected = self.settings.get("selected_groups", [])
         with self._lock:
             live_count = len(self.live_messages)
+            account = dict(self.account_info)
+            is_monitoring = self.is_monitoring
+            monitor_error = self.monitor_error
         return {
             "app_name": APP_NAME,
             "version": APP_VERSION,
             "wechat_running": self.reader.is_wechat_running(),
             "connected": self.reader.connected,
-            "account": self.account_info,
-            "is_monitoring": self.is_monitoring,
-            "monitor_error": self.monitor_error,
+            "account": account,
+            "is_monitoring": is_monitoring,
+            "monitor_error": monitor_error,
             "startup_state": self.startup_state,
             "startup_message": self.startup_message,
             "selected_groups": selected,
@@ -380,11 +385,23 @@ class GUIStateManager:
         except Exception:
             with self._db_lock:
                 self.reader.close()
-            self.account_info = {}
-            self.groups = {}
+            lock = getattr(self, "_lock", None)
+            if lock is not None:
+                with lock:
+                    self.account_info = {}
+                    self.groups = {}
+            else:
+                self.account_info = {}
+                self.groups = {}
             raise
-        self.account_info = info
-        self.groups = {item["id"]: item for item in groups}
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                self.account_info = info
+                self.groups = {item["id"]: item for item in groups}
+        else:
+            self.account_info = info
+            self.groups = {item["id"]: item for item in groups}
         self.settings.set("selected_account", account)
         return {"success": True, "account": info, "groups": groups}
 
@@ -392,9 +409,9 @@ class GUIStateManager:
         self.stop_monitoring()
         with self._db_lock:
             self.reader.close()
-        self.account_info = {}
-        self.groups = {}
         with self._lock:
+            self.account_info = {}
+            self.groups = {}
             self.live_messages.clear()
             self.live_version = getattr(self, "live_version", 0) + 1
 
@@ -511,6 +528,7 @@ class GUIStateManager:
             if not self.monitor_failures:
                 self.monitor_error = ""
             self.monitor_watermarks[group_id] = int(batch["latest_seq"])
+            self_wxid = str(self.account_info.get("wxid") or "").strip()
             for message in batch["messages"]:
                 self.live_messages.append({
                     "time": message.timestamp.strftime("%H:%M:%S"),
@@ -518,7 +536,7 @@ class GUIStateManager:
                     "sender": message.sender_nickname,
                     "content": message.content,
                     "group": name,
-                    "is_self": message.sender_id == self.account_info.get("wxid"),
+                    "is_self": bool(self_wxid and message.sender_id == self_wxid),
                 })
             if batch["messages"]:
                 self.live_messages.sort(
@@ -739,8 +757,11 @@ class GUIStateManager:
                             raise SummaryCancelledError("总结任务已取消")
                         group_base = completed / group_total
                         read_part = max(0, min(percent / 100, 1)) * 0.25 / group_total
+                        pct = round((group_base + read_part) * 100)
                         with self._summary_job_lock:
-                            job["progress"] = round((group_base + read_part) * 100)
+                            if job.get("status") == "cancelling":
+                                return
+                            job["progress"] = max(job["progress"], pct)
                             job["message"] = f"【{group['name']}】{text}（{group_number}/{group_total} 群）"
 
                     with self._db_lock:
@@ -757,8 +778,9 @@ class GUIStateManager:
                         mark_cancelled()
                         return
                     with self._summary_job_lock:
-                        job["progress"] = round((completed + 0.25) / group_total * 100)
-                        job["message"] = f"【{group['name']}】已读取 {len(messages)} 条，准备调用 AI"
+                        if job.get("status") != "cancelling":
+                            job["progress"] = max(job["progress"], round((completed + 0.25) / group_total * 100))
+                            job["message"] = f"【{group['name']}】已读取 {len(messages)} 条，准备调用 AI"
 
                     def progress(call_index, total_calls, text):
                         group_base = completed / len(group_ids)
@@ -766,6 +788,8 @@ class GUIStateManager:
                         group_part = (0.25 + call_ratio * 0.70) / len(group_ids)
                         pct = round((group_base + group_part) * 100)
                         with self._summary_job_lock:
+                            if job.get("status") == "cancelling":
+                                return
                             job["progress"] = max(job["progress"], pct)
                             job["message"] = f"【{group['name']}】{text}（{group_number}/{group_total} 群）"
 
@@ -867,7 +891,11 @@ class GUIStateManager:
             raw = self.storage.get_meta(f"last_summary_success:{group_id}") or first_backfill.get(group_id)
             if not raw:
                 continue
-            start_dt = _parse_datetime(raw, "首次回溯时间")
+            try:
+                start_dt = _parse_datetime(raw, "首次回溯时间")
+            except ValueError:
+                LOGGER.warning("跳过格式无效的定时回溯时间（%s）：%r", group_id, raw)
+                continue
             if start_dt >= now:
                 continue
             runnable.append((group_id, start_dt))
@@ -875,12 +903,20 @@ class GUIStateManager:
             return
         self.storage.set_meta("schedule_last_fired_day", now.strftime("%Y-%m-%d"))
 
+        def wait_tick() -> bool:
+            stop_event = getattr(self, "_stop_scheduler", None)
+            if stop_event is not None:
+                return stop_event.wait(1)
+            time.sleep(1)
+            return bool(self.should_exit)
+
         def dispatch_scheduled_jobs():
             for group_id, start in runnable:
                 if self.should_exit:
                     return
                 while self.active_summary_job_id() and not self.should_exit:
-                    time.sleep(1)
+                    if wait_tick():
+                        return
                 if self.should_exit:
                     return
                 try:
@@ -892,7 +928,8 @@ class GUIStateManager:
                     job = self.get_summary_job(job_id) or {}
                     if job.get("status") not in {"queued", "running", "cancelling"} or self.should_exit:
                         break
-                    time.sleep(1)
+                    if wait_tick():
+                        return
 
         threading.Thread(target=dispatch_scheduled_jobs, daemon=True).start()
 
@@ -1068,7 +1105,9 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/accounts":
                 return self._json({"accounts": manager.reader.accounts()})
             if path == "/api/groups":
-                return self._json({"groups": list(manager.groups.values())})
+                with manager._lock:
+                    groups_list = list(manager.groups.values())
+                return self._json({"groups": groups_list})
             if path == "/api/settings":
                 return self._json(manager.settings.public_settings())
             if path == "/api/messages/live":
@@ -1104,36 +1143,59 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/summary/download":
                 job_id = query.get("id", [""])[0]
                 group_id = query.get("group_id", [""])[0]
-                fmt = query.get("format", ["md"])[0]
+                fmt = str(query.get("format", ["md"])[0] or "md").strip().lower()
                 result = manager.get_summary_result(job_id, group_id)
                 if not result:
                     raise ValueError("未找到可导出的总结")
-                text = result["markdown"]
-                if fmt == "txt":
-                    text = _markdown_to_plain_text(text)
-                body = text.encode("utf-8")
                 summary_meta = result.get("summary") or {}
+                if fmt == "html":
+                    text = summary_to_html(summary_meta)
+                    ext = "html"
+                    mime = "text/html; charset=utf-8"
+                elif fmt == "json":
+                    text = json.dumps(summary_meta, ensure_ascii=False, indent=2) + "\n"
+                    ext = "json"
+                    mime = "application/json; charset=utf-8"
+                elif fmt == "txt":
+                    text = _markdown_to_plain_text(result["markdown"])
+                    ext = "txt"
+                    mime = "text/plain; charset=utf-8"
+                else:
+                    text = result["markdown"]
+                    ext = "md"
+                    mime = "text/markdown; charset=utf-8"
+                body = text.encode("utf-8")
                 group_part = _sanitize_filename_part(summary_meta.get("group_name", ""), "群聊总结")
                 start_part = str(summary_meta.get("start") or "")[:10]
                 end_part = str(summary_meta.get("end") or "")[:10]
                 date_part = f"_{start_part}_{end_part}" if start_part and end_part else ""
-                ext = "txt" if fmt == "txt" else "md"
                 safe = f"{group_part}{date_part}_总结.{ext}" if summary_meta.get("group_name") else f"群聊总结.{ext}"
-                mime = "text/plain; charset=utf-8" if ext == "txt" else "text/markdown; charset=utf-8"
                 self.send_response(200)
                 self.send_header("Content-Type", mime)
-                self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{urllib.parse.quote(safe)}")
+                self.send_header(
+                    "Content-Disposition",
+                    f'attachment; filename="summary.{ext}"; filename*=UTF-8\'\'{urllib.parse.quote(safe)}',
+                )
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
-                self._send_security_headers()
+                self._send_security_headers(is_html=(ext == "html"))
                 self.end_headers()
                 self.wfile.write(body)
                 return
 
             file_path = (STATIC_DIR / ("index.html" if path in ("", "/") else path.lstrip("/"))).resolve()
             if file_path.exists() and file_path.is_file() and STATIC_DIR in file_path.parents:
-                content = file_path.read_bytes()
+                stat = file_path.stat()
+                etag = f'W/"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
                 mime = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
+                if self.headers.get("If-None-Match") == etag:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "no-cache")
+                    self._send_security_headers(is_html=(mime == "text/html"))
+                    self.end_headers()
+                    return
+                content = file_path.read_bytes()
                 content_type = (
                     f"{mime}; charset=utf-8"
                     if mime.startswith("text/") or mime in {
@@ -1145,11 +1207,14 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(content)))
+                self.send_header("ETag", etag)
                 self.send_header("Cache-Control", "no-cache")
                 self._send_security_headers(is_html=(mime == "text/html"))
                 self.end_headers()
                 self.wfile.write(content)
                 return
+            if path.startswith("/api/"):
+                return self._json({"success": False, "message": "接口不存在"}, 404)
             self.send_error(404)
         except Exception as exc:
             self._error(exc)
@@ -1178,7 +1243,10 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 manager.should_exit = True
                 return self._json({"success": True, "message": "正在以管理员身份重新启动"})
             if path == "/api/groups/select":
-                manager.select_groups(payload.get("groups") or [])
+                raw_groups = payload.get("groups")
+                if raw_groups is not None and not isinstance(raw_groups, list):
+                    raise ValueError("群聊列表格式无效")
+                manager.select_groups([item for item in (raw_groups or []) if isinstance(item, dict)])
                 return self._json({"success": True})
             if path == "/api/monitor/start":
                 return self._json(manager.start_monitoring())
@@ -1197,12 +1265,20 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 return self._json({"success": True, "models": models})
             if path == "/api/providers/test":
                 client = manager._client(str(payload.get("id") or ""))
+                t0 = time.monotonic()
                 if client.profile.get("model"):
-                    response = client.chat("你是连接测试助手。", "只回复：连接成功")
+                    response = client.chat(
+                        "你是连接测试助手。",
+                        "只回复：连接成功",
+                        timeout=min(client.timeout, 30),
+                        max_attempts=1,
+                    )
+                    elapsed_ms = round((time.monotonic() - t0) * 1000)
                     cleaned = _strip_reasoning_blocks(str(response.get("content") or "")) or "连接成功"
-                    return self._json({"success": True, "message": cleaned[:100]})
+                    return self._json({"success": True, "message": f"{cleaned[:80]}（{elapsed_ms}ms）"})
                 models = client.list_models()
-                return self._json({"success": True, "message": f"连接成功，可用模型 {len(models)} 个"})
+                elapsed_ms = round((time.monotonic() - t0) * 1000)
+                return self._json({"success": True, "message": f"连接成功，可用模型 {len(models)} 个（{elapsed_ms}ms）"})
             if path == "/api/proxy/save":
                 manager.settings.set_proxy(payload.get("url", ""), payload.get("username", ""), payload.get("password"), clear_password=bool(payload.get("clear_password")))
                 return self._json({"success": True})
@@ -1223,9 +1299,13 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 end = _parse_datetime(payload.get("end"), "结束时间")
                 if end <= start:
                     raise ValueError("结束时间必须晚于开始时间")
+                raw_group_ids = payload.get("group_ids")
+                if raw_group_ids is not None and not isinstance(raw_group_ids, list):
+                    raise ValueError("群聊列表格式无效")
+                group_ids = [str(gid).strip() for gid in (raw_group_ids or []) if str(gid or "").strip()]
                 provider_id = str(payload.get("provider_id") or "")
                 job_id = manager.start_summary_job(
-                    payload.get("group_ids") or [], start, end,
+                    group_ids, start, end,
                     provider_id, automatic=False,
                 )
                 if provider_id and manager.settings.get("active_provider_id") != provider_id:
@@ -1250,7 +1330,16 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 merged_backfill = dict(manager.settings.get("first_backfill", {}) or {})
                 submitted_backfill = payload.get("first_backfill") or {}
                 if isinstance(submitted_backfill, dict):
-                    merged_backfill.update(submitted_backfill)
+                    for raw_gid, raw_dt in submitted_backfill.items():
+                        gid = str(raw_gid or "").strip()
+                        if not gid:
+                            continue
+                        dt_text = str(raw_dt or "").strip()
+                        if not dt_text:
+                            merged_backfill.pop(gid, None)
+                        else:
+                            _parse_datetime(dt_text, "首次回溯时间")
+                            merged_backfill[gid] = dt_text
                 manager.settings.update({
                     "daily_summary_time": value,
                     "schedule_enabled": bool(payload.get("enabled")),
@@ -1275,6 +1364,9 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 if not messages:
                     raise ValueError("该日期没有文字消息")
                 summary = manager.engine.compute_daily_summary(messages, group["name"], day)
+                storage = getattr(manager, "storage", None)
+                if storage is not None:
+                    storage.replace_daily_summary(group_id, summary)
                 path_out = manager.reporter.export_to_excel(summary, messages)
                 messages.clear()
                 try:
@@ -1284,15 +1376,21 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 return self._json({"success": True, "path": str(path_out)})
             if path == "/api/report/open-folder":
                 REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+                if not hasattr(os, "startfile"):
+                    raise ValueError("当前系统不支持自动打开目录")
                 os.startfile(REPORTS_DIR.resolve())
                 return self._json({"success": True})
             if path == "/api/logs/open-folder":
                 LOGS_DIR.mkdir(parents=True, exist_ok=True)
+                if not hasattr(os, "startfile"):
+                    raise ValueError("当前系统不支持自动打开目录")
                 os.startfile(LOGS_DIR.resolve())
                 return self._json({"success": True})
             if path == "/api/shutdown":
                 manager.should_exit = True
                 return self._json({"success": True})
+            if path.startswith("/api/"):
+                return self._json({"success": False, "message": "接口不存在"}, 404)
             self.send_error(404)
         except Exception as exc:
             self._error(exc)
@@ -1302,7 +1400,12 @@ class _LocalHTTPServer(ThreadingHTTPServer):
     """Local HTTP server whose worker threads never block graceful process exit."""
 
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = sys.platform != "win32"
+
+    def server_bind(self):
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 def create_gui_server(

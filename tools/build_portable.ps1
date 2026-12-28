@@ -1,15 +1,21 @@
+﻿param(
+    [string]$Python = ""
+)
+
 $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
-$Python = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
-$Version = (& $Python -c "import config; print(config.APP_VERSION)").Trim()
-$Name = "WeChatAISummary"
-
-if (-not (Test-Path -LiteralPath $Python)) {
-    throw "未找到 .venv，请先安装 requirements-dev.txt"
+if (-not $Python) {
+    $Python = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
+    if (-not (Test-Path -LiteralPath $Python)) {
+        throw "未找到 .venv，请先安装 requirements-dev.txt"
+    }
 }
+$Name = "WeChatAISummary"
 
 Push-Location $ProjectRoot
 try {
+    $Version = (& $Python -c "import config; print(config.APP_VERSION)").Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $Version) { throw "无法读取应用版本号" }
     & $Python -m PyInstaller --noconfirm --clean --onedir --windowed `
         --name $Name `
         --add-data "gui\static;gui\static" `

@@ -950,6 +950,111 @@ class RangeQueryTests(unittest.TestCase):
             self.assertEqual(msg.sender_nickname, "昵称_wxid_guest")
         self.assertEqual(reader.db.lookup_calls, 1)
 
+    def test_sqlite_ro_uri_opens_paths_with_hash_and_percent_characters(self):
+        from vendor.wechat4_db import _sqlite_ro_uri
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tricky_dir = os.path.join(tmp, "user#1 %test")
+            os.makedirs(tricky_dir, exist_ok=True)
+            db_path = os.path.join(tricky_dir, "msg#0.db")
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE t(v INTEGER)")
+            conn.execute("INSERT INTO t VALUES(42)")
+            conn.commit()
+            conn.close()
+
+            ro_conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True)
+            try:
+                self.assertEqual(ro_conn.execute("SELECT v FROM t").fetchone()[0], 42)
+            finally:
+                ro_conn.close()
+
+    def test_get_groups_without_members_returns_counts_lightweight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "contact.db")
+            conn = sqlite3.connect(path)
+            conn.executescript(
+                "CREATE TABLE chat_room(id INTEGER, username TEXT, owner TEXT, ext_buffer BLOB);"
+                "CREATE TABLE chatroom_member(room_id INTEGER, member_id INTEGER);"
+                "CREATE TABLE contact(id INTEGER, username TEXT, nick_name TEXT, remark TEXT);"
+            )
+            conn.execute("INSERT INTO chat_room VALUES(1, 'g1@chatroom', 'wxid_1', NULL)")
+            conn.execute("INSERT INTO contact VALUES(100, 'g1@chatroom', '测试群', '')")
+            conn.executemany("INSERT INTO chatroom_member VALUES(1, ?)", [(i,) for i in range(1, 26)])
+            conn.commit()
+            conn.close()
+
+            db = WeChatDB.__new__(WeChatDB)
+            db._db_files = []
+
+            def contact_conn():
+                current = sqlite3.connect(path)
+                current.row_factory = sqlite3.Row
+                return current
+
+            db._contact_conn = contact_conn
+            groups = db.get_groups(include_members=False)
+
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["name"], "测试群")
+        self.assertEqual(groups[0]["member_count"], 25)
+        self.assertEqual(groups[0]["members"], [])
+
+    def test_keys_from_candidates_matches_via_salt_index(self):
+        import hashlib
+        import hmac as hmac_mod
+        import struct
+        from vendor.wechat4_db import RESERVE_SZ, _pbkdf2
+
+        key = bytes(range(1, 33))
+        salt = bytes(range(101, 117))
+        body = b"\x22" * (PAGE_SZ - RESERVE_SZ - 16)
+        iv = b"\x00" * 16
+        mac_salt = bytes(b ^ 0x3A for b in salt)
+        mac_key = _pbkdf2(key, mac_salt, 2)
+        hm = hmac_mod.new(mac_key, body + iv, hashlib.sha512)
+        hm.update(struct.pack("<I", 1))
+        page1 = salt + body + iv + hm.digest()
+        self.assertEqual(len(page1), PAGE_SZ)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "msg_0.db")
+            with open(db_path, "wb") as f:
+                f.write(page1)
+            db = WeChatDB.__new__(WeChatDB)
+            db._db_files = [("message/msg_0.db", db_path, PAGE_SZ)]
+            matched = db._keys_from_candidates({(key, salt)})
+        self.assertEqual(matched.get("message/msg_0.db"), key + salt)
+
+    def test_safe_timestamp_and_close_tolerates_windows_file_lock(self):
+        from listeners.wechat4_reader import _safe_timestamp
+
+        self.assertEqual(_safe_timestamp(-5), datetime(1970, 1, 1))
+        self.assertEqual(_safe_timestamp(0), datetime(1970, 1, 1))
+        self.assertEqual(_safe_timestamp(1789689600000), datetime.fromtimestamp(1789689600))
+        self.assertEqual(_safe_timestamp(999999999999999999), datetime(1970, 1, 1))
+
+        class LockedTemp:
+            def __init__(self, name):
+                self.name = name
+                self.calls = 0
+
+            def cleanup(self):
+                self.calls += 1
+                raise PermissionError("antivirus file lock")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sub = os.path.join(tmp, "locked")
+            os.makedirs(sub)
+            reader = WeChat4Reader()
+            locked = LockedTemp(sub)
+            reader._temp = locked
+            with patch("listeners.wechat4_reader.time.sleep"):
+                reader.close()
+            self.assertEqual(locked.calls, 2)
+            self.assertIsNone(reader._temp)
+            self.assertFalse(os.path.exists(sub))
+
 
 if __name__ == "__main__":
     unittest.main()

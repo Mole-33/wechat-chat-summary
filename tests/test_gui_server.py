@@ -761,6 +761,171 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertEqual(self.manager.monitor_failures, {})
         self.assertEqual(self.manager.monitor_error, "")
 
+    def test_unknown_api_route_returns_json_404_and_schedule_validates_backfill(self):
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+        status, headers, body = self._raw_request("GET", "/api/nonexistent", headers=auth)
+        self.assertEqual(status, 404)
+        self.assertIn("application/json", headers.get("Content-Type", ""))
+        self.assertFalse(json.loads(body)["success"])
+
+        status, _, body = self._raw_request(
+            "POST",
+            "/api/settings/schedule",
+            body=json.dumps({
+                "enabled": True,
+                "time": "23:30",
+                "first_backfill": {"g1@chatroom": "not-a-datetime"},
+            }).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("格式无效", json.loads(body)["message"])
+
+    def test_scheduler_tick_skips_corrupted_backfill_without_blocking_valid_groups(self):
+        meta = {}
+        values = {
+            "schedule_enabled": True,
+            "daily_summary_time": "23:30",
+            "active_provider_id": "provider-1",
+            "selected_groups": [
+                {"id": "bad@chatroom", "name": "异常群"},
+                {"id": "good@chatroom", "name": "正常群"},
+            ],
+            "first_backfill": {
+                "bad@chatroom": "invalid-date",
+                "good@chatroom": "2026-09-17T00:00",
+            },
+        }
+        manager = GUIStateManager.__new__(GUIStateManager)
+        manager.reader = SimpleNamespace(connected=True)
+        manager.settings = SimpleNamespace(get=lambda key, default=None: values.get(key, default))
+        manager.storage = SimpleNamespace(
+            get_meta=lambda key, default=None: meta.get(key, default),
+            set_meta=lambda key, val: meta.__setitem__(key, val),
+        )
+        manager.should_exit = False
+        manager._stop_scheduler = threading.Event()
+        manager.active_summary_job_id = lambda: ""
+        manager.get_summary_job = lambda _jid: {"status": "completed"}
+        started = []
+        manager.start_summary_job = lambda gids, start, end, pid, automatic=False: (
+            started.append((gids, start, end, pid, automatic)) or "job-1"
+        )
+
+        with patch("gui.server.threading.Thread") as thread_cls:
+            manager._scheduler_tick(now=datetime(2026, 9, 17, 23, 32, 0))
+            thread_cls.call_args.kwargs["target"]()
+
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0][0], ["good@chatroom"])
+
+    def test_windows_server_uses_exclusive_port_binding(self):
+        import sys
+        from gui.server import create_gui_server
+
+        if sys.platform != "win32":
+            self.skipTest("SO_EXCLUSIVEADDRUSE check applies to Windows")
+        with self.assertRaises(OSError):
+            dup = create_gui_server(self.port, session_token=self.token, state_manager=self.manager)
+            dup.server_close()
+
+    def test_static_assets_support_etag_304_not_modified(self):
+        status, headers, body = self._raw_request("GET", "/style.css")
+        self.assertEqual(status, 200)
+        etag = headers.get("ETag", "")
+        self.assertTrue(etag)
+        self.assertTrue(len(body) > 0)
+
+        status2, _, body2 = self._raw_request("GET", "/style.css", headers={"If-None-Match": etag})
+        self.assertEqual(status2, 304)
+        self.assertEqual(body2, b"")
+
+    def test_summary_download_supports_html_and_json_formats(self):
+        auth = {"X-Session-Token": self.token}
+        self.manager.summary_jobs["dl-job"] = {
+            "id": "dl-job",
+            "status": "completed",
+            "results": {
+                "g1@chatroom": {
+                    "summary": {
+                        "group_name": "鲸鱼研发群",
+                        "start": "2026-09-17 00:00:00",
+                        "end": "2026-09-17 23:59:00",
+                        "message_count": 12,
+                        "core_summary": "完成总结导出优化",
+                        "topics": [],
+                        "decisions": [],
+                        "action_items": [],
+                        "links_files": [],
+                        "open_questions": [],
+                        "active_members": [],
+                    },
+                    "markdown": "# 鲸鱼研发群 群聊总结\n\n完成总结导出优化\n",
+                }
+            },
+            "errors": {},
+        }
+        status, headers, body = self._raw_request(
+            "GET", "/api/summary/download?id=dl-job&group_id=g1@chatroom&format=html", headers=auth
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers.get("Content-Type", ""))
+        self.assertIn('filename="summary.html"', headers.get("Content-Disposition", ""))
+        self.assertIn("鲸鱼研发群", body.decode("utf-8"))
+
+        status_j, headers_j, body_j = self._raw_request(
+            "GET", "/api/summary/download?id=dl-job&group_id=g1@chatroom&format=json", headers=auth
+        )
+        self.assertEqual(status_j, 200)
+        self.assertIn("application/json", headers_j.get("Content-Type", ""))
+        self.assertEqual(json.loads(body_j)["group_name"], "鲸鱼研发群")
+
+    def test_rejects_non_list_group_payloads(self):
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+        status1, _, body1 = self._raw_request(
+            "POST", "/api/groups/select", body=json.dumps({"groups": "not-a-list"}).encode("utf-8"), headers=auth
+        )
+        self.assertEqual(status1, 400)
+        self.assertIn("格式无效", json.loads(body1)["message"])
+
+        status2, _, body2 = self._raw_request(
+            "POST",
+            "/api/summary/run",
+            body=json.dumps({
+                "group_ids": "room@chatroom",
+                "start": "2026-09-17T00:00",
+                "end": "2026-09-17T12:00",
+                "provider_id": "p1",
+            }).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(status2, 400)
+        self.assertIn("格式无效", json.loads(body2)["message"])
+
+    def test_empty_wxid_does_not_mark_unknown_live_sender_as_self(self):
+        self.manager.account_info = {"wxid": ""}
+        self.manager.monitor_watermarks = {"g1@chatroom": 1}
+        self.manager.live_messages = []
+        event = threading.Event()
+        msg = SimpleNamespace(
+            timestamp=datetime(2026, 9, 17, 10, 0),
+            sender_nickname="未知成员",
+            sender_id="",
+            content="hello",
+        )
+        self.manager._accept_monitor_batch("g1@chatroom", "测试群", {"messages": [msg], "latest_seq": 2}, event)
+        self.assertEqual(len(self.manager.live_messages), 1)
+        self.assertFalse(self.manager.live_messages[0]["is_self"])
+
+    def test_sanitize_filename_part_strips_control_characters(self):
+        from gui.server import _sanitize_filename_part
+
+        cleaned = _sanitize_filename_part("群\x00\x07\x1f名/测试")
+        self.assertNotIn("\x00", cleaned)
+        self.assertNotIn("\x07", cleaned)
+        self.assertNotIn("/", cleaned)
+        self.assertEqual(cleaned, "群_名_测试")
+
 
 if __name__ == "__main__":
     unittest.main()
