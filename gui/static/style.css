@@ -894,6 +894,27 @@ select.form-control{cursor:pointer}
 .summary-jump-bar{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
 .inline-check{display:inline-flex;align-items:center;gap:5px;margin:0 0 0 auto;font-size:12px;color:var(--text-soft);cursor:pointer;white-space:nowrap}
 .inline-check input{accent-color:var(--ds-blue)}
+.noise-filter-grid{
+  display:grid;grid-template-columns:1fr 1fr auto;gap:10px;align-items:end;
+  margin-top:10px;padding-top:10px;border-top:1px dashed var(--line);
+}
+.noise-filter-grid label{margin:0;font-size:12px}
+.noise-filter-actions{display:flex;align-items:center}
+.custom-tpl-row{
+  display:flex;flex-wrap:wrap;gap:8px;align-items:center;
+  margin-top:10px;padding-top:10px;border-top:1px dashed var(--line);
+}
+.custom-tpl-row .form-control{flex:1 1 220px}
+.ask-thread{display:flex;flex-direction:column;gap:12px}
+.ask-turn{display:flex;flex-direction:column;gap:8px}
+.ask-q-bubble{
+  align-self:flex-end;max-width:88%;padding:8px 13px;
+  border-radius:14px 14px 4px 14px;
+  background:color-mix(in srgb,var(--ds-blue) 18%,var(--surface-well));
+  border:1px solid color-mix(in srgb,var(--ds-blue) 38%,transparent);
+  color:var(--text);font-size:13px;line-height:1.5;
+}
+.stats-scope-select{width:auto;min-width:118px}
 .error-note{
   margin-top:10px;
   border:1px solid color-mix(in srgb,var(--red) 38%,transparent);
@@ -941,7 +962,7 @@ select.form-control{cursor:pointer}
   .app-header{position:relative;top:0;border-radius:20px;align-items:flex-start;flex-wrap:wrap;padding:14px}
   .header-actions{width:100%;flex-wrap:wrap;justify-content:flex-start}
   .brand-copy p{display:none}
-  .setup-grid,.kpi-grid,.summary-controls,.summary-controls-4,.summary-extra-grid,.settings-columns,.dashboard-side{grid-template-columns:1fr}
+  .setup-grid,.kpi-grid,.summary-controls,.summary-controls-4,.summary-extra-grid,.noise-filter-grid,.settings-columns,.dashboard-side{grid-template-columns:1fr}
   .setup-grid article:last-child{grid-column:auto}
   .kpi-grid{grid-template-columns:1fr 1fr}
   .panel-header{flex-wrap:wrap}

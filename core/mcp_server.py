@@ -66,6 +66,18 @@ MCP_TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "get_period_stats",
+        "description": "获取指定群聊最近 N 天（如 7 天周榜、30 天月榜）的累计发言排行榜与活跃时段分布。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "group_id": {"type": "string", "description": "群聊 ID"},
+                "days": {"type": "integer", "description": "统计天数（2-90，默认 7）"},
+            },
+            "required": ["group_id"],
+        },
+    },
+    {
         "name": "ask_group",
         "description": "使用已配置的 AI 模型针对指定会话的聊天记录回答自然语言问题，返回带原文依据的结构化答案。",
         "inputSchema": {
@@ -211,6 +223,9 @@ def _dispatch_tool(
             engine = getattr(manager, "engine", None)
             if engine is not None:
                 msgs = [m for m in msgs if not engine.is_system_message(m.content, m.msg_type)]
+            noise_filter = getattr(manager, "_apply_noise_filters", None)
+            if callable(noise_filter):
+                msgs = noise_filter(msgs)
             tail = msgs[-limit:]
             return {
                 "group_id": gid,
@@ -250,6 +265,16 @@ def _dispatch_tool(
         day = str(args.get("date") or date.today().isoformat()).strip()
         return manager.refresh_stats(gid, day)
 
+    if tool_name == "get_period_stats":
+        gid = str(args.get("group_id") or "").strip()
+        if not gid:
+            raise ValueError("缺少必填参数 group_id")
+        try:
+            days = int(args.get("days") or 7)
+        except (TypeError, ValueError):
+            days = 7
+        return manager.period_stats(gid, days=days)
+
     if tool_name == "ask_group":
         question = str(args.get("question") or "").strip()
         group_ids = _resolve_group_ids(manager, args.get("group_ids"))
@@ -276,6 +301,11 @@ def _dispatch_tool(
             engine = getattr(manager, "engine", None)
             if engine is not None:
                 msgs = [m for m in msgs if not engine.is_system_message(m.content, m.msg_type)]
+            noise_filter = getattr(manager, "_apply_noise_filters", None)
+            if callable(noise_filter):
+                msgs = noise_filter(msgs)
+            custom_tpls_fn = getattr(manager, "_custom_templates", None)
+            custom_tpls = custom_tpls_fn() if callable(custom_tpls_fn) else None
             result = summarize_messages(
                 client,
                 group["name"],
@@ -285,6 +315,7 @@ def _dispatch_tool(
                 template_id=tpl,
                 redact_pii=redact_pii,
                 self_names=manager._self_names_for_group(gid),
+                custom_templates=custom_tpls,
             )
             return summary_to_markdown(result)
         finally:

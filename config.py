@@ -68,6 +68,9 @@ DEFAULT_CONFIG = {
     "schedule_weekday": 4,
     "mcp_enabled": False,
     "mcp_redact_pii": True,
+    "ignored_senders": [],
+    "ignored_keywords": [],
+    "custom_templates": [],
 }
 
 PROVIDER_DEFAULTS = {

@@ -847,6 +847,103 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertIn("https://github.com/Mole-33/wechat-chat-summary", vals)
         self.assertIn("发布清单.xlsx (128 KB)", vals)
 
+    def test_v18_noise_filters_custom_templates_multiturn_ask_and_period_stats(self):
+        import json
+        from core.summarizer import (
+            ask_group_messages,
+            filter_noise_messages,
+            list_summary_templates,
+            summarize_messages,
+        )
+
+        # 1. Noise exclusion filters drop bots & spam keywords before stats/LLM.
+        raw_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 9, 0), "研发群", "打卡机器人", "请大家今日完成打卡", sender_id="bot1"),
+            ChatMessage(datetime(2026, 9, 17, 9, 1), "研发群", "张三", "收到", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 9, 2), "研发群", "李四", "今晚八点发布 v1.8，由王五负责压测", sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 9, 3), "研发群", "王五", "好的，压测脚本已就绪", sender_id="u3"),
+        ]
+        cleaned = filter_noise_messages(raw_msgs, ignored_senders=["机器人"], ignored_keywords=["收到"])
+        self.assertEqual(len(cleaned), 2)
+        self.assertEqual([m.sender_nickname for m in cleaned], ["李四", "王五"])
+
+        # 2. Custom templates appear in list_summary_templates and inject instruction into system prompt.
+        custom_tpls = [{
+            "id": "custom_release",
+            "name": "发版巡检",
+            "description": "重点跟踪发版风险与回滚预案",
+            "instruction": "仅围绕发版时间、压测负责人和回滚预案总结。",
+        }]
+        tpl_list = list_summary_templates(custom_tpls)
+        custom_entry = next(t for t in tpl_list if t["id"] == "custom_release")
+        self.assertTrue(custom_entry["is_custom"])
+
+        class CaptureClient:
+            profile = {}
+
+            def chat(self, system, user):
+                self.last_system = system
+                self.last_user = user
+                return {
+                    "content": json.dumps({
+                        "core_summary": "今晚八点发布 v1.8，王五负责压测。",
+                        "answer": "由王五负责压测，压测脚本已就绪。",
+                        "found": True,
+                        "evidence": [{"group": "研发群", "sender": "李四", "time": "2026-09-17 09:02:00", "quote": "由王五负责压测"}],
+                    }, ensure_ascii=False),
+                    "usage": {"total_tokens": 50},
+                }
+
+        client = CaptureClient()
+        res = summarize_messages(
+            client,
+            "研发群",
+            datetime(2026, 9, 17, 9, 0),
+            datetime(2026, 9, 17, 10, 0),
+            cleaned,
+            template_id="custom_release",
+            custom_templates=custom_tpls,
+        )
+        self.assertEqual(res["template_id"], "custom_release")
+        self.assertEqual(res["template_name"], "发版巡检")
+        self.assertIn("仅围绕发版时间、压测负责人和回滚预案总结", client.last_system)
+
+        # 3. Multi-turn follow-up Q&A carries previous Q/A into prompt & retrieval query.
+        qa = ask_group_messages(
+            client,
+            "研发群",
+            datetime(2026, 9, 17, 9, 0),
+            datetime(2026, 9, 17, 10, 0),
+            cleaned,
+            "那压测谁负责？",
+            history=[{"question": "什么时候发布 v1.8？", "answer": "今晚八点发布 v1.8。"}],
+        )
+        self.assertTrue(qa["found"])
+        self.assertIn("追问前第 1 轮 Q：什么时候发布 v1.8？", client.last_user)
+        self.assertIn("当前用户问题：那压测谁负责？", client.last_user)
+
+        # 4. StorageManager.get_period_summary aggregates multi-day cached summaries accurately.
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = StorageManager(Path(tmp) / "period.db")
+            engine = StatsEngine()
+            day1_msgs = [
+                ChatMessage(datetime(2026, 9, 15, 10, 0), "研发群", "张三", "第一天发言", sender_id="u1"),
+                ChatMessage(datetime(2026, 9, 15, 10, 5), "研发群", "李四", "第一天回复消息", sender_id="u2"),
+            ]
+            day2_msgs = [
+                ChatMessage(datetime(2026, 9, 16, 10, 10), "研发群", "张三", "第二天继续推进", sender_id="u1"),
+                ChatMessage(datetime(2026, 9, 16, 15, 0), "研发群", "张三", "下午补充一条", sender_id="u1"),
+            ]
+            storage.replace_daily_summary("g1@chatroom", engine.compute_daily_summary(day1_msgs, "研发群", "2026-09-15"))
+            storage.replace_daily_summary("g1@chatroom", engine.compute_daily_summary(day2_msgs, "研发群", "2026-09-16"))
+            period, covered = storage.get_period_summary("g1@chatroom", days=7)
+            self.assertEqual(covered, 2)
+            self.assertEqual(period.total_messages, 4)
+            self.assertEqual(period.total_members_spoke, 2)
+            self.assertEqual(period.member_stats[0].nickname, "张三")
+            self.assertEqual(period.member_stats[0].message_count, 3)
+            self.assertEqual(period.peak_hour, 10)
+
 
 if __name__ == "__main__":
     unittest.main()

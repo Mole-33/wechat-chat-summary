@@ -90,21 +90,64 @@ SUMMARY_TEMPLATES: Dict[str, Dict[str, str]] = {
 }
 
 
-def list_summary_templates() -> List[Dict[str, str]]:
-    """Return UI-safe metadata for built-in summary scenario templates."""
-    return [
+def list_summary_templates(custom_templates: Optional[Iterable[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+    """Return UI-safe metadata for built-in and user-saved custom summary scenario templates."""
+    items: List[Dict[str, Any]] = [
         {
             "id": item["id"],
             "name": item["name"],
             "description": item["description"],
+            "is_custom": False,
         }
         for item in SUMMARY_TEMPLATES.values()
     ]
+    for tpl in (custom_templates or []):
+        if not isinstance(tpl, dict):
+            continue
+        tid = str(tpl.get("id") or "").strip()
+        name = str(tpl.get("name") or "").strip()
+        instr = str(tpl.get("instruction") or "").strip()
+        if tid and name and instr and tid not in SUMMARY_TEMPLATES:
+            items.append({
+                "id": tid,
+                "name": name,
+                "description": str(tpl.get("description") or instr[:48]).strip(),
+                "instruction": instr,
+                "is_custom": True,
+            })
+    return items
 
 
-def build_system_prompt(template_id: str = "general", custom_prompt: str = "") -> str:
+def resolve_template_meta(
+    template_id: str,
+    custom_templates: Optional[Iterable[Dict[str, Any]]] = None,
+) -> Dict[str, str]:
+    """Resolve a built-in or user-saved custom template definition cleanly."""
+    clean_id = str(template_id or "general").strip().lower()
+    if clean_id in SUMMARY_TEMPLATES:
+        return SUMMARY_TEMPLATES[clean_id]
+    for tpl in (custom_templates or []):
+        if isinstance(tpl, dict) and str(tpl.get("id") or "").strip().lower() == clean_id:
+            name = str(tpl.get("name") or "自定义模板").strip()
+            instr = str(tpl.get("instruction") or "").strip()
+            if instr:
+                return {
+                    "id": clean_id,
+                    "name": name,
+                    "description": str(tpl.get("description") or "").strip(),
+                    "instruction": instr,
+                }
+    return SUMMARY_TEMPLATES["general"]
+
+
+def build_system_prompt(
+    template_id: str = "general",
+    custom_prompt: str = "",
+    *,
+    custom_templates: Optional[Iterable[Dict[str, Any]]] = None,
+) -> str:
     """Compose the system prompt with scenario guidance and optional custom instructions."""
-    tpl = SUMMARY_TEMPLATES.get(str(template_id or "general").strip().lower(), SUMMARY_TEMPLATES["general"])
+    tpl = resolve_template_meta(template_id, custom_templates)
     parts = [SYSTEM_PROMPT, f"场景侧重（{tpl['name']}）：{tpl['instruction']}"]
     cleaned_custom = str(custom_prompt or "").replace("\x00", "").strip()[:1000]
     if cleaned_custom:
@@ -202,6 +245,30 @@ def filter_messages_by_keyword(
         if any(all(term in haystack for term in terms) for terms in groups):
             matched.append(msg)
     return matched
+
+
+def filter_noise_messages(
+    messages: Iterable[ChatMessage],
+    ignored_senders: Optional[Iterable[str]] = None,
+    ignored_keywords: Optional[Iterable[str]] = None,
+) -> List[ChatMessage]:
+    """Exclude noisy bots/senders and spam keywords locally before stats or LLM summarization."""
+    senders = [str(s).strip().casefold() for s in (ignored_senders or []) if str(s or "").strip()]
+    keywords = [str(k).strip().casefold() for k in (ignored_keywords or []) if str(k or "").strip()]
+    items = list(messages or [])
+    if not senders and not keywords:
+        return items
+    kept: List[ChatMessage] = []
+    for msg in items:
+        nick_low = str(msg.sender_nickname or "").strip().casefold()
+        if senders and any(s == nick_low or s in nick_low for s in senders):
+            continue
+        if keywords:
+            content_low = str(msg.content or "").casefold()
+            if any(k in content_low for k in keywords):
+                continue
+        kept.append(msg)
+    return kept
 
 
 def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[ChatMessage, int]]:
@@ -787,6 +854,7 @@ def summarize_messages(
     recent_limit: Optional[int] = None,
     redact_pii: bool = False,
     self_names: Optional[List[str]] = None,
+    custom_templates: Optional[Iterable[Dict[str, Any]]] = None,
 ) -> Dict:
     non_empty = [m for m in (messages or []) if (m.content or "").replace("\x00", "").strip()]
     clean_keyword = str(keyword or "").replace("\x00", "").strip()
@@ -803,13 +871,11 @@ def summarize_messages(
     if cancel_event is not None and cancel_event.is_set():
         raise SummaryCancelledError("总结任务已取消")
 
-    resolved_template_id = (
-        str(template_id or "general").strip().lower()
-        if str(template_id or "general").strip().lower() in SUMMARY_TEMPLATES
-        else "general"
+    template_meta = resolve_template_meta(template_id, custom_templates)
+    resolved_template_id = template_meta["id"]
+    effective_system_prompt = build_system_prompt(
+        resolved_template_id, custom_prompt, custom_templates=custom_templates,
     )
-    template_meta = SUMMARY_TEMPLATES[resolved_template_id]
-    effective_system_prompt = build_system_prompt(resolved_template_id, custom_prompt)
 
     started_at = time.monotonic()
     profile = getattr(client, "profile", {}) or {}
@@ -1081,9 +1147,10 @@ def ask_group_messages(
     *,
     token_budget: Optional[int] = None,
     redact_pii: bool = False,
+    history: Optional[List[Dict[str, str]]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> Dict:
-    """Answer a natural-language question over local group messages with verifiable verbatim quotes."""
+    """Answer a natural-language question (with optional multi-turn follow-up context) and verbatim quotes."""
     clean_question = str(question or "").replace("\x00", "").strip()
     if not clean_question:
         raise ValueError("请输入想问的问题")
@@ -1091,20 +1158,43 @@ def ask_group_messages(
     if not non_empty:
         raise ValueError("所选时间范围内没有文字消息可供问答")
 
+    clean_history: List[Dict[str, str]] = []
+    for turn in (history or [])[-6:]:
+        if not isinstance(turn, dict):
+            continue
+        q_txt = str(turn.get("question") or "").replace("\x00", "").strip()[:300]
+        a_txt = str(turn.get("answer") or "").replace("\x00", "").strip()[:800]
+        if q_txt or a_txt:
+            clean_history.append({"question": q_txt, "answer": a_txt})
+
     started_at = time.monotonic()
     profile = getattr(client, "profile", {}) or {}
     budget = _resolve_int_setting(
         token_budget, profile, "chunk_token_limit", CHUNK_TOKEN_LIMIT, low=1_500, high=200_000
     )
-    selected = _select_relevant_messages(non_empty, clean_question, budget, redact_pii=bool(redact_pii))
+    # Include the latest follow-up history question in retrieval terms so pronouns ("第二点/它") find the right turns.
+    retrieval_query = clean_question
+    if clean_history:
+        retrieval_query = f"{clean_history[-1].get('question', '')} {clean_question}".strip()
+    selected = _select_relevant_messages(non_empty, retrieval_query, budget, redact_pii=bool(redact_pii))
     multi_group = len({m.group_name for m in selected if m.group_name}) > 1
     formatted_lines = [
         (f"[{m.group_name}] " if multi_group else "") + format_message(m, redact_pii=bool(redact_pii))
         for m in selected
     ]
+    history_block = ""
+    if clean_history:
+        hist_lines = []
+        for idx, h in enumerate(clean_history, 1):
+            if h["question"]:
+                hist_lines.append(f"追问前第 {idx} 轮 Q：{h['question']}")
+            if h["answer"]:
+                hist_lines.append(f"追问前第 {idx} 轮 A：{h['answer']}")
+        history_block = "已有上下文对话（用于理解指代与追问，结论仍须忠于下方聊天原文）：\n" + "\n".join(hist_lines) + "\n\n"
     user_prompt = (
         f"范围：{scope_label}\n时间：{start:%Y-%m-%d %H:%M:%S} 至 {end:%Y-%m-%d %H:%M:%S}\n"
-        f"用户问题：{clean_question}\n{_ASK_SCHEMA}\n\n"
+        f"{history_block}"
+        f"当前用户问题：{clean_question}\n{_ASK_SCHEMA}\n\n"
         f"相关聊天记录（共 {len(selected)}/{len(non_empty)} 条）：\n"
         + "\n".join(formatted_lines)
     )

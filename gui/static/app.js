@@ -16,6 +16,7 @@ const state = {
   liveAlertsOnly: false,
   currentJob: null,
   checkedTodos: {},
+  askHistory: [],
   lastStats: null,
   lastStatsBrief: "",
   statsSeq: 0,
@@ -142,6 +143,7 @@ async function api(path, options = {}) {
     path === "/api/summary/save-vault" ||
     path === "/api/webhook/test" ||
     path.startsWith("/api/stats/today") ||
+    path.startsWith("/api/stats/range") ||
     path === "/api/report/excel";
   const effectiveTimeout = typeof timeoutMs === "number" ? timeoutMs : isLongOp ? 180000 : 30000;
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -289,6 +291,15 @@ async function loadSettings() {
   if ($("summaryRedactPii")) {
     $("summaryRedactPii").checked = !!state.settings.redact_pii;
   }
+  if ($("ignoredSendersInput")) {
+    const senders = Array.isArray(state.settings.ignored_senders) ? state.settings.ignored_senders : [];
+    $("ignoredSendersInput").value = senders.join(", ");
+  }
+  if ($("ignoredKeywordsInput")) {
+    const kws = Array.isArray(state.settings.ignored_keywords) ? state.settings.ignored_keywords : [];
+    $("ignoredKeywordsInput").value = kws.join(", ");
+  }
+  syncCustomTemplateControls();
   const watchList = Array.isArray(state.settings.watch_keywords) ? state.settings.watch_keywords : [];
   if ($("watchKeywordsInput")) $("watchKeywordsInput").value = watchList.join(", ");
   if ($("watchNotifyDesktop")) $("watchNotifyDesktop").checked = state.settings.watch_notify_desktop !== false;
@@ -374,10 +385,11 @@ async function loadSummaryBookmarks() {
         const prev = sel.value || state.settings.summary_template || "general";
         sel.innerHTML = "";
         sel.add(new Option("按分群配置（自动）", "auto"));
-        data.templates.forEach((t) => sel.add(new Option(t.name, t.id)));
+        data.templates.forEach((t) => sel.add(new Option(t.is_custom ? `★ ${t.name}` : t.name, t.id)));
         if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
       }
       updateGroupTemplateHint();
+      syncCustomTemplateControls();
     }
     updateBookmarkButtonState();
   } catch (_) {}
@@ -886,19 +898,37 @@ function stepStatsDate(deltaDays) {
 
 async function refreshStats() {
   const groupId = $("statsGroup").value;
+  const scope = $("statsScope")?.value || "day";
+  const isPeriod = scope !== "day";
   const day = $("statsDate").value;
   updateStatsDayButtons();
-  if (!groupId || !day) return;
+  const stepper = $("statsDateStepper");
+  if (stepper) stepper.classList.toggle("hidden", isPeriod);
+  if ($("btnExcel")) $("btnExcel").disabled = isPeriod;
+  const periodBadge = $("statsPeriodBadge");
+  if (!groupId || (!isPeriod && !day)) return;
   const seq = ++state.statsSeq;
   const btn = $("btnRefreshStats");
   btn.disabled = true;
   btn.textContent = "统计中…";
   try {
-    const s = await api(`/api/stats/today?group_id=${encodeURIComponent(groupId)}&date=${encodeURIComponent(day)}`);
+    const url = isPeriod
+      ? `/api/stats/range?group_id=${encodeURIComponent(groupId)}&days=${encodeURIComponent(scope)}`
+      : `/api/stats/today?group_id=${encodeURIComponent(groupId)}&date=${encodeURIComponent(day)}`;
+    const s = await api(url);
     if (seq !== state.statsSeq) return;
+    if (periodBadge) {
+      if (isPeriod) {
+        const covered = Number(s.days_covered || 0);
+        periodBadge.textContent = covered > 0 ? `近 ${scope} 天 · 已汇总 ${covered} 天` : `近 ${scope} 天 · 暂无缓存`;
+        periodBadge.classList.remove("hidden");
+      } else {
+        periodBadge.classList.add("hidden");
+      }
+    }
     renderStats(s);
     loadAvailableStatsDates(groupId);
-    loadStatsTrend(groupId, day);
+    loadStatsTrend(groupId, isPeriod ? "" : day);
   } catch (e) {
     if (seq === state.statsSeq) toast(e.message, "error");
   } finally {
@@ -1145,6 +1175,7 @@ async function loadStatsTrend(groupId, activeDay) {
         p.date.slice(5)
       )}</small>`;
       item.onclick = () => {
+        if ($("statsScope")) $("statsScope").value = "day";
         if ($("statsDate")) $("statsDate").value = p.date;
         refreshStats();
       };
@@ -1875,7 +1906,7 @@ function renderSummaryResults(job) {
     card.dataset.cardIndex = String(cardIndex);
     card.innerHTML = `<header><div><h3>${isCombined ? "🐳 " : ""}${escapeHtml(s.group_name)}${tplBadge}${moodBadge}${kwBadge}</h3><p>${escapeHtml(s.start)} 至 ${escapeHtml(
       s.end
-    )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button type="button" class="btn btn-tonal btn-xs copy-wechat" title="无星号纯文本排版，适合直接粘贴发到微信群">复制微信纯文本</button><button type="button" class="btn btn-tonal btn-xs copy-poster" title="渲染 2x 高清长图海报并复制到剪贴板，可直接 Ctrl+V 发群">复制长图</button><button type="button" class="btn btn-secondary btn-xs save-poster" title="保存 2x 高清 PNG 长图海报">保存长图</button><button type="button" class="btn btn-secondary btn-xs push-webhook" title="推送此总结到已配置的企业微信 / 钉钉 / 飞书 Webhook">推送 Webhook</button><button type="button" class="btn btn-secondary btn-xs save-vault" title="归档为带 YAML 属性的 Obsidian Markdown 笔记">归档笔记库</button><button type="button" class="btn btn-secondary btn-xs copy-summary">复制 MD</button><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
+    )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button type="button" class="btn btn-tonal btn-xs ask-about-summary" title="带上此总结作为上下文继续向群聊追问细节">🔍 追问</button><button type="button" class="btn btn-tonal btn-xs copy-wechat" title="无星号纯文本排版，适合直接粘贴发到微信群">复制微信纯文本</button><button type="button" class="btn btn-tonal btn-xs copy-poster" title="渲染 2x 高清长图海报并复制到剪贴板，可直接 Ctrl+V 发群">复制长图</button><button type="button" class="btn btn-secondary btn-xs save-poster" title="保存 2x 高清 PNG 长图海报">保存长图</button><button type="button" class="btn btn-secondary btn-xs push-webhook" title="推送此总结到已配置的企业微信 / 钉钉 / 飞书 Webhook">推送 Webhook</button><button type="button" class="btn btn-secondary btn-xs save-vault" title="归档为带 YAML 属性的 Obsidian Markdown 笔记">归档笔记库</button><button type="button" class="btn btn-secondary btn-xs copy-summary">复制 MD</button><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
     )}&group_id=${encodeURIComponent(gid)}&format=md">MD</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
@@ -1902,6 +1933,14 @@ function renderSummaryResults(job) {
       s.active_members,
       (x) => `<strong>${escapeHtml(x.name || "")}</strong>：${escapeHtml(x.contribution || "")}`
     )}</div>`;
+    const askAboutBtn = card.querySelector(".ask-about-summary");
+    if (askAboutBtn) {
+      if (gid === "__paste__") {
+        askAboutBtn.classList.add("hidden");
+      } else {
+        askAboutBtn.onclick = () => seedFollowupAskFromSummary(s);
+      }
+    }
     card.querySelector(".copy-wechat").onclick = async () => {
       try {
         await copyText(item.wechat_text || item.markdown || "");
@@ -2476,6 +2515,113 @@ function exportFilteredMessages(fmt) {
   window.location.href = `/api/messages/export?${params.toString()}`;
 }
 
+function renderAskThread(loadingQuestion = "") {
+  const box = $("askResult");
+  const resetBtn = $("btnResetAskHistory");
+  const turnBadge = $("askTurnBadge");
+  if (!box) return;
+  const turns = state.askHistory || [];
+  if (resetBtn) resetBtn.classList.toggle("hidden", !turns.length);
+  if (turnBadge) {
+    turnBadge.classList.toggle("hidden", !turns.length);
+    turnBadge.textContent = `${turns.length} 轮`;
+  }
+  if (!turns.length && !loadingQuestion) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  box.classList.remove("hidden");
+  box.innerHTML = "";
+  const thread = document.createElement("div");
+  thread.className = "ask-thread";
+  turns.forEach((turn) => {
+    const item = document.createElement("div");
+    item.className = "ask-turn";
+    const evList = Array.isArray(turn.evidence) ? turn.evidence : [];
+    const evHtml = evList.length
+      ? `<div class="ask-evidence"><h5>原文依据（${evList.length} 条）</h5>${evList
+          .map(
+            (e) =>
+              `<div class="ask-ev-item"><strong>${escapeHtml(e.sender || "未知")}</strong> · <span>${escapeHtml(
+                e.group || ""
+              )} ${escapeHtml(e.time || "")}</span><p>“${escapeHtml(e.quote || "")}”</p></div>`
+          )
+          .join("")}</div>`
+      : "";
+    const metaText = turn.meta ? `<span class="ask-meta">${escapeHtml(turn.meta)}</span>` : "";
+    const titleLabel = turn.seeded
+      ? "📌 总结上下文（可继续追问）"
+      : turn.found
+      ? "💡 AI 回答"
+      : "ℹ️ 未找到直接记录";
+    item.innerHTML = `<div class="ask-q-bubble"><strong>Q：</strong>${escapeHtml(
+      turn.question || ""
+    )}</div><div class="ask-card"><header><strong>${titleLabel}</strong><div class="summary-tools">${metaText}<button type="button" class="btn btn-tonal btn-xs copy-ask-btn">复制问答</button></div></header><p class="ask-answer">${escapeHtml(
+      turn.answer || ""
+    )}</p>${evHtml}</div>`;
+    item.querySelector(".copy-ask-btn").onclick = async () => {
+      const evLines = evList.map((e) => `- ${e.sender} (${e.time}): “${e.quote}”`).join("\n");
+      const plain = `Q: ${turn.question || ""}\nA: ${turn.answer || ""}` + (evLines ? `\n\n依据：\n${evLines}` : "");
+      try {
+        await copyText(plain);
+        toast("已复制问答与依据", "success");
+      } catch (err) {
+        toast(err.message || "复制失败", "error");
+      }
+    };
+    thread.appendChild(item);
+  });
+  if (loadingQuestion) {
+    const pending = document.createElement("div");
+    pending.className = "ask-turn";
+    pending.innerHTML = `<div class="ask-q-bubble"><strong>Q：</strong>${escapeHtml(
+      loadingQuestion
+    )}</div><div class="empty-state compact">小鲸鱼正在结合上下文检索相关聊天记录并整理回答…</div>`;
+    thread.appendChild(pending);
+  }
+  box.appendChild(thread);
+}
+
+function resetAskHistory() {
+  state.askHistory = [];
+  renderAskThread();
+  if ($("askInput")) $("askInput").focus();
+}
+
+function seedFollowupAskFromSummary(summary) {
+  switchExploreTab("ask");
+  if (summary.start && $("summaryStart")) {
+    $("summaryStart").value = String(summary.start).replace(" ", "T").slice(0, 16);
+  }
+  if (summary.end && $("summaryEnd")) {
+    $("summaryEnd").value = String(summary.end).replace(" ", "T").slice(0, 16);
+  }
+  setActivePreset("");
+  const topics = (summary.topics || [])
+    .slice(0, 4)
+    .map((t) => (typeof t === "object" ? `${t.title || "话题"}：${t.summary || ""}` : String(t)))
+    .join("；");
+  const seedAnswer = [summary.core_summary || "", topics ? `主要话题：${topics}` : ""].filter(Boolean).join("\n");
+  state.askHistory = [
+    {
+      question: `请回顾「${summary.group_name || "群聊"}」在 ${summary.start || ""} 至 ${summary.end || ""} 的核心总结`,
+      answer: seedAnswer || "已加载该总结上下文",
+      found: true,
+      seeded: true,
+      evidence: [],
+      meta: `${fmt(summary.message_count)} 条消息`,
+    },
+  ];
+  renderAskThread();
+  $("explorePanel")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  if ($("askInput")) {
+    $("askInput").value = "";
+    $("askInput").focus();
+  }
+  toast("已载入该总结上下文，可直接输入追问细节", "success");
+}
+
 async function askGroupChat() {
   const question = ($("askInput")?.value || "").trim();
   if (!question) return toast("请输入想问的问题", "error");
@@ -2488,11 +2634,13 @@ async function askGroupChat() {
   if (!start || !end) return toast("请先选择时间范围", "error");
 
   const btn = $("btnAskChat");
-  const box = $("askResult");
   btn.disabled = true;
   btn.textContent = "思考中…";
-  box.classList.remove("hidden");
-  box.innerHTML = '<div class="empty-state compact">小鲸鱼正在检索相关聊天记录并整理回答…</div>';
+  renderAskThread(question);
+  const historyPayload = (state.askHistory || []).slice(-6).map((t) => ({
+    question: t.question,
+    answer: t.answer,
+  }));
   try {
     const data = await api("/api/chat/ask", {
       method: "POST",
@@ -2503,41 +2651,27 @@ async function askGroupChat() {
         provider_id: providerId,
         question,
         redact_pii: !!$("summaryRedactPii")?.checked,
+        history: historyPayload,
       }),
     });
     const evList = Array.isArray(data.evidence) ? data.evidence : [];
-    const evHtml = evList.length
-      ? `<div class="ask-evidence"><h5>原文依据（${evList.length} 条）</h5>${evList
-          .map(
-            (e) =>
-              `<div class="ask-ev-item"><strong>${escapeHtml(e.sender || "未知")}</strong> · <span>${escapeHtml(
-                e.group || ""
-              )} ${escapeHtml(e.time || "")}</span><p>“${escapeHtml(e.quote || "")}”</p></div>`
-          )
-          .join("")}</div>`
-      : "";
     const metaParts = [`检索 ${fmt(data.scanned_messages)} 条（精选 ${fmt(data.matched_context)} 条上下文）`];
     if (data.elapsed_seconds) metaParts.push(`耗时 ${data.elapsed_seconds}s`);
     if (data.usage?.total_tokens) metaParts.push(`${fmt(data.usage.total_tokens)} Tokens`);
-    box.innerHTML = `<div class="ask-card"><header><strong>${
-      data.found ? "💡 AI 回答" : "ℹ️ 未找到直接记录"
-    }</strong><div class="summary-tools"><span class="ask-meta">${escapeHtml(
-      metaParts.join(" · ")
-    )}</span><button type="button" class="btn btn-tonal btn-xs copy-ask-btn">复制问答</button></div></header><p class="ask-answer">${escapeHtml(
-      data.answer || ""
-    )}</p>${evHtml}</div>`;
-    box.querySelector(".copy-ask-btn").onclick = async () => {
-      const evLines = evList.map((e) => `- ${e.sender} (${e.time}): “${e.quote}”`).join("\n");
-      const plain = `Q: ${question}\nA: ${data.answer || ""}` + (evLines ? `\n\n依据：\n${evLines}` : "");
-      try {
-        await copyText(plain);
-        toast("已复制问答与依据", "success");
-      } catch (err) {
-        toast(err.message || "复制失败", "error");
-      }
-    };
+    state.askHistory = [
+      ...(state.askHistory || []).slice(-11),
+      {
+        question,
+        answer: data.answer || "",
+        found: !!data.found,
+        evidence: evList,
+        meta: metaParts.join(" · "),
+      },
+    ];
+    if ($("askInput")) $("askInput").value = "";
+    renderAskThread();
   } catch (e) {
-    box.innerHTML = `<div class="error-note">${escapeHtml(e.message)}</div>`;
+    renderAskThread();
     toast(e.message, "error");
   } finally {
     btn.disabled = false;
@@ -2783,6 +2917,93 @@ async function saveWatchKeywords() {
   }
 }
 
+function syncCustomTemplateControls() {
+  const tplId = $("summaryTemplate")?.value || "general";
+  const delBtn = $("btnDeleteCustomTemplate");
+  const isCustom = tplId.startsWith("custom_");
+  if (delBtn) delBtn.classList.toggle("hidden", !isCustom);
+  if (isCustom) {
+    const customList = Array.isArray(state.settings.custom_templates) ? state.settings.custom_templates : [];
+    const found = customList.find((t) => t && t.id === tplId);
+    if (found && $("customTemplateName")) $("customTemplateName").value = found.name || "";
+  }
+}
+
+async function saveNoiseFilters() {
+  const btn = $("btnSaveNoiseFilters");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("/api/settings/filters", {
+      method: "POST",
+      body: JSON.stringify({
+        ignored_senders: $("ignoredSendersInput")?.value || "",
+        ignored_keywords: $("ignoredKeywordsInput")?.value || "",
+      }),
+    });
+    await loadSettings();
+    const total = (res.ignored_senders || []).length + (res.ignored_keywords || []).length;
+    toast(total ? `已保存 ${total} 条降噪规则（统计、搜索与 AI 总结均自动生效）` : "已清空降噪规则", "success");
+  } catch (e) {
+    toast(e.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function saveCustomTemplate() {
+  const name = ($("customTemplateName")?.value || "").trim();
+  const instruction = ($("summaryCustomPrompt")?.value || "").trim();
+  if (!name) return toast("请填写自定义模板名称", "error");
+  if (!instruction) return toast("请先在上方“自定义补充指令”中填写模板提示词内容", "error");
+  const curId = $("summaryTemplate")?.value || "";
+  const existing = (state.settings.custom_templates || []).find(
+    (t) => t && (t.id === curId || t.name === name)
+  );
+  const btn = $("btnSaveCustomTemplate");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("/api/templates/save", {
+      method: "POST",
+      body: JSON.stringify({
+        id: existing ? existing.id : undefined,
+        name,
+        instruction,
+      }),
+    });
+    await loadSettings();
+    await loadSummaryBookmarks();
+    if ($("summaryTemplate") && res.template?.id) {
+      $("summaryTemplate").value = res.template.id;
+    }
+    syncCustomTemplateControls();
+    toast(`已保存自定义模板「${name}」`, "success");
+  } catch (e) {
+    toast(e.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function deleteCustomTemplate() {
+  const tid = $("summaryTemplate")?.value || "";
+  if (!tid.startsWith("custom_")) return toast("内置模板不可删除", "error");
+  if (!confirm(`确定删除自定义模板「${templateDisplayName(tid)}」吗？`)) return;
+  try {
+    await api("/api/templates/delete", {
+      method: "POST",
+      body: JSON.stringify({ id: tid }),
+    });
+    if ($("customTemplateName")) $("customTemplateName").value = "";
+    await loadSettings();
+    await loadSummaryBookmarks();
+    if ($("summaryTemplate")) $("summaryTemplate").value = "general";
+    syncCustomTemplateControls();
+    toast("已删除自定义模板", "success");
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
 async function bindGroupTemplate() {
   const tpl = $("summaryTemplate")?.value || "general";
   if (tpl === "auto") return toast("请先在左侧选择一个具体模板（如工作协作、技术研发），再绑定到群聊", "error");
@@ -2963,6 +3184,7 @@ function bind() {
   $("btnMonitor").onclick = toggleMonitor;
   $("btnRefreshStats").onclick = refreshStats;
   $("statsGroup").onchange = refreshStats;
+  if ($("statsScope")) $("statsScope").onchange = refreshStats;
   $("statsDate").onchange = refreshStats;
   if ($("btnStatsPrevDay")) $("btnStatsPrevDay").onclick = () => stepStatsDate(-1);
   if ($("btnStatsNextDay")) $("btnStatsNextDay").onclick = () => stepStatsDate(1);
@@ -3070,6 +3292,7 @@ function bind() {
   if ($("btnExportMsgsMd")) $("btnExportMsgsMd").onclick = () => exportFilteredMessages("md");
   if ($("btnExportMsgsTxt")) $("btnExportMsgsTxt").onclick = () => exportFilteredMessages("txt");
   if ($("btnAskChat")) $("btnAskChat").onclick = askGroupChat;
+  if ($("btnResetAskHistory")) $("btnResetAskHistory").onclick = resetAskHistory;
   if ($("askInput")) {
     $("askInput").addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
@@ -3113,6 +3336,10 @@ function bind() {
     });
   }
   if ($("btnBindGroupTemplate")) $("btnBindGroupTemplate").onclick = bindGroupTemplate;
+  if ($("btnSaveNoiseFilters")) $("btnSaveNoiseFilters").onclick = saveNoiseFilters;
+  if ($("btnSaveCustomTemplate")) $("btnSaveCustomTemplate").onclick = saveCustomTemplate;
+  if ($("btnDeleteCustomTemplate")) $("btnDeleteCustomTemplate").onclick = deleteCustomTemplate;
+  if ($("summaryTemplate")) $("summaryTemplate").onchange = syncCustomTemplateControls;
   if ($("btnSaveWebhook")) $("btnSaveWebhook").onclick = saveWebhook;
   if ($("btnTestWebhook")) $("btnTestWebhook").onclick = testWebhook;
   if ($("btnClearWebhook")) $("btnClearWebhook").onclick = clearWebhook;

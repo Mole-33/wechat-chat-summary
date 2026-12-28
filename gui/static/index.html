@@ -216,6 +216,18 @@
                 <button id="btnBindGroupTemplate" type="button" class="btn btn-tonal btn-xs">将当前模板设为已选群默认</button>
                 <span id="groupTemplateHint" class="form-help">可为不同群聊绑定专属模板，多群或定时总结选“按分群配置”自动生效</span>
               </div>
+              <div class="noise-filter-grid">
+                <label>排除发言人 / 机器人（逗号分隔）<input id="ignoredSendersInput" class="form-control" placeholder="例如：打卡机器人, 广告号" autocomplete="off"></label>
+                <label>排除干扰词（逗号分隔）<input id="ignoredKeywordsInput" class="form-control" placeholder="例如：签到, 红包已领, 收到" autocomplete="off"></label>
+                <div class="noise-filter-actions">
+                  <button id="btnSaveNoiseFilters" type="button" class="btn btn-secondary btn-xs">保存降噪规则</button>
+                </div>
+              </div>
+              <div class="custom-tpl-row">
+                <input id="customTemplateName" class="form-control" placeholder="自定义模板名称（将上方“自定义补充指令”存为可复用模板）" autocomplete="off">
+                <button id="btnSaveCustomTemplate" type="button" class="btn btn-tonal btn-xs">存为自定义模板</button>
+                <button id="btnDeleteCustomTemplate" type="button" class="btn btn-danger-ghost btn-xs hidden">删除当前模板</button>
+              </div>
             </details>
             <div class="action-row summary-action-row">
               <button id="btnRunSummary" type="button" class="btn btn-deepseek">立即开始总结</button>
@@ -326,8 +338,10 @@
               <button type="button" class="preset-chip ask-chip" data-ask="有哪些还没解决的问题或存在分歧的讨论？">有哪些未决问题？</button>
             </div>
             <div class="inline-controls">
-              <input id="askInput" class="form-control" placeholder="直接问群聊：例如“周五活动定在几点？”或“谁发了接口文档？”" aria-label="向群聊提问" autocomplete="off">
+              <input id="askInput" class="form-control" placeholder="直接问群聊或继续追问：例如“周五活动定在几点？”“那具体谁负责？”" aria-label="向群聊提问" autocomplete="off">
               <button id="btnAskChat" type="button" class="btn btn-deepseek">向群聊提问</button>
+              <button id="btnResetAskHistory" type="button" class="btn btn-secondary btn-xs hidden" title="清空当前多轮追问上下文，开启新话题">新建对话</button>
+              <span id="askTurnBadge" class="badge badge-gray hidden">0 轮</span>
             </div>
             <div id="askResult" class="ask-result hidden"></div>
           </div>
@@ -345,10 +359,15 @@
 
         <article class="panel glass-card">
           <div class="panel-header">
-            <div class="section-heading"><h2>全员发言统计排行榜</h2></div>
+            <div class="section-heading"><h2>全员发言统计排行榜</h2><span id="statsPeriodBadge" class="badge badge-cyan hidden"></span></div>
             <div class="inline-controls compact">
               <select id="statsGroup" class="form-control"></select>
-              <div class="date-stepper">
+              <select id="statsScope" class="form-control stats-scope-select" aria-label="统计周期">
+                <option value="day" selected>单日统计</option>
+                <option value="7">近 7 天周榜</option>
+                <option value="30">近 30 天月榜</option>
+              </select>
+              <div id="statsDateStepper" class="date-stepper">
                 <button id="btnStatsPrevDay" type="button" class="btn btn-secondary btn-step" title="前一天" aria-label="查看前一天">‹</button>
                 <input id="statsDate" type="date" list="statsDateOptions" class="form-control">
                 <button id="btnStatsNextDay" type="button" class="btn btn-secondary btn-step" title="后一天" aria-label="查看后一天">›</button>

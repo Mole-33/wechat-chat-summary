@@ -278,6 +278,90 @@ class StorageManager:
         result.reverse()
         return result
 
+    def get_period_summary(
+        self, group_id: str, days: int = 7, *, fallback_group_name: str = "",
+    ) -> tuple[Optional[GroupDailySummary], int]:
+        """Aggregate cached daily summaries over the latest N days (e.g. 7-day weekly / 30-day monthly)."""
+        if not group_id:
+            return None, 0
+        cap = max(2, min(int(days or 7), 90))
+        with self._read_snapshot() as conn:
+            day_rows = conn.execute(
+                """SELECT date_str, group_name, total_messages, total_words
+                FROM daily_group_stats
+                WHERE group_id=?
+                ORDER BY date_str DESC
+                LIMIT ?""",
+                (group_id, cap),
+            ).fetchall()
+            if not day_rows:
+                return None, 0
+            dates = [str(r["date_str"]) for r in day_rows]
+            placeholders = ",".join("?" * len(dates))
+            params = (group_id, *dates)
+            member_rows = conn.execute(
+                f"""SELECT member_key,
+                           MAX(nickname) AS nickname,
+                           SUM(message_count) AS total_count,
+                           SUM(total_words) AS total_words,
+                           MIN(first_time) AS first_time,
+                           MAX(last_time) AS last_time
+                FROM daily_member_stats
+                WHERE group_id=? AND date_str IN ({placeholders})
+                GROUP BY member_key
+                ORDER BY total_count DESC, total_words DESC, nickname ASC""",
+                params,
+            ).fetchall()
+            hour_rows = conn.execute(
+                f"""SELECT hour_no, SUM(message_count) AS cnt
+                FROM daily_hour_stats
+                WHERE group_id=? AND date_str IN ({placeholders})
+                GROUP BY hour_no""",
+                params,
+            ).fetchall()
+
+        group_name = str(day_rows[0]["group_name"] or fallback_group_name or group_id)
+        total_messages = sum(int(r["total_messages"] or 0) for r in day_rows)
+        total_words = sum(int(r["total_words"] or 0) for r in day_rows)
+        hourly = {h: 0 for h in range(24)}
+        for hr in hour_rows:
+            h_no = int(hr["hour_no"])
+            if 0 <= h_no < 24:
+                hourly[h_no] = int(hr["cnt"] or 0)
+        peak_hour = None
+        peak_count = 0
+        for h_no, cnt in hourly.items():
+            if cnt > peak_count:
+                peak_hour = h_no
+                peak_count = cnt
+
+        member_stats: List[MemberDailyStat] = []
+        for idx, row in enumerate(member_rows, 1):
+            cnt = int(row["total_count"] or 0)
+            member_stats.append(MemberDailyStat(
+                nickname=str(row["nickname"] or "未知成员"),
+                member_key=str(row["member_key"] or ""),
+                message_count=cnt,
+                total_words=int(row["total_words"] or 0),
+                ratio=(cnt / total_messages) if total_messages > 0 else 0.0,
+                first_msg_time=row["first_time"],
+                last_msg_time=row["last_time"],
+                rank=idx,
+            ))
+
+        date_span = f"{min(dates)} ~ {max(dates)}（共 {len(dates)} 天）"
+        return GroupDailySummary(
+            group_name=group_name,
+            date_str=date_span,
+            total_messages=total_messages,
+            total_members_spoke=len(member_stats),
+            total_words=total_words,
+            peak_hour=peak_hour,
+            peak_hour_count=peak_count,
+            member_stats=member_stats,
+            hourly_distribution=hourly,
+        ), len(dates)
+
     def get_all_groups(self) -> List[Dict[str, str]]:
         """Return one entry per group_id using the most recent group_name."""
         with self._get_connection() as conn:

@@ -1689,6 +1689,130 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertIn('id="btnClearLive"', html_text)
         self.assertIn("loadCheckedTodoSet", js_text)
 
+    def test_v18_noise_filters_custom_templates_period_stats_and_import_symmetry(self):
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+
+        # 1. Save noise filters via API and verify settings persistence.
+        st_f, _, body_f = self._raw_request(
+            "POST",
+            "/api/settings/filters",
+            body=json.dumps({"ignored_senders": "机器人, 广告号", "ignored_keywords": "签到, 收到"}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_f, 200)
+        f_data = json.loads(body_f)
+        self.assertEqual(f_data["ignored_senders"], ["机器人", "广告号"])
+        self.assertEqual(f_data["ignored_keywords"], ["签到", "收到"])
+
+        # 2. Save custom template, bind it to a group, verify bookmarks expose it, then test export/import round-trip.
+        st_tpl, _, body_tpl = self._raw_request(
+            "POST",
+            "/api/templates/save",
+            body=json.dumps({"name": "周报精简", "instruction": "按完成项、风险项与下周计划三段总结"}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_tpl, 200)
+        saved_tpl = json.loads(body_tpl)["template"]
+        tid = saved_tpl["id"]
+        self.assertTrue(tid.startswith("custom_"))
+
+        st_bind, _, _ = self._raw_request(
+            "POST",
+            "/api/settings/group-templates",
+            body=json.dumps({"group_templates": {"g1@chatroom": tid}}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_bind, 200)
+        self.manager.settings.update({"schedule_mode": "weekly", "schedule_weekday": 2, "summary_template": tid})
+
+        st_ex, _, body_ex = self._raw_request("GET", "/api/settings/export", headers=auth)
+        self.assertEqual(st_ex, 200)
+        ex_payload = json.loads(body_ex)
+        self.assertEqual(ex_payload["settings"]["ignored_senders"], ["机器人", "广告号"])
+        self.assertEqual(ex_payload["settings"]["schedule_mode"], "weekly")
+        self.assertEqual(ex_payload["settings"]["schedule_weekday"], 2)
+        self.assertEqual(len(ex_payload["settings"]["custom_templates"]), 1)
+
+        # Reset settings then import backup -> verify lossless restoration including custom template binding!
+        self.manager.settings.update({
+            "ignored_senders": [],
+            "ignored_keywords": [],
+            "custom_templates": [],
+            "group_templates": {},
+            "summary_template": "general",
+            "schedule_mode": "daily",
+            "schedule_weekday": 4,
+        })
+        st_im, _, _ = self._raw_request(
+            "POST",
+            "/api/settings/import",
+            body=json.dumps(ex_payload, ensure_ascii=False).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_im, 200)
+        self.assertEqual(self.manager.settings.get("ignored_senders"), ["机器人", "广告号"])
+        self.assertEqual(self.manager.settings.get("schedule_mode"), "weekly")
+        self.assertEqual(self.manager.settings.get("schedule_weekday"), 2)
+        self.assertEqual(self.manager.settings.get("summary_template"), tid)
+        self.assertEqual(self.manager.settings.get("group_templates"), {"g1@chatroom": tid})
+
+        # 3. Deleting custom template cleans up summary_template and group_templates automatically.
+        st_del, _, _ = self._raw_request(
+            "POST",
+            "/api/templates/delete",
+            body=json.dumps({"id": tid}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_del, 200)
+        self.assertEqual(self.manager.settings.get("summary_template"), "general")
+        self.assertEqual(self.manager.settings.get("group_templates"), {})
+
+        # 4. Period range stats endpoint aggregates cached multi-day summaries.
+        from core.models import ChatMessage
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "研发群", "member_count": 3}
+        self.manager.storage.replace_daily_summary(
+            "g1@chatroom",
+            self.manager.engine.compute_daily_summary(
+                [ChatMessage(datetime(2026, 9, 15, 11, 0), "研发群", "张三", "周二更新", sender_id="u1")],
+                "研发群", "2026-09-15",
+            ),
+        )
+        self.manager.storage.replace_daily_summary(
+            "g1@chatroom",
+            self.manager.engine.compute_daily_summary(
+                [ChatMessage(datetime(2026, 9, 16, 11, 5), "研发群", "张三", "周三上线", sender_id="u1")],
+                "研发群", "2026-09-16",
+            ),
+        )
+        st_rng, _, body_rng = self._raw_request("GET", "/api/stats/range?group_id=g1@chatroom&days=7", headers=auth)
+        self.assertEqual(st_rng, 200)
+        rng_data = json.loads(body_rng)
+        self.assertEqual(rng_data["days_covered"], 2)
+        self.assertEqual(rng_data["total_messages"], 2)
+
+        # 5. Static HTML & JS hooks for noise filters, custom templates, multi-turn Q&A & period stats.
+        _, _, html_bytes = self._raw_request("GET", "/")
+        html_text = html_bytes.decode("utf-8")
+        for needle in (
+            'id="ignoredSendersInput"',
+            'id="ignoredKeywordsInput"',
+            'id="customTemplateName"',
+            'id="btnResetAskHistory"',
+            'id="statsScope"',
+        ):
+            self.assertIn(needle, html_text)
+        _, _, js_bytes = self._raw_request("GET", "/app.js")
+        js_text = js_bytes.decode("utf-8")
+        for needle in (
+            "saveNoiseFilters",
+            "saveCustomTemplate",
+            "deleteCustomTemplate",
+            "renderAskThread",
+            "seedFollowupAskFromSummary",
+            "/api/stats/range",
+        ):
+            self.assertIn(needle, js_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -242,6 +242,26 @@ class SettingsStore:
                 self._settings["webhook_kind"] = "wecom"
             if str(self._settings.get("schedule_mode") or "daily").strip().lower() not in {"daily", "weekdays", "weekly"}:
                 self._settings["schedule_mode"] = "daily"
+            for list_key in ("ignored_senders", "ignored_keywords"):
+                if not isinstance(self._settings.get(list_key), list):
+                    self._settings[list_key] = []
+                else:
+                    self._settings[list_key] = [
+                        str(item).strip()
+                        for item in self._settings[list_key]
+                        if isinstance(item, str) and item.strip()
+                    ][:50]
+            if not isinstance(self._settings.get("custom_templates"), list):
+                self._settings["custom_templates"] = []
+            else:
+                self._settings["custom_templates"] = [
+                    item
+                    for item in self._settings["custom_templates"]
+                    if isinstance(item, dict)
+                    and str(item.get("id") or "").strip()
+                    and str(item.get("name") or "").strip()
+                    and str(item.get("instruction") or "").strip()
+                ][:20]
 
             self._secrets = {}
             self._secrets_load_failed = False

@@ -53,6 +53,7 @@ class TestMCPServer(unittest.TestCase):
             "results": [{"group": "研发群", "sender": "张三", "content": "13812345678 确认发布"}],
         }
         mgr.refresh_stats = lambda gid, day: {"group_name": "研发群", "date": day, "total_messages": 1}
+        mgr.period_stats = lambda gid, days=7: {"group_name": "研发群", "days_covered": 2, "total_messages": 9, "days": days}
         return mgr
 
     def test_initialize_ping_and_tools_list(self):
@@ -73,6 +74,7 @@ class TestMCPServer(unittest.TestCase):
         self.assertEqual(len(tool_names), len(MCP_TOOLS))
         self.assertIn("list_chats", tool_names)
         self.assertIn("get_recent_messages", tool_names)
+        self.assertIn("get_period_stats", tool_names)
         self.assertIn("summarize_group", tool_names)
 
     def test_tools_call_list_chats_recent_messages_pii_redaction_and_search(self):
@@ -113,6 +115,15 @@ class TestMCPServer(unittest.TestCase):
         payload3 = json.loads(r3["result"]["content"][0]["text"])
         self.assertNotIn("13812345678", payload3["results"][0]["content"])
         self.assertIn("138****5678", payload3["results"][0]["content"])
+
+        # get_period_stats returns multi-day cumulative stats
+        r_p = handle_mcp_request(mgr, {
+            "jsonrpc": "2.0", "id": 125, "method": "tools/call",
+            "params": {"name": "get_period_stats", "arguments": {"group_id": "g1@chatroom", "days": 7}},
+        })
+        payload_p = json.loads(r_p["result"]["content"][0]["text"])
+        self.assertEqual(payload_p["days_covered"], 2)
+        self.assertEqual(payload_p["total_messages"], 9)
 
         # Unknown tool returns structured isError tool result
         r4 = handle_mcp_request(mgr, {
