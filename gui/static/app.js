@@ -46,17 +46,41 @@ function isLocalKeylessProvider(profile) {
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(path, {
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json" },
-    ...options,
-  });
+  const { timeoutMs, headers, ...rest } = options;
+  const isLongOp =
+    path.startsWith("/api/update/") ||
+    path === "/api/providers/test" ||
+    path === "/api/providers/models" ||
+    path === "/api/wechat/connect" ||
+    path.startsWith("/api/stats/today") ||
+    path === "/api/report/excel";
+  const effectiveTimeout = typeof timeoutMs === "number" ? timeoutMs : isLongOp ? 180000 : 30000;
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller && effectiveTimeout > 0 ? setTimeout(() => controller.abort(), effectiveTimeout) : null;
+  let response;
+  try {
+    response = await fetch(path, {
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", ...(headers || {}) },
+      ...(controller ? { signal: controller.signal } : {}),
+      ...rest,
+    });
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new Error("请求超时，请检查网络或代理设置后重试");
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   const type = response.headers.get("content-type") || "";
   const data = type.includes("json") ? await response.json() : await response.text();
   if (!response.ok) {
     const msg = (typeof data === "object" && data?.message) || `请求失败 (${response.status})`;
     if (response.status === 403 && !state.sessionExpired) {
       state.sessionExpired = true;
+      state.timers.forEach((id) => clearInterval(id));
+      state.timers = [];
       toast("本地会话已失效，请重新从应用打开看板", "error");
     }
     const err = new Error(msg);
@@ -757,6 +781,7 @@ function setSummaryRunningUI(running) {
   if (cancelBtn) {
     cancelBtn.classList.toggle("hidden", !running);
     cancelBtn.disabled = false;
+    cancelBtn.textContent = "取消总结";
   }
 }
 
@@ -784,16 +809,22 @@ function applySummaryPreset(preset) {
 async function cancelSummary() {
   if (!state.jobId) return;
   const btn = $("btnCancelSummary");
-  if (btn) btn.disabled = true;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "正在取消…";
+  }
   try {
     const res = await api("/api/summary/cancel", {
       method: "POST",
-      body: JSON.stringify({ id: state.jobId }),
+      body: JSON.stringify({ id: state.jobId, job_id: state.jobId }),
     });
     toast(res.message || "已请求取消总结", "success");
   } catch (e) {
     toast(e.message, "error");
-    if (btn) btn.disabled = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "取消总结";
+    }
   }
 }
 
@@ -871,7 +902,14 @@ async function loadSummaryHistory(selectedId = "") {
       sel.innerHTML = "";
       return;
     }
-    const statusText = { queued: "排队中", running: "进行中", completed: "已完成", failed: "失败", cancelled: "已取消" };
+    const statusText = {
+      queued: "排队中",
+      running: "进行中",
+      cancelling: "取消中",
+      completed: "已完成",
+      failed: "失败",
+      cancelled: "已取消",
+    };
     sel.innerHTML = "";
     jobs.forEach((j) => {
       const names = (j.group_names || []).slice(0, 2).join("、") || "群聊总结";
@@ -900,7 +938,14 @@ async function viewSummaryHistoryJob(jobId) {
     $("progressText").textContent = job.message || "";
     $("progressPercent").textContent = `${job.progress || 0}%`;
     $("progressBar").style.width = `${job.progress || 0}%`;
-    const labels = { queued: "准备中", running: "总结中", completed: "已完成", failed: "失败", cancelled: "已取消" };
+    const labels = {
+      queued: "准备中",
+      running: "总结中",
+      cancelling: "取消中",
+      completed: "已完成",
+      failed: "失败",
+      cancelled: "已取消",
+    };
     $("summaryStatus").textContent = labels[job.status] || "处理中";
     if (job.status === "cancelled" && !Object.keys(job.results || {}).length) {
       $("summaryResults").innerHTML = '<div class="empty-state"><span>⏹</span><p>总结任务已取消</p></div>';
@@ -922,7 +967,14 @@ async function pollJob() {
     $("progressText").textContent = job.message;
     $("progressPercent").textContent = `${job.progress}%`;
     $("progressBar").style.width = `${job.progress}%`;
-    const labels = { queued: "准备中", running: "总结中", completed: "已完成", failed: "失败", cancelled: "已取消" };
+    const labels = {
+      queued: "准备中",
+      running: "总结中",
+      cancelling: "取消中",
+      completed: "已完成",
+      failed: "失败",
+      cancelled: "已取消",
+    };
     $("summaryStatus").textContent = labels[job.status] || "处理中";
     if (["completed", "failed", "cancelled"].includes(job.status)) {
       if (job.status === "cancelled" && !Object.keys(job.results || {}).length) {

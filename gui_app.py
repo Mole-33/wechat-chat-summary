@@ -21,6 +21,11 @@ from pathlib import Path
 from typing import Optional, Tuple
 
 from config import APP_NAME, APP_VERSION, LOGS_DIR
+try:
+    from config import ensure_app_dirs
+except ImportError:  # pragma: no cover
+    def ensure_app_dirs() -> None:
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 LOGGER = logging.getLogger("wechat_ai_summary")
@@ -246,6 +251,7 @@ def _close_mutex(mutex_handle) -> None:
 
 
 def run() -> None:
+    ensure_app_dirs()
     log_path = configure_logging()
     LOGGER.info("启动 %s v%s，PID=%s", APP_NAME, APP_VERSION, os.getpid())
 

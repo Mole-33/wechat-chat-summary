@@ -17,15 +17,20 @@ permissions:
 
 jobs:
   test:
+    name: Windows Python ${{ matrix.python-version }} + JS
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Set up Python 3.12
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
           cache: pip
 
       - name: Install dependencies
@@ -44,6 +49,6 @@ jobs:
 
       - name: Run unit test suite
         env:
-          WECHAT_AI_SUMMARY_HOME: ${{ runner.temp }}\wechat-ai-summary-test
+          WECHAT_AI_SUMMARY_HOME: ${{ runner.temp }}\wechat-ai-summary-test-${{ matrix.python-version }}
           WECHAT_AI_SUMMARY_NO_BROWSER: "1"
         run: python -m pytest -v

@@ -17,13 +17,18 @@ import threading
 import time
 import urllib.parse
 import uuid
-from datetime import date, datetime, time as dt_time, timedelta
+from datetime import date, datetime, time as dt_time
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from config import APP_NAME, APP_VERSION, DEFAULT_CONFIG, LOGS_DIR, REPORTS_DIR
+try:
+    from config import ensure_app_dirs
+except ImportError:  # pragma: no cover
+    def ensure_app_dirs() -> None:
+        pass
 from core.ai_client import APIClientCancelledError, APIClientError, CompatibleAIClient
 from core.notifications import notify
 from core.reporter import ReportGenerator
@@ -153,6 +158,7 @@ def _summary_json(summary, self_nickname: str = "", self_wxid: str = "") -> Dict
 
 class GUIStateManager:
     def __init__(self, *, start_scheduler: bool = False):
+        ensure_app_dirs()
         self.settings = SettingsStore()
         self.storage = StorageManager()
         self.reporter = ReportGenerator()
@@ -243,7 +249,7 @@ class GUIStateManager:
         self._ensure_summary_job_state()
         with self._summary_job_lock:
             job = self.summary_jobs.get(self._current_summary_job_id)
-            if job and job.get("status") in {"queued", "running"}:
+            if job and job.get("status") in {"queued", "running", "cancelling"}:
                 return self._current_summary_job_id
             self._current_summary_job_id = ""
             return ""
@@ -289,7 +295,7 @@ class GUIStateManager:
         finished = sorted(
             (
                 job_id for job_id, job in self.summary_jobs.items()
-                if job.get("status") not in {"queued", "running"}
+                if job.get("status") not in {"queued", "running", "cancelling"}
             ),
             key=lambda job_id: self.summary_jobs[job_id].get("finished_at")
             or self.summary_jobs[job_id].get("created_at") or "",
@@ -305,11 +311,12 @@ class GUIStateManager:
         with self._summary_job_lock:
             target_id = str(job_id or "").strip() or self._current_summary_job_id
             job = self.summary_jobs.get(target_id) if target_id else None
-            if not job or job.get("status") not in {"queued", "running"}:
+            if not job or job.get("status") not in {"queued", "running", "cancelling"}:
                 return {"success": False, "message": "当前没有正在运行的总结任务"}
             event = self._summary_cancel_events.get(target_id)
             if event is not None:
                 event.set()
+            job["status"] = "cancelling"
             job["message"] = "正在取消总结任务…"
             return {"success": True, "job_id": target_id, "message": "已发送取消请求"}
 
@@ -672,17 +679,23 @@ class GUIStateManager:
         def mark_cancelled() -> None:
             with self._summary_job_lock:
                 job = self.summary_jobs[job_id]
+                result_count = len(job.get("results") or {})
                 job["status"] = "cancelled"
-                job["message"] = "总结任务已取消"
+                job["progress"] = 100
+                job["message"] = (
+                    f"总结任务已取消（已完成 {result_count} 个群）"
+                    if result_count
+                    else "总结任务已取消"
+                )
                 job["finished_at"] = datetime.now().isoformat(timespec="seconds")
 
         def worker_body():
             job = self.summary_jobs[job_id]
-            with self._summary_job_lock:
-                job["status"] = "running"
             if is_cancelled():
                 mark_cancelled()
                 return
+            with self._summary_job_lock:
+                job["status"] = "running"
             provider_kind = getattr(client, "profile", {}).get("kind")
             if provider_kind in {"siliconflow", "minimax"}:
                 provider_name = "MiniMax" if provider_kind == "minimax" else "硅基流动"
@@ -825,21 +838,22 @@ class GUIStateManager:
             try:
                 self._scheduler_tick()
             except Exception:
-                continue
+                LOGGER.exception("定时总结检查失败")
 
-    def _scheduler_tick(self) -> None:
+    def _scheduler_tick(self, now: Optional[datetime] = None) -> None:
         if not self.settings.get("schedule_enabled", False) or not self.reader.connected:
             return
-        now = datetime.now()
+        now = now or datetime.now()
         schedule_time_str = str(self.settings.get("daily_summary_time", "23:30") or "23:30")
         try:
             sched_clock = datetime.strptime(schedule_time_str, "%H:%M").time()
         except ValueError:
             return
         scheduled_dt = datetime.combine(now.date(), sched_clock)
-        # Allow a 10-minute grace window after the scheduled minute so brief sleep
+        delta_seconds = (now - scheduled_dt).total_seconds()
+        # Allow a 15-minute catch-up window after the scheduled minute so brief sleep
         # or event-loop jitter does not silently drop the entire day's summary.
-        if not (scheduled_dt <= now <= scheduled_dt + timedelta(minutes=10)):
+        if delta_seconds < 0 or delta_seconds > 900:
             return
         marker = self.storage.get_meta("schedule_last_fired_day", "")
         if marker == now.strftime("%Y-%m-%d"):
@@ -876,7 +890,7 @@ class GUIStateManager:
                     continue
                 while True:
                     job = self.get_summary_job(job_id) or {}
-                    if job.get("status") not in {"queued", "running"} or self.should_exit:
+                    if job.get("status") not in {"queued", "running", "cancelling"} or self.should_exit:
                         break
                     time.sleep(1)
 
@@ -922,11 +936,19 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
     def _server_port(self) -> int:
         return int(self.server.server_address[1])
 
-    def _send_security_headers(self) -> None:
+    def _send_security_headers(self, *, is_html: bool = False) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "same-origin")
-        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+        if is_html:
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+                "base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+            )
+        else:
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
 
     def _json(self, data: Any, status: int = 200):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -1124,7 +1146,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(content)))
                 self.send_header("Cache-Control", "no-cache")
-                self._send_security_headers()
+                self._send_security_headers(is_html=(mime == "text/html"))
                 self.end_headers()
                 self.wfile.write(content)
                 return
@@ -1212,7 +1234,8 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                         manager.settings.set("active_provider_id", provider_id)
                 return self._json({"success": True, "job_id": job_id})
             if path == "/api/summary/cancel":
-                return self._json(manager.cancel_summary_job(str(payload.get("id") or "")))
+                target_id = str(payload.get("id") or payload.get("job_id") or "")
+                return self._json(manager.cancel_summary_job(target_id))
             if path == "/api/settings/active-provider":
                 provider_id = str(payload.get("provider_id") or "").strip()
                 if provider_id:

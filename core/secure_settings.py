@@ -280,9 +280,13 @@ class SettingsStore:
 
     def _write_json_atomic(self, path: Path, payload: Any) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
 
     def _save_settings(self) -> None:
         with self._lock:
@@ -295,9 +299,13 @@ class SettingsStore:
                 return
             self.secrets_path.parent.mkdir(parents=True, exist_ok=True)
             encrypted = protect_bytes(json.dumps(self._secrets, ensure_ascii=False).encode("utf-8"))
-            tmp = self.secrets_path.with_suffix(".tmp")
-            tmp.write_bytes(encrypted)
-            os.replace(tmp, self.secrets_path)
+            tmp = self.secrets_path.with_name(f"{self.secrets_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            try:
+                tmp.write_bytes(encrypted)
+                os.replace(tmp, self.secrets_path)
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                raise
             self._secrets_load_failed = False
             self.secrets_warning = ""
 
@@ -329,6 +337,8 @@ class SettingsStore:
                 "proxy_username": str(self._settings.get("proxy_username") or ""),
                 "proxy_password": str(self._secrets.get("proxy_password") or ""),
             }
+
+    get_proxy_config = proxy_config
 
     def public_settings(self) -> Dict[str, Any]:
         with self._lock:
