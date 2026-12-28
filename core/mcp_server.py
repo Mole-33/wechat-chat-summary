@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from config import APP_NAME, APP_VERSION
 from core.summarizer import (
+    anonymize_summary,
     extract_shared_resources,
     redact_sensitive_text,
     summarize_messages,
@@ -45,17 +46,17 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "search_messages",
-        "description": "在已选或指定会话中按关键词纯内存搜索消息（空格=且，| =或）。",
+        "description": "在已选或指定会话中按关键词与/或发言人纯内存搜索消息（空格=且，| =或）。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "keyword": {"type": "string", "description": "搜索关键词（支持空格且、| 或）"},
+                "keyword": {"type": "string", "description": "搜索关键词（支持空格且、| 或；填写 sender 时可留空）"},
+                "sender": {"type": "string", "description": "可选：按发送人昵称子串筛选"},
                 "group_ids": {"type": "array", "items": {"type": "string"}, "description": "会话 ID 列表，留空默认搜索已选会话"},
                 "start": {"type": "string", "description": "开始时间 ISO 格式，默认近 7 天"},
                 "end": {"type": "string", "description": "结束时间 ISO 格式，默认当前时间"},
                 "limit": {"type": "integer", "description": "最大返回条数（1-200，默认 50）"},
             },
-            "required": ["keyword"],
         },
     },
     {
@@ -106,6 +107,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "start": {"type": "string", "description": "开始时间 ISO 格式，默认今天 00:00"},
                 "end": {"type": "string", "description": "结束时间 ISO 格式，默认当前时间"},
                 "template_id": {"type": "string", "description": "场景模板：general/work/tech/info/study/casual 或自定义模板 ID"},
+                "anonymize": {"type": "boolean", "description": "是否对输出中的成员昵称与敏感字段进行脱敏匿名化（成员A/B）"},
             },
             "required": ["group_id"],
         },
@@ -121,6 +123,18 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "end": {"type": "string", "description": "结束时间 ISO 格式，默认当前时间"},
                 "resource_type": {"type": "string", "description": "筛选类型：all/link/file/miniprogram/notice/forward，默认 all"},
                 "limit": {"type": "integer", "description": "最大返回条数（1-300，默认 100）"},
+            },
+        },
+    },
+    {
+        "name": "search_topic_history",
+        "description": "基于本地 SQLite 聚合热词索引（零正文落盘）离线检索历史上讨论过某话题的群聊与日期。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "话题/热词关键字（留空返回最近高频话题）"},
+                "group_id": {"type": "string", "description": "可选：限定指定群聊 ID"},
+                "limit": {"type": "integer", "description": "最大返回条数（1-100，默认 30）"},
             },
         },
     },
@@ -356,11 +370,15 @@ def _dispatch_tool(
 
     if tool_name == "search_messages":
         keyword = str(args.get("keyword") or "").strip()
+        sender = str(args.get("sender") or "").strip()
         group_ids = _resolve_group_ids(manager, args.get("group_ids"))
         end = _parse_iso_or_default(args.get("end"), now)
         start = _parse_iso_or_default(args.get("start"), end - timedelta(days=7))
         limit = max(1, min(int(args.get("limit") or 50), 200))
-        res = manager.search_messages(group_ids, start, end, keyword, limit=limit)
+        try:
+            res = manager.search_messages(group_ids, start, end, keyword, sender=sender, limit=limit)
+        except TypeError:
+            res = manager.search_messages(group_ids, start, end, keyword, limit=limit)
         if redact_pii:
             for row in res.get("results", []):
                 row["content"] = redact_sensitive_text(str(row.get("content") or ""))
@@ -425,9 +443,23 @@ def _dispatch_tool(
                 self_names=manager._self_names_for_group(gid),
                 custom_templates=custom_tpls,
             )
+            if bool(args.get("anonymize", False)):
+                result = anonymize_summary(result)
             return summary_to_markdown(result)
         finally:
             msgs.clear()
+
+    if tool_name == "search_topic_history":
+        q = str(args.get("query") or "").strip()
+        gid = str(args.get("group_id") or "").strip()
+        limit = max(1, min(int(args.get("limit") or 30), 100))
+        storage = getattr(manager, "storage", None)
+        rows = (
+            storage.search_topic_history(q, group_id=gid, limit=limit)
+            if storage is not None and callable(getattr(storage, "search_topic_history", None))
+            else []
+        )
+        return {"query": q, "count": len(rows), "topics": rows}
 
     if tool_name == "extract_resources":
         group_ids = _resolve_group_ids(manager, args.get("group_ids"))

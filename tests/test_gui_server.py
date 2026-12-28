@@ -1977,6 +1977,78 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         job3 = run_and_wait(force_refresh=True)
         self.assertEqual(llm_calls["n"], 2)
 
+    def test_anonymized_download_sender_filtered_search_and_offline_topic_history_api(self):
+        from core.models import ChatMessage
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+
+        # 1. Anonymized download strips real member names and phones from Markdown & HTML.
+        self.manager.summary_jobs["anon-job"] = {
+            "id": "anon-job",
+            "status": "completed",
+            "results": {
+                "g1@chatroom": {
+                    "summary": {
+                        "group_name": "研发群",
+                        "start": "2026-09-17 00:00:00",
+                        "end": "2026-09-17 23:59:00",
+                        "message_count": 5,
+                        "core_summary": "张三确认联系 13900001111。",
+                        "topics": [],
+                        "decisions": [],
+                        "action_items": [{"task": "跟进", "owner": "张三", "deadline": "今晚", "evidence": []}],
+                        "links_files": [],
+                        "open_questions": [],
+                        "active_members": [{"name": "张三", "contribution": "推进"}],
+                    },
+                    "markdown": "# 研发群\n张三 13900001111\n",
+                }
+            },
+            "errors": {},
+        }
+        st_md, _, body_md = self._raw_request(
+            "GET", "/api/summary/download?id=anon-job&group_id=g1@chatroom&format=md&anonymize=1", headers=auth,
+        )
+        self.assertEqual(st_md, 200)
+        md_text = body_md.decode("utf-8")
+        self.assertNotIn("张三", md_text)
+        self.assertNotIn("13900001111", md_text)
+        self.assertIn("成员A", md_text)
+
+        # 2. Search messages supports sender-only and sender+keyword filtering with facets.
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "研发群", "member_count": 3}
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda gid, gname, _s, _e: [
+                ChatMessage(datetime(2026, 9, 17, 10, 0), gname, "张三", "发版准备好了", sender_id="u1"),
+                ChatMessage(datetime(2026, 9, 17, 10, 1), gname, "李四", "发版检查通过", sender_id="u2"),
+            ],
+        )
+        st_s, _, body_s = self._raw_request(
+            "POST",
+            "/api/messages/search",
+            body=json.dumps({
+                "group_ids": ["g1@chatroom"],
+                "start": "2026-09-17T00:00",
+                "end": "2026-09-17T23:59",
+                "keyword": "",
+                "sender": "李四",
+            }).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_s, 200)
+        s_data = json.loads(body_s)
+        self.assertEqual(s_data["total_matched"], 1)
+        self.assertEqual(s_data["results"][0]["sender"], "李四")
+        self.assertEqual(s_data["senders"][0]["sender"], "李四")
+
+        # 3. Offline topic history API returns cached SQLite topic hits.
+        self.manager.storage.replace_daily_topics("g1@chatroom", "2026-09-17", [{"word": "压测", "count": 6}])
+        st_t, _, body_t = self._raw_request("GET", "/api/stats/topics?q=%E5%8E%8B%E6%B5%8B", headers=auth)
+        self.assertEqual(st_t, 200)
+        t_data = json.loads(body_t)
+        self.assertEqual(len(t_data["topics"]), 1)
+        self.assertEqual(t_data["topics"][0]["hit_count"], 6)
+
 
 if __name__ == "__main__":
     unittest.main()

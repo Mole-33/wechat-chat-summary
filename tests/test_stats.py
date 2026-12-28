@@ -1092,6 +1092,40 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertGreaterEqual(res.get("reused_chunks", 0), 1)
         self.assertLess(call_count["n"] - calls_after_fail, res["chunk_count"] + 1)
 
+    def test_anonymize_summary_pseudonymizes_members_and_masks_pii(self):
+        from core.summarizer import anonymize_summary
+
+        raw = {
+            "group_name": "研发群",
+            "start": "2026-09-17 00:00:00",
+            "end": "2026-09-17 23:59:00",
+            "message_count": 12,
+            "core_summary": "张三确认联系 13812345678，李四负责检查 sk-proj-1234567890abcdef。",
+            "topics": [{
+                "title": "发版",
+                "summary": "张三与李四同步进展",
+                "evidence": [{"sender": "张三", "time": "2026-09-17 10:00:00", "quote": "联系 13812345678"}],
+            }],
+            "decisions": [],
+            "action_items": [{"task": "提交测试", "owner": "李四", "deadline": "今晚", "evidence": []}],
+            "highlights": [{"quote": "张三说今晚稳过", "sender": "张三", "time": "10:05", "context": ""}],
+            "links_files": [],
+            "open_questions": [],
+            "active_members": [{"name": "张三", "contribution": "主导"}, {"name": "李四", "contribution": "测试"}],
+        }
+        anon = anonymize_summary(raw)
+        blob = str(anon)
+        self.assertTrue(anon["anonymized"])
+        self.assertEqual(anon["anonymized_member_count"], 2)
+        self.assertNotIn("张三", blob)
+        self.assertNotIn("李四", blob)
+        self.assertNotIn("13812345678", blob)
+        self.assertNotIn("sk-proj-1234567890abcdef", blob)
+        self.assertIn("成员A", blob)
+        self.assertIn("成员B", blob)
+        # Original dict must remain untouched.
+        self.assertIn("张三", raw["core_summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

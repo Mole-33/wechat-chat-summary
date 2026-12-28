@@ -54,6 +54,11 @@ class TestMCPServer(unittest.TestCase):
         }
         mgr.refresh_stats = lambda gid, day: {"group_name": "研发群", "date": day, "total_messages": 1}
         mgr.period_stats = lambda gid, days=7: {"group_name": "研发群", "days_covered": 2, "total_messages": 9, "days": days}
+        mgr.storage = SimpleNamespace(
+            search_topic_history=lambda q="", group_id="", limit=30: [
+                {"group_id": "g1@chatroom", "group_name": "研发群", "date": "2026-09-17", "term": q or "发版", "hit_count": 7}
+            ]
+        )
         return mgr
 
     def test_initialize_ping_and_tools_list(self):
@@ -76,6 +81,7 @@ class TestMCPServer(unittest.TestCase):
         self.assertIn("get_recent_messages", tool_names)
         self.assertIn("get_period_stats", tool_names)
         self.assertIn("extract_resources", tool_names)
+        self.assertIn("search_topic_history", tool_names)
         self.assertIn("summarize_group", tool_names)
 
         # prompts capability & prompts/list + prompts/get + JSON-RPC batch
@@ -152,6 +158,15 @@ class TestMCPServer(unittest.TestCase):
         payload_res = json.loads(r_res["result"]["content"][0]["text"])
         self.assertIn("resources", payload_res)
         self.assertIn("counts", payload_res)
+
+        # search_topic_history tool queries offline SQLite topic index
+        r_top = handle_mcp_request(mgr, {
+            "jsonrpc": "2.0", "id": 127, "method": "tools/call",
+            "params": {"name": "search_topic_history", "arguments": {"query": "发版"}},
+        })
+        payload_top = json.loads(r_top["result"]["content"][0]["text"])
+        self.assertEqual(payload_top["count"], 1)
+        self.assertEqual(payload_top["topics"][0]["term"], "发版")
 
         # Unknown tool returns structured isError tool result
         r4 = handle_mcp_request(mgr, {

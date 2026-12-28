@@ -197,6 +197,74 @@ def redact_sensitive_text(text: str) -> str:
     return masked
 
 
+def _member_alias(index: int) -> str:
+    if index < 26:
+        return f"成员{chr(ord('A') + index)}"
+    return f"成员{index + 1}"
+
+
+def anonymize_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a deep-copied shareable summary with member nicknames pseudonymized and PII/secrets masked."""
+    data = copy.deepcopy(summary) if isinstance(summary, dict) else {}
+    ignored_names = {"", "未知", "未明确", "群友", "所有人", "大家", "系统"}
+    alias_map: Dict[str, str] = {}
+
+    def register(raw_name: object) -> None:
+        name = str(raw_name or "").strip()
+        if not name or name in ignored_names or len(name) > 40:
+            return
+        if name not in alias_map:
+            alias_map[name] = _member_alias(len(alias_map))
+
+    # First pass: collect real member names deterministically across structured fields.
+    for key in ("active_members",):
+        for item in data.get(key) or []:
+            if isinstance(item, dict):
+                register(item.get("name"))
+    for key in ("action_items",):
+        for item in data.get(key) or []:
+            if isinstance(item, dict):
+                register(item.get("owner"))
+    for key in ("highlights", "links_files"):
+        for item in data.get(key) or []:
+            if isinstance(item, dict):
+                register(item.get("sender"))
+    for key in ("about_me", "topics", "decisions", "action_items", "open_questions"):
+        for item in data.get(key) or []:
+            if isinstance(item, dict):
+                for ev in item.get("evidence") or []:
+                    if isinstance(ev, dict):
+                        register(ev.get("sender"))
+
+    # Replace longer names first to avoid partial prefix clobbering.
+    ordered_names = sorted(alias_map.keys(), key=len, reverse=True)
+
+    def scrub_str(text: object) -> str:
+        s = redact_sensitive_text(str(text or ""))
+        for real_name in ordered_names:
+            s = s.replace(real_name, alias_map[real_name])
+        return s
+
+    def scrub_obj(obj: Any, *, field_name: str = "") -> Any:
+        if isinstance(obj, str):
+            if field_name in {"start", "end", "time", "template_id", "model"}:
+                return obj
+            if field_name in {"sender", "owner", "name"} and obj.strip() in alias_map:
+                return alias_map[obj.strip()]
+            return scrub_str(obj)
+        if isinstance(obj, list):
+            return [scrub_obj(v) for v in obj]
+        if isinstance(obj, dict):
+            return {k: scrub_obj(v, field_name=str(k)) for k, v in obj.items()}
+        return obj
+
+    scrubbed = scrub_obj(data)
+    if isinstance(scrubbed, dict):
+        scrubbed["anonymized"] = True
+        scrubbed["anonymized_member_count"] = len(alias_map)
+    return scrubbed
+
+
 def format_message(message: ChatMessage, *, redact_pii: bool = False) -> str:
     clean = _MULTI_NEWLINE_RE.sub("\n\n", message.content.replace("\x00", "").strip())
     if redact_pii:

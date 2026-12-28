@@ -44,6 +44,7 @@ from core.summarizer import (
     SUMMARY_TEMPLATES,
     SummaryCancelledError,
     _strip_reasoning_blocks,
+    anonymize_summary,
     ask_group_messages,
     combine_group_summaries,
     compute_summary_fingerprint,
@@ -1446,12 +1447,14 @@ class GUIStateManager:
         end: datetime,
         keyword: str,
         *,
+        sender: str = "",
         limit: int = 200,
     ) -> Dict[str, Any]:
-        """Search local group messages in memory without persisting message bodies."""
+        """Search local group messages in memory by keyword and/or sender without persisting message bodies."""
         clean_keyword = str(keyword or "").replace("\x00", "").strip()
-        if not clean_keyword:
-            raise ValueError("请输入搜索关键词")
+        clean_sender = str(sender or "").replace("\x00", "").strip()
+        if not clean_keyword and not clean_sender:
+            raise ValueError("请输入搜索关键词或发送人筛选条件")
         if end <= start:
             raise ValueError("结束时间必须晚于开始时间")
         group_ids = list(dict.fromkeys(str(gid).strip() for gid in (group_ids or []) if str(gid or "").strip()))
@@ -1461,6 +1464,8 @@ class GUIStateManager:
             raise RuntimeError("请先连接微信账号")
         cap = max(1, min(int(limit or 200), 300))
         matched_rows: List[Dict[str, Any]] = []
+        sender_counts: Dict[str, int] = {}
+        sender_needle = clean_sender.casefold()
         self_wxid = str(self.account_info.get("wxid") or "").strip()
         engine = getattr(self, "engine", None)
         for gid in group_ids:
@@ -1476,14 +1481,21 @@ class GUIStateManager:
                         if not engine.is_system_message(m.content, m.msg_type)
                     ]
                 messages = self._apply_noise_filters(messages)
-                hits = filter_messages_by_keyword(messages, clean_keyword)
+                hits = filter_messages_by_keyword(messages, clean_keyword) if clean_keyword else list(messages)
+                if sender_needle:
+                    hits = [
+                        m for m in hits
+                        if sender_needle in str(m.sender_nickname or "").casefold()
+                    ]
                 for msg in hits:
+                    nick = str(msg.sender_nickname or "未知成员")
+                    sender_counts[nick] = sender_counts.get(nick, 0) + 1
                     matched_rows.append({
                         "group_id": gid,
                         "group": group["name"],
                         "time": msg.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
                         "timestamp": msg.timestamp.isoformat(timespec="seconds"),
-                        "sender": msg.sender_nickname,
+                        "sender": nick,
                         "content": msg.content,
                         "is_self": bool(self_wxid and msg.sender_id == self_wxid),
                     })
@@ -1491,11 +1503,17 @@ class GUIStateManager:
                 messages.clear()
         matched_rows.sort(key=lambda item: item.get("timestamp", ""), reverse=True)
         total_matched = len(matched_rows)
+        top_senders = [
+            {"sender": name, "count": cnt}
+            for name, cnt in sorted(sender_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
+        ]
         return {
             "success": True,
             "keyword": clean_keyword,
+            "sender": clean_sender,
             "total_matched": total_matched,
             "truncated": total_matched > cap,
+            "senders": top_senders,
             "results": matched_rows[:cap],
         }
 
@@ -2384,6 +2402,19 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 except ValueError:
                     days = 14
                 return self._json({"trend": manager.storage.get_group_trend(group_id, days=days) if group_id else []})
+            if path == "/api/stats/topics":
+                q = str(query.get("q", [""])[0] or "").strip()
+                group_id = str(query.get("group_id", [""])[0] or "").strip()
+                try:
+                    limit = int(query.get("limit", ["30"])[0] or 30)
+                except ValueError:
+                    limit = 30
+                rows = (
+                    manager.storage.search_topic_history(q, group_id=group_id, limit=limit)
+                    if hasattr(manager.storage, "search_topic_history")
+                    else []
+                )
+                return self._json({"success": True, "query": q, "topics": rows})
             if path == "/api/messages/export":
                 raw_gids = query.get("group_id", [])
                 group_ids = [g for item in raw_gids for g in item.split(",") if g.strip()]
@@ -2424,10 +2455,12 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 job_id = query.get("id", [""])[0]
                 group_id = query.get("group_id", [""])[0]
                 fmt = str(query.get("format", ["md"])[0] or "md").strip().lower()
+                anonymize = str(query.get("anonymize", ["0"])[0] or "").strip().lower() in {"1", "true", "yes"}
                 result = manager.get_summary_result(job_id, group_id)
                 if not result:
                     raise ValueError("未找到可导出的总结")
-                summary_meta = result.get("summary") or {}
+                raw_summary_meta = result.get("summary") or {}
+                summary_meta = anonymize_summary(raw_summary_meta) if anonymize else raw_summary_meta
                 if fmt == "html":
                     text = summary_to_html(summary_meta)
                     ext = "html"
@@ -2437,7 +2470,11 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     ext = "json"
                     mime = "application/json; charset=utf-8"
                 elif fmt == "wechat":
-                    text = result.get("wechat_text") or summary_to_wechat_text(summary_meta)
+                    text = (
+                        summary_to_wechat_text(summary_meta)
+                        if anonymize
+                        else (result.get("wechat_text") or summary_to_wechat_text(summary_meta))
+                    )
                     ext = "txt"
                     mime = "text/plain; charset=utf-8"
                 elif fmt == "obsidian":
@@ -2445,11 +2482,12 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     ext = "md"
                     mime = "text/markdown; charset=utf-8"
                 elif fmt == "txt":
-                    text = _markdown_to_plain_text(result["markdown"])
+                    md_source = summary_to_markdown(summary_meta) if anonymize else result["markdown"]
+                    text = _markdown_to_plain_text(md_source)
                     ext = "txt"
                     mime = "text/plain; charset=utf-8"
                 else:
-                    text = result["markdown"]
+                    text = summary_to_markdown(summary_meta) if anonymize else result["markdown"]
                     ext = "md"
                     mime = "text/markdown; charset=utf-8"
                 body = text.encode("utf-8")
@@ -2457,7 +2495,12 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 start_part = str(summary_meta.get("start") or "")[:10]
                 end_part = str(summary_meta.get("end") or "")[:10]
                 date_part = f"_{start_part}_{end_part}" if start_part and end_part else ""
-                safe = f"{group_part}{date_part}_总结.{ext}" if summary_meta.get("group_name") else f"群聊总结.{ext}"
+                anon_tag = "_脱敏分享" if anonymize else ""
+                safe = (
+                    f"{group_part}{date_part}{anon_tag}_总结.{ext}"
+                    if summary_meta.get("group_name")
+                    else f"群聊总结{anon_tag}.{ext}"
+                )
                 self.send_response(200)
                 self.send_header("Content-Type", mime)
                 self.send_header(
@@ -2967,11 +3010,14 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("群聊列表格式无效")
                 group_ids = [str(gid).strip() for gid in (raw_group_ids or []) if str(gid or "").strip()]
                 keyword = str(payload.get("keyword") or "")
+                sender = str(payload.get("sender") or "")
                 try:
                     limit = int(payload.get("limit") or 200)
                 except (TypeError, ValueError):
                     limit = 200
-                return self._json(manager.search_messages(group_ids, start, end, keyword, limit=limit))
+                return self._json(
+                    manager.search_messages(group_ids, start, end, keyword, sender=sender, limit=limit)
+                )
             if path == "/api/messages/resources":
                 start = _parse_datetime(payload.get("start"), "开始时间")
                 end = _parse_datetime(payload.get("end"), "结束时间")
