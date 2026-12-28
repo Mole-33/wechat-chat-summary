@@ -17,8 +17,10 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from core.models import ChatMessage
 from vendor.wechat4_db import (
+    PAGE_SZ,
     STAMP_VERSION,
     WeChatDB,
+    _MSG_DB_RE,
     _sqlite_ro_uri,
     _sqlite_text_factory,
     auto_detect_db_dir,
@@ -115,13 +117,38 @@ def detect_db_dir() -> Optional[str]:
 class EphemeralWeChatDB(WeChatDB):
     """WeChatDB variant that never loads or writes persistent key caches."""
 
+    def _ensure_ephemeral_state(self) -> None:
+        if not hasattr(self, "_page_tags"):
+            self._page_tags: Dict[str, bytearray] = {}
+        if not hasattr(self, "_dirty_wal_pages"):
+            self._dirty_wal_pages: Dict[str, Set[int]] = {}
+        if not hasattr(self, "_polled_shard_gen"):
+            self._polled_shard_gen: Dict[Tuple[str, str], tuple] = {}
+
     def _stable_key_file(self):
         return None
 
     def _save_keys(self) -> None:
         return
 
+    def _invalidate_cache(self) -> None:
+        self._ensure_ephemeral_state()
+        self._page_tags.clear()
+        self._dirty_wal_pages.clear()
+        self._polled_shard_gen.clear()
+        super()._invalidate_cache()
+
+    def _required_key_rels(self) -> List[str]:
+        """Return DBs actually needed by this app so key scanning can stop early."""
+        required: List[str] = []
+        for rel, path, _ in self._db_files:
+            base = os.path.basename(path).casefold()
+            if base in {"contact.db", "session.db"} or _MSG_DB_RE.match(rel.replace(os.sep, "/")):
+                required.append(rel)
+        return required
+
     def _load_or_extract_keys(self, master_key=None) -> None:
+        self._ensure_ephemeral_state()
         self._keys = {}
         self.master_key = None
         self.cfg_dword = None
@@ -143,7 +170,12 @@ class EphemeralWeChatDB(WeChatDB):
                 self.cfg_dword = cfg_dword
             # 微信 4.1.13+ 的 cfg 密钥字段已不能可靠派生数据库密钥；
             # Config.Cipher 扫描结果经过每个数据库页 1 的 HMAC 校验，作为主路径。
-            self._keys.update(self.extract_keys())
+            required_rels = self._required_key_rels()
+            try:
+                extracted = self.extract_keys(required_rels=required_rels or None)
+            except TypeError:
+                extracted = self.extract_keys()
+            self._keys.update(extracted)
             if not self._keys and cfg_info:
                 derived = self.derive_keys_from_master(master)
                 if derived:
@@ -154,62 +186,120 @@ class EphemeralWeChatDB(WeChatDB):
             if rel not in self._keys or not self._key_works(rel)
         ]
 
-    def _open(self, rel: str) -> sqlite3.Connection:
-        """Retry live WAL races, then fall back to a validated main-file snapshot.
-
-        Old message shards can retain a WAL generation that is being checkpointed
-        while we copy it. The encrypted main database is still a valid historical
-        snapshot. Falling back keeps reads available without touching WeChat.
-        """
-        def source_generation():
-            src_stat = os.stat(src)
-            wal = self._wal_path(rel)
-            if not wal:
-                return (
-                    src_stat.st_mtime_ns, src_stat.st_size,
-                    0, 0, b"", src_stat.st_mtime, 0.0,
-                )
-            try:
-                wal_stat = os.stat(wal)
-                with open(wal, "rb") as handle:
-                    salt = handle.read(24)[16:24]
-            except OSError:
-                # A checkpoint can remove the WAL after _wal_path observed it.
-                return (
-                    src_stat.st_mtime_ns, src_stat.st_size,
-                    0, 0, b"", src_stat.st_mtime, 0.0,
-                )
+    def _source_generation(self, rel: str) -> tuple:
+        """Read lightweight (src_mtime_ns, src_size, wal_mtime_ns, wal_size, wal_salt, src_mtime, wal_mtime)."""
+        src = self._db_path(rel)
+        src_stat = os.stat(src)
+        wal = self._wal_path(rel)
+        if not wal:
             return (
                 src_stat.st_mtime_ns, src_stat.st_size,
-                wal_stat.st_mtime_ns, wal_stat.st_size, salt,
-                src_stat.st_mtime, wal_stat.st_mtime,
+                0, 0, b"", src_stat.st_mtime, 0.0,
             )
+        try:
+            wal_stat = os.stat(wal)
+            with open(wal, "rb") as handle:
+                salt = handle.read(24)[16:24]
+        except OSError:
+            # A checkpoint can remove the WAL after _wal_path observed it.
+            return (
+                src_stat.st_mtime_ns, src_stat.st_size,
+                0, 0, b"", src_stat.st_mtime, 0.0,
+            )
+        return (
+            src_stat.st_mtime_ns, src_stat.st_size,
+            wal_stat.st_mtime_ns, wal_stat.st_size, salt,
+            src_stat.st_mtime, wal_stat.st_mtime,
+        )
 
-        def generation_is_compatible(before, after):
-            main_unchanged = before[:2] == after[:2]
-            before_wal_size, after_wal_size = before[3], after[3]
-            same_wal_generation = before[4] == after[4]
-            return main_unchanged and same_wal_generation and after_wal_size >= before_wal_size
+    def _shard_last_mtime(self, rel: str) -> float:
+        """Return max(main_mtime, wal_mtime) for lightweight shard ordering/pruning."""
+        try:
+            gen = self._source_generation(rel)
+            return max(float(gen[5]), float(gen[6]))
+        except OSError:
+            return 0.0
 
-        def discard_rel_cache():
-            dst_path = os.path.join(self.workdir, rel.replace(os.sep, "__"))
-            for suffix in ("", ".stamp", "-wal", "-shm"):
-                try:
-                    os.remove(dst_path + suffix)
-                except OSError:
-                    pass
+    def _message_dbs(self) -> List[str]:
+        scoped = getattr(self, "_scoped_message_dbs", None)
+        if scoped is not None:
+            return list(scoped)
+        return super()._message_dbs()
 
-        last_error = None
+    def _snapshot_wal_consistent(self, rel: str, snap_wal: str, expected_main: tuple) -> Optional[tuple]:
+        """Copy only the small -wal file (~4 MiB) and confirm no concurrent checkpoint occurred.
+
+        Note: WeChat 4.x (WCDB) pre-allocates persistent -wal files to 4 MiB
+        (4,194,304 bytes = 32 + 1018*4120 + 112 trailing padding bytes), so we
+        MUST NOT require ``(wal_size - 32) % 4120 == 0``; ``_merge_wal`` reads
+        exact whole frames up to the first salt mismatch.
+        """
+        wal_path = self._wal_path(rel)
+        if not wal_path:
+            return None
+        for attempt in range(3):
+            try:
+                before = self._source_generation(rel)
+                if before[:2] != expected_main or before[3] < self.WAL_HEADER_SZ:
+                    return None
+                shutil.copyfile(wal_path, snap_wal)
+                after = self._source_generation(rel)
+                if after[:2] != expected_main or after[4] != before[4]:
+                    time.sleep(0.03)
+                    continue
+                if attempt < 2:
+                    if after[2] == before[2] and after[3] == before[3]:
+                        return before
+                elif after[3] >= before[3]:
+                    return before
+            except OSError:
+                pass
+            time.sleep(0.03)
+        return None
+
+    def _open(self, rel: str) -> sqlite3.Connection:
+        """Open a validated read-only decrypted view without redundant multi-GB copies.
+
+        1. Unchanged source + WAL -> instant cached open (<1 ms).
+        2. Same main file + same WAL generation -> copy only the tiny -wal (~4 MiB)
+           and incrementally merge newly committed frames (~5 ms).
+        3. Checkpointed/changed main file -> delta-sync only pages whose 16-byte
+           encrypted HMAC changed (or were dirtied by prior WAL merges), avoiding
+           multi-GB re-decryption on every WeChat checkpoint.
+        4. First open -> single streaming decrypt pass (no extra multi-GB snapshot
+           copy) followed by small WAL snapshot merge.
+        """
+        self._ensure_ephemeral_state()
+        if rel not in self._keys:
+            return super()._open(rel)
+
         src = self._db_path(rel)
         dst = os.path.join(self.workdir, rel.replace(os.sep, "__"))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
         stamp_path = Path(dst + ".stamp")
-        current = source_generation()
-        is_large = current[1] > LARGE_DB_THRESHOLD_BYTES
+        key = self._keys[rel]
+        current = self._source_generation(rel)
 
-        # 快速路径：源文件与 WAL 均未发生变化时，直接复用已校验的私有解密副本，
-        # 避免每次 2 秒轮询对每个未变化分片重复执行 stat/WAL 读取。
-        cache_current = False
-        if rel in self._keys and os.path.exists(dst) and stamp_path.exists():
+        def open_ro() -> sqlite3.Connection:
+            conn = sqlite3.connect(_sqlite_ro_uri(dst), uri=True)
+            conn.row_factory = sqlite3.Row
+            conn.text_factory = _sqlite_text_factory
+            return conn
+
+        def write_stamp(gen: tuple, applied: int) -> None:
+            stamp_info = _StampInfo(
+                version=STAMP_VERSION,
+                src_mtime=gen[5],
+                src_size=gen[1],
+                wal_mtime=gen[6],
+                wal_size=gen[3],
+                applied=applied,
+                wal_salt=gen[4].hex(),
+            )
+            stamp_path.write_text(stamp_info.serialize(), encoding="ascii")
+
+        # 路径 1 & 2：缓存完全一致（瞬时复用）或仅 WAL 同世代增长（毫秒级增量合并）。
+        if os.path.exists(dst) and stamp_path.exists():
             try:
                 info = _StampInfo.parse(stamp_path.read_text(encoding="ascii"))
                 current_salt_hex = current[4].hex()
@@ -221,120 +311,272 @@ class EphemeralWeChatDB(WeChatDB):
                     and info.wal_salt == current_salt_hex
                 ):
                     if info.wal_mtime == current[6] and info.wal_size == current[3]:
-                        conn = sqlite3.connect(_sqlite_ro_uri(dst), uri=True)
-                        conn.row_factory = sqlite3.Row
-                        conn.text_factory = _sqlite_text_factory
-                        return conn
-                    if is_large and info.wal_size <= current[3]:
-                        cache_current = True
+                        return open_ro()
+                    if current[3] >= info.wal_size and current[3] > self.WAL_HEADER_SZ:
+                        snap_wal = f"{dst}.wal.{os.getpid()}.{threading.get_ident()}.tmp"
+                        try:
+                            wal_gen = self._snapshot_wal_consistent(rel, snap_wal, current[:2])
+                            if wal_gen is not None:
+                                dirty = self._dirty_wal_pages.setdefault(rel, set())
+                                applied = self._merge_wal(
+                                    dst, snap_wal, key, info.applied, touched_pages=dirty,
+                                )
+                                if self._check_merged(dst):
+                                    write_stamp(wal_gen, applied)
+                                    return open_ro()
+                        finally:
+                            try:
+                                os.remove(snap_wal)
+                            except OSError:
+                                pass
             except (OSError, sqlite3.Error) as exc:
-                LOGGER.debug("读取缓存标记失败（%s）：%s", rel, exc)
-                cache_current = False
+                LOGGER.debug("读取或增量合并缓存失败（%s）：%s", rel, exc)
 
-        # 大型库首次打开或源文件已变化时，直接走下方的一致性快照路径。
-        # 避免先对活跃库完整解密数次，又因 checkpoint 世代变化全部丢弃。
-        attempts = 1 if (not is_large or cache_current) else 0
-        for _ in range(attempts):
-            before = source_generation()
+        # 路径 3 & 4：增量页同步（已有指纹）或单遍流式解密（首次打开），绝不做多 GB 冗余拷贝。
+        last_error: Optional[Exception] = None
+        snap_wal = f"{dst}.wal.{os.getpid()}.{threading.get_ident()}.tmp"
+        for attempt in range(1, 3):
+            before = self._source_generation(rel)
             try:
-                conn = super()._open(rel)
-            except (RuntimeError, OSError) as exc:
-                last_error = exc
-                time.sleep(0.25)
-                continue
-            after = source_generation()
-            if generation_is_compatible(before, after):
-                return conn
-            conn.close()
-            discard_rel_cache()
-            last_error = RuntimeError(f"数据库正在 checkpoint，已自动重试: {rel}")
-            time.sleep(0.15)
-        if last_error is None:
-            last_error = RuntimeError(f"正在创建数据库一致性快照: {rel}")
-        if rel not in self._keys:
-            raise last_error
-        wal_path = self._wal_path(rel)
-        snap_db = dst + ".encrypted-snapshot"
-        snap_wal = snap_db + "-wal"
-        if wal_path:
-            for attempt in range(1, 4):
-                try:
-                    main_before = os.stat(src)
-                    wal_stat_before = os.stat(wal_path)
-                    with open(wal_path, "rb") as handle:
-                        wal_salt_before = handle.read(24)[16:24]
-                    shutil.copyfile(src, snap_db)
-                    shutil.copyfile(wal_path, snap_wal)
-                    main_after = os.stat(src)
-                    with open(wal_path, "rb") as handle:
-                        wal_salt_after = handle.read(24)[16:24]
-                    snap_wal_size = os.path.getsize(snap_wal)
-                    if (
-                        (main_before.st_mtime_ns, main_before.st_size)
-                        != (main_after.st_mtime_ns, main_after.st_size)
-                        or wal_salt_before != wal_salt_after
-                        or snap_wal_size < self.WAL_HEADER_SZ
-                        or (snap_wal_size - self.WAL_HEADER_SZ) % self.WAL_FRAME_SZ
-                    ):
-                        LOGGER.debug("第 %s 次 WAL 一致性快照检测到并发变更（%s），将重试", attempt, rel)
+                used_delta = False
+                if (
+                    os.path.exists(dst)
+                    and rel in self._page_tags
+                    and before[1] >= PAGE_SZ
+                ):
+                    try:
+                        new_tags, _updated = self._sync_decrypted_file(
+                            src, dst, key, self._page_tags[rel],
+                            dirty_pages=self._dirty_wal_pages.get(rel),
+                        )
+                        self._page_tags[rel] = new_tags
+                        self._dirty_wal_pages[rel] = set()
+                        used_delta = True
+                    except OSError as exc:
+                        LOGGER.debug("增量页同步回退为全量解密（%s）：%s", rel, exc)
+                if not used_delta:
+                    new_tags = bytearray()
+                    self._decrypt_file(src, dst, key, page_tags_out=new_tags)
+                    self._page_tags[rel] = new_tags
+                    self._dirty_wal_pages[rel] = set()
+
+                mid = self._source_generation(rel)
+                if mid[:2] != before[:2] and attempt == 1:
+                    # 微信恰好在解密期间完成一次 checkpoint；下轮立即走增量页同步（仅补少量变更页）。
+                    time.sleep(0.15)
+                    continue
+
+                applied = 0
+                wal_merged_ok = True
+                final_gen = mid
+                if mid[3] > self.WAL_HEADER_SZ:
+                    wal_gen = self._snapshot_wal_consistent(rel, snap_wal, mid[:2])
+                    if wal_gen is not None:
+                        try:
+                            dirty = self._dirty_wal_pages.setdefault(rel, set())
+                            applied = self._merge_wal(
+                                dst, snap_wal, key, 0, touched_pages=dirty,
+                            )
+                            final_gen = wal_gen
+                        finally:
+                            try:
+                                os.remove(snap_wal)
+                            except OSError:
+                                pass
+                    else:
+                        wal_merged_ok = False
+
+                if wal_merged_ok and self._check_merged(dst):
+                    write_stamp(final_gen, applied)
+                    return open_ro()
+
+                if attempt == 1:
+                    if not wal_merged_ok:
                         time.sleep(0.15)
                         continue
-                    self._decrypt_file(snap_db, dst, self._keys[rel])
-                    applied = self._merge_wal(dst, snap_wal, self._keys[rel], 0)
-                    if self._check_merged(dst):
-                        stamp_info = _StampInfo(
-                            version=STAMP_VERSION,
-                            src_mtime=main_before.st_mtime,
-                            src_size=main_before.st_size,
-                            wal_mtime=wal_stat_before.st_mtime,
-                            wal_size=snap_wal_size,
-                            applied=applied,
-                            wal_salt=wal_salt_after.hex(),
+                    # WAL 合并后校验失败时，下轮增量同步会还原 WAL 脏页；若未合并仍失败则清指纹全量重试。
+                    if not self._dirty_wal_pages.get(rel):
+                        self._page_tags.pop(rel, None)
+                    time.sleep(0.15)
+                    continue
+
+                # 第 2 轮仍遇并发 checkpoint 或 WAL 异常：回退到已校验的纯主文件只读快照。
+                if self._dirty_wal_pages.get(rel) and rel in self._page_tags:
+                    try:
+                        restored_tags, _ = self._sync_decrypted_file(
+                            src, dst, key, self._page_tags[rel],
+                            dirty_pages=self._dirty_wal_pages.get(rel),
                         )
-                        stamp_path.write_text(stamp_info.serialize(), encoding="ascii")
-                        conn = sqlite3.connect(_sqlite_ro_uri(dst), uri=True)
-                        conn.row_factory = sqlite3.Row
-                        conn.text_factory = _sqlite_text_factory
-                        return conn
-                except OSError as exc:
-                    LOGGER.debug("第 %s 次创建 WAL 一致性快照失败（%s）：%s", attempt, rel, exc)
+                        self._page_tags[rel] = restored_tags
+                        self._dirty_wal_pages[rel] = set()
+                    except OSError:
+                        self._page_tags.pop(rel, None)
+                        self._decrypt_file(src, dst, key)
+                elif not self._check_merged(dst):
+                    self._page_tags.pop(rel, None)
+                    self._decrypt_file(src, dst, key)
+                if self._check_merged(dst):
+                    LOGGER.warning("数据库 %s 的 WAL 快照并发竞争，已回退至主文件只读快照", rel)
+                    write_stamp(self._source_generation(rel), 0)
+                    return open_ro()
+                last_error = RuntimeError(f"数据库校验失败: {rel}")
+            except OSError as exc:
+                last_error = exc
+                LOGGER.debug("第 %s 次打开数据库失败（%s）：%s", attempt, rel, exc)
+                time.sleep(0.15)
+            finally:
+                try:
+                    os.remove(snap_wal)
+                except OSError:
+                    pass
+        raise last_error or RuntimeError(f"无法打开数据库: {rel}")
+
+    def get_latest_messages_fast(self, user: str, limit: int = 50) -> List[dict]:
+        """Read latest messages newest-shard-first, skipping older untouched shards.
+
+        On accounts with 1GB+ historical shards (e.g. message_0.db unchanged for
+        hours/days while message_1.db receives live traffic), initializing live
+        monitoring no longer needs to decrypt historical shards at startup.
+        """
+        self._ensure_ephemeral_state()
+        rels = self._message_dbs()
+        if not rels:
+            return []
+        ordered = sorted(rels, key=self._shard_last_mtime, reverse=True)
+        rows = []
+        best_create_time = 0
+        for rel in ordered:
+            shard_mtime = self._shard_last_mtime(rel)
+            if rows and best_create_time > 0 and shard_mtime > 0 and (shard_mtime + 300.0) < best_create_time:
+                try:
+                    self._polled_shard_gen[(rel, user)] = self._source_generation(rel)[:5]
+                except OSError:
+                    pass
+                continue
+            for attempt in (0, 1):
+                conn = None
+                try:
+                    conn = self._open(rel)
+                    found = self._find_msg_tables(user, [conn])
+                    if found:
+                        shard_rows = self._shard_rows(
+                            found, "", order_ext=self._MSG_ORDER_DESC, per_shard_limit=limit,
+                        )
+                        rows.extend(shard_rows)
+                        for r in shard_rows:
+                            ct = int(r["create_time"] or 0)
+                            if ct > best_create_time:
+                                best_create_time = ct
+                    try:
+                        self._polled_shard_gen[(rel, user)] = self._source_generation(rel)[:5]
+                    except OSError:
+                        pass
+                    break
+                except sqlite3.DatabaseError as exc:
+                    if attempt or "malformed" not in str(exc).lower():
+                        raise
+                    self._invalidate_cache()
                 finally:
-                    for snapshot in (snap_db, snap_wal):
-                        try:
-                            os.remove(snapshot)
-                        except OSError:
-                            pass
-                time.sleep(0.2)
-            LOGGER.warning("数据库 %s 的 WAL 一致性快照重试均失败，回退至主文件只读快照", rel)
-        self._decrypt_file(src, dst, self._keys[rel])
-        if not self._check_merged(dst):
-            raise last_error
-        src_stat = os.stat(src)
-        src_mtime, src_size = src_stat.st_mtime, src_stat.st_size
-        wal_mtime, wal_size, wal_salt = 0.0, 0, ""
-        if wal_path:
+                    if conn is not None:
+                        conn.close()
+        if not rows:
+            return []
+        rows.sort(key=lambda r: r["sort_seq"], reverse=True)
+        return self._msg_rows_to_dicts(rows[:limit], user)
+
+    def get_new_messages_batch(self, cursors: Dict[str, int]) -> Dict[str, List[dict]]:
+        """Poll only message shards whose main file or WAL actually changed since last poll."""
+        self._ensure_ephemeral_state()
+        clean = {
+            str(user): max(0, int(since_seq))
+            for user, since_seq in dict(cursors or {}).items()
+            if user
+        }
+        if not clean:
+            return {}
+        rels = self._message_dbs()
+        changed_by_rel: List[Tuple[str, tuple, List[str]]] = []
+        for rel in rels:
             try:
-                wal_stat = os.stat(wal_path)
-                with open(wal_path, "rb") as handle:
-                    wal_salt = handle.read(24)[16:24].hex()
-                wal_mtime, wal_size = wal_stat.st_mtime, wal_stat.st_size
+                gen_key = self._source_generation(rel)[:5]
             except OSError:
-                # WeChat may checkpoint and remove the WAL between retries.
-                wal_mtime, wal_size, wal_salt = 0.0, 0, ""
-        stamp_info = _StampInfo(
-            version=STAMP_VERSION,
-            src_mtime=src_mtime,
-            src_size=src_size,
-            wal_mtime=wal_mtime,
-            wal_size=wal_size,
-            applied=0,
-            wal_salt=wal_salt,
-        )
-        stamp_path.write_text(stamp_info.serialize(), encoding="ascii")
-        conn = sqlite3.connect(_sqlite_ro_uri(dst), uri=True)
-        conn.row_factory = sqlite3.Row
-        conn.text_factory = _sqlite_text_factory
-        return conn
+                gen_key = ()
+            users_needed = [
+                user for user in clean
+                if not gen_key or self._polled_shard_gen.get((rel, user)) != gen_key
+            ]
+            if users_needed:
+                changed_by_rel.append((rel, gen_key, users_needed))
+        if not changed_by_rel:
+            return {user: [] for user in clean}
+
+        rows_by_user: Dict[str, list] = {user: [] for user in clean}
+        completed_marks: List[Tuple[str, str, tuple]] = []
+        for rel, gen_key, users_needed in changed_by_rel:
+            for attempt in (0, 1):
+                conn = None
+                try:
+                    conn = self._open(rel)
+                    tables_by_user = self._find_msg_tables_batch(users_needed, [conn])
+                    for user in users_needed:
+                        tables = tables_by_user.get(user, [])
+                        if not tables:
+                            continue
+                        rows_by_user[user].extend(
+                            self._shard_rows(
+                                tables, "WHERE sort_seq > ?", (clean[user],),
+                                order_ext=self._MSG_ORDER_ASC, strict=True,
+                            )
+                        )
+                    if gen_key:
+                        for user in users_needed:
+                            completed_marks.append((rel, user, gen_key))
+                    break
+                except sqlite3.DatabaseError as exc:
+                    if attempt or "malformed" not in str(exc).lower():
+                        raise
+                    self._invalidate_cache()
+                finally:
+                    if conn is not None:
+                        conn.close()
+
+        result: Dict[str, List[dict]] = {}
+        for user in clean:
+            rows = rows_by_user[user]
+            rows.sort(key=lambda row: (row["sort_seq"], row["local_id"]))
+            result[user] = self._msg_rows_to_dicts(rows, user)
+        for rel, user, gen_key in completed_marks:
+            self._polled_shard_gen[(rel, user)] = gen_key
+        return result
+
+    def get_messages_in_range(
+        self, user: str, start_ts: int, end_ts: int,
+        text_only: bool = False, max_rows: int = 250_001,
+    ) -> List[dict]:
+        """Range query that skips sealed historical shards untouched for >24h before start_ts."""
+        start_ts, end_ts = int(start_ts), int(end_ts)
+        if end_ts < start_ts:
+            raise ValueError("end_ts must be greater than or equal to start_ts")
+        if start_ts <= 0 or not hasattr(self, "_db_files"):
+            return super().get_messages_in_range(
+                user, start_ts, end_ts, text_only=text_only, max_rows=max_rows,
+            )
+        all_rels = self._message_dbs()
+        eligible_rels = [
+            rel for rel in all_rels
+            if (mtime := self._shard_last_mtime(rel)) <= 0 or mtime >= (start_ts - 86400)
+        ]
+        if not eligible_rels or len(eligible_rels) == len(all_rels):
+            return super().get_messages_in_range(
+                user, start_ts, end_ts, text_only=text_only, max_rows=max_rows,
+            )
+        self._scoped_message_dbs = eligible_rels
+        try:
+            return super().get_messages_in_range(
+                user, start_ts, end_ts, text_only=text_only, max_rows=max_rows,
+            )
+        finally:
+            self._scoped_message_dbs = None
 
 
 class WeChat4Reader:
@@ -454,6 +696,10 @@ class WeChat4Reader:
             if self.db is not None:
                 self.db._keys.clear()
                 self.db.master_key = None
+                for attr in ("_page_tags", "_dirty_wal_pages", "_polled_shard_gen"):
+                    mapping = getattr(self.db, attr, None)
+                    if isinstance(mapping, dict):
+                        mapping.clear()
                 self.db = None
             self.account = ""
             self._self_username = ""
@@ -636,7 +882,12 @@ class WeChat4Reader:
         return messages
 
     def latest_sequence(self, group_id: str) -> int:
-        rows = self._require_db().get_messages(group_id, limit=1000)
+        db = self._require_db()
+        fast_latest = getattr(db, "get_latest_messages_fast", None)
+        if callable(fast_latest):
+            rows = fast_latest(group_id, limit=50)
+        else:
+            rows = db.get_messages(group_id, limit=1000)
         latest = max((int(row.get("sort_seq") or 0) for row in rows), default=0)
         keys = {
             self._row_identity(row) for row in rows

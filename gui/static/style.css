@@ -190,7 +190,7 @@ html[data-theme="light"] .ocean-aura{opacity:.14}
 }
 .btn:hover:not(:disabled){background:var(--surface-hover);transform:translateY(-1px)}
 .btn:active:not(:disabled){transform:translateY(0)}
-.btn:disabled{cursor:not-allowed;opacity:.42;transform:none}
+.btn:disabled{cursor:not-allowed;opacity:.42;transform:none;box-shadow:none}
 .btn-primary{
   background:var(--ds-blue);
   color:var(--ds-on);
@@ -198,6 +198,13 @@ html[data-theme="light"] .ocean-aura{opacity:.14}
   box-shadow:0 4px 14px rgba(77,107,254,.26);
 }
 .btn-primary:hover:not(:disabled){background:var(--ds-blue);filter:brightness(1.09);box-shadow:0 6px 20px rgba(77,107,254,.38)}
+.btn-primary.is-connected:disabled{
+  background:var(--green-bg);
+  color:var(--green);
+  border-color:color-mix(in srgb,var(--green) 36%,transparent);
+  opacity:.82;
+  box-shadow:none;
+}
 .btn-deepseek{
   background:var(--ds-grad);
   color:#ffffff;

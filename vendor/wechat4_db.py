@@ -202,8 +202,13 @@ def _sqlite_text_factory(data: bytes):
 
 
 def _sqlite_ro_uri(path: str) -> str:
-    """Build a percent-encoded SQLite read-only URI safe for #, ?, and % in paths."""
-    return Path(path).resolve().as_uri() + "?mode=ro"
+    """Build a percent-encoded SQLite read-only immutable URI safe for #, ?, and % in paths.
+
+    Our decrypted working copies are private point-in-time snapshots whose WAL frames
+    are already merged into the main file. ``immutable=1`` prevents SQLite from creating
+    ``-shm``/``-wal`` sidecar files or taking Windows file locks when reading WAL-mode DBs.
+    """
+    return Path(path).resolve().as_uri() + "?mode=ro&immutable=1"
 
 
 def _protobuf_fields(data: bytes) -> List[Tuple[int, int, object]]:
@@ -451,14 +456,27 @@ def extract_master_key_from_cfg(pid: int) -> Optional[Tuple[str, int, str]]:
         if not image or len(image) != mod_size:
             return None
         # 扫 global_config SSO 地标(size==13@+16, cap==15@+24, 内容内联@+0)
+        # 用 C 级 bytes.rfind 替代逐 8 字节 Python 循环，扫描 ~160MB weixin.dll 快数百倍。
         pos = -1
-        for i in range(len(image) - 8, 0, -8):
-            if struct.unpack_from("<I", image, i)[0] == len(CFG_LANDMARK):
-                cap = struct.unpack_from("<I", image, i + 8)[0]
-                if cap and (cap | 0xF) == 0xF and i - 16 >= 0:
-                    if image[i - 16:i - 16 + len(CFG_LANDMARK)] == CFG_LANDMARK:
-                        pos = i
-                        break
+        landmark_len = len(CFG_LANDMARK)
+        image_len = len(image)
+        search_end = image_len
+        while search_end >= landmark_len:
+            idx = image.rfind(CFG_LANDMARK, 0, search_end)
+            if idx < 0:
+                break
+            candidate = idx + 16
+            if (
+                candidate > 0
+                and (image_len - candidate) % 8 == 0
+                and candidate + 12 <= image_len
+                and struct.unpack_from("<I", image, candidate)[0] == landmark_len
+            ):
+                cap = struct.unpack_from("<I", image, candidate + 8)[0]
+                if cap and (cap | 0xF) == 0xF:
+                    pos = candidate
+                    break
+            search_end = idx + landmark_len - 1
         if pos < 0:
             return None
         # 指针链: v18 = *(base + pos - CFG_PTR_BACK); cfg = *(v18 + CFG_OFFSET)
@@ -1041,15 +1059,28 @@ class WeChatDB:
                 return path
         raise KeyError(rel)
 
-    def extract_keys(self) -> Dict[str, bytes]:
-        """从 Weixin.exe 进程内存扫描 Config.Cipher 对象，提取各库密钥"""
+    def extract_keys(self, *, required_rels=None) -> Dict[str, bytes]:
+        """从 Weixin.exe 进程内存扫描 Config.Cipher 对象，提取各库密钥。
+
+        传入 ``required_rels`` 时，一旦关键库（如联系人、会话与消息分片）全部命中，
+        即提前结束扫描，不再遍历其余辅助子进程。
+        """
         pids = self._find_weixin_pids()
         if not pids:
             raise RuntimeError("未检测到 Weixin.exe，请先登录微信再运行")
+        required_set = set(required_rels) if required_rels else None
         keys: Dict[str, bytes] = {}
         tested: set = set()
         for pid in pids:
-            keys.update(self._extract_keys_pid(pid, tested))
+            if required_set is not None:
+                found = self._extract_keys_pid(
+                    pid, tested, required_rels=required_set - set(keys),
+                )
+            else:
+                found = self._extract_keys_pid(pid, tested)
+            keys.update(found)
+            if required_set is not None and required_set.issubset(keys):
+                break
             if len(keys) >= len(self._db_files):
                 break
         return keys
@@ -1251,14 +1282,21 @@ class WeChatDB:
         try:
             import psutil
 
-            pids = [
-                int(proc.info["pid"])
-                for proc in psutil.process_iter(["pid", "name"])
-                if (proc.info.get("name") or "").lower() == "weixin.exe"
-                and proc.info.get("pid")
-            ]
-            if pids:
-                return pids
+            scored: List[Tuple[int, int]] = []
+            for proc in psutil.process_iter(["pid", "name", "memory_info"]):
+                if (proc.info.get("name") or "").lower() != "weixin.exe":
+                    continue
+                pid = proc.info.get("pid")
+                if not pid:
+                    continue
+                mem = proc.info.get("memory_info")
+                rss = int(getattr(mem, "rss", 0) or 0) if mem is not None else 0
+                scored.append((rss, int(pid)))
+            if scored:
+                # 微信主进程（加载 weixin.dll 与 SQLCipher 密钥）工作集远大于辅助子进程，
+                # 按内存降序扫描可第一时间命中密钥并提前结束。
+                scored.sort(reverse=True)
+                return [pid for _, pid in scored]
         except Exception:
             pass
 
@@ -1282,7 +1320,7 @@ class WeChatDB:
                 pids.append(int(parts[1]))
         return pids
 
-    def _extract_keys_pid(self, pid: int, tested: set) -> Dict[str, bytes]:
+    def _extract_keys_pid(self, pid: int, tested: set, *, required_rels=None) -> Dict[str, bytes]:
         h = _k32.OpenProcess(0x0010 | 0x0400, False, pid)
         if not h:
             return {}
@@ -1297,22 +1335,41 @@ class WeChatDB:
             page1_cache = self._read_db_page1_cache()
             if not page1_cache:
                 return {}
+            required_set = (
+                {rel for rel in required_rels if rel in page1_cache}
+                if required_rels is not None else None
+            )
+            if required_set is not None and not required_set:
+                return {}
             salt_index: Dict[bytes, List[str]] = {}
             for rel, page1 in page1_cache.items():
                 salt_index.setdefault(page1[:16], []).append(rel)
-            needles = self._find_bytes(h, read, CONFIG_CIPHER_NAME)
+            has_weixin_dll = _find_weixin_module(pid) is not None
+            needles = self._find_bytes(
+                h, read, CONFIG_CIPHER_NAME, fallback_non_private=has_weixin_dll,
+            )
+            if not needles:
+                return {}
             needle_set = set(needles)
             pairs = [
                 struct.pack("<Q", addr) + struct.pack("<Q", len(CONFIG_CIPHER_NAME))
                 for addr in needles
             ]
-            pair_hits = self._find_bytes_multi(h, read, pairs)
+            pair_hits = self._find_bytes_multi(
+                h, read, pairs, fallback_non_private=has_weixin_dll,
+            )
             keys: Dict[str, bytes] = {}
+
+            def _enough() -> bool:
+                if required_set is not None:
+                    return required_set.issubset(keys)
+                return len(keys) >= len(page1_cache)
+
             for pair in pairs:
-                if len(keys) >= len(page1_cache):
+                if _enough():
                     break
                 for qaddr in pair_hits.get(pair, ()):
-                    if len(keys) >= len(page1_cache):
+                    if _enough():
                         break
                     node = read(qaddr - 0x10, 0x50)
                     if not node or len(node) < 0x40:
@@ -1404,7 +1461,9 @@ class WeChatDB:
         )
 
     @staticmethod
-    def _find_bytes_multi(h, read, needles: List[bytes]) -> Dict[bytes, List[int]]:
+    def _find_bytes_multi(
+        h, read, needles: List[bytes], *, fallback_non_private: bool = True,
+    ) -> Dict[bytes, List[int]]:
         """Scan process memory once and collect hit addresses for all needles."""
         unique = list(dict.fromkeys(n for n in needles if n))
         if not unique:
@@ -1443,15 +1502,19 @@ class WeChatDB:
             return hits
 
         private_hits = scan(private_only=True)
-        if any(private_hits.values()):
+        if any(private_hits.values()) or not fallback_non_private:
             return private_hits
         return scan(private_only=False)
 
     @classmethod
-    def _find_bytes(cls, h, read, needle: bytes) -> List[int]:
+    def _find_bytes(
+        cls, h, read, needle: bytes, *, fallback_non_private: bool = True,
+    ) -> List[int]:
         # Config.Cipher 对象及引用位于进程私有堆。优先跳过庞大的 DLL 映像和
-        # 数据库映射；极少数版本若私有区未命中，再回退原来的全区域扫描。
-        return cls._find_bytes_multi(h, read, [needle]).get(needle, [])
+        # 数据库映射；极少数版本若私有区未命中，仅对主进程回退全区域扫描。
+        return cls._find_bytes_multi(
+            h, read, [needle], fallback_non_private=fallback_non_private,
+        ).get(needle, [])
 
     def _stable_key_dirs(self) -> List[str]:
         """稳定密钥副本目录（不随 TEMP 清理而丢失）。
@@ -1713,27 +1776,46 @@ class WeChatDB:
         wal = self._db_path(rel) + "-wal"
         return wal if os.path.exists(wal) else None
 
-    def _merge_wal(self, dst: str, wal_path: str, key: bytes, from_frame: int) -> int:
+    def _merge_wal(
+        self,
+        dst: str,
+        wal_path: str,
+        key: bytes,
+        from_frame: int,
+        *,
+        touched_pages: Optional[set] = None,
+    ) -> int:
         """把 -wal 中的加密帧按页号覆盖进已解密的主库文件，返回已应用帧数。
 
-        帧结构（WCDB，全部大端）：[0:4] 页号, [4:8] 提交标记, [8:16] salt, [16:24] 校验。
-        帧内页面与主库页相同加密格式，直接用库密钥解密。
+        帧结构（WCDB/SQLite，全部大端）：[0:4] 页号, [4:8] 提交页数(非0表示事务提交),
+        [8:16] salt, [16:24] 校验。帧内页面与主库页相同加密格式，直接用库密钥解密。
         页 1 帧用页 1 专用布局（数据区 [16:4016]，IV 在 [4016:4032]）解密。
 
-        只合并 salt 与当前 WAL 头一致的帧：微信 checkpoint 会重置 WAL（salt+1 并
-        清零写游标），旧世代帧若被合并会用过期页覆盖新数据，造成库损坏。
+        严格遵循 SQLite WAL 规范（关键修复 WCDB 4 MiB 预分配常驻 WAL）：
+        1. 遇到首个 salt 与 WAL 头不一致（或 pgno==0）的帧即立刻停止扫描，绝不把
+           ``last`` 推进到预分配尾部旧帧，否则后续新写入的帧会被永久跳过；
+        2. 仅按事务原子落盘：先缓存未提交帧，遇到 ``commit_pages > 0`` 的提交帧再统一
+           写入主库并推进 ``last``，避免读到半截事务导致 B-tree 损坏。
         """
         if not os.path.exists(dst):
             return 0
+        for suffix in ("-wal", "-shm"):
+            try:
+                os.remove(dst + suffix)
+            except OSError:
+                pass
         raw_key = key[:32] if len(key) == 48 else key
         aes_alg = algorithms.AES(raw_key)
         out = open(dst, "r+b")
         try:
-            db_pages = (os.path.getsize(dst) + 4095) // PAGE_SZ
             max_pgno = 0
+            commit_db_pages = 0
             last = from_frame
+            pending_tx: List[Tuple[int, bytes]] = []
             with open(wal_path, "rb") as wal:
                 wal_hdr = wal.read(self.WAL_HEADER_SZ)
+                if len(wal_hdr) < self.WAL_HEADER_SZ:
+                    return from_frame
                 wal_salt = wal_hdr[16:24]
                 wal_size = os.path.getsize(wal_path)
                 n = (wal_size - self.WAL_HEADER_SZ) // self.WAL_FRAME_SZ
@@ -1744,65 +1826,94 @@ class WeChatDB:
                     page = wal.read(PAGE_SZ)
                     if len(hdr) < 24 or len(page) < PAGE_SZ:
                         break
-                    pgno = struct.unpack(">I", hdr[:4])[0]
-                    last = i + 1
                     if hdr[8:16] != wal_salt:
-                        continue
+                        break
+                    pgno, commit_pages = struct.unpack(">II", hdr[:8])
+                    if pgno == 0:
+                        break
                     pt = _decrypt_page(key, page, pgno, aes_alg=aes_alg)
+                    valid = True
                     if pgno == 1:
                         # 明文头模式（48B key）页 1 解密后保留明文头，
                         # 头部 magic 可能不是标准 SQLite；用版本字节兜底校验。
                         if len(key) == 48:
                             if len(pt) < PAGE_SZ or pt[16:18] != b"\x01\x01":
-                                continue
-                        elif pt[:16] != b"SQLite format 3\x00":
-                            continue
+                                valid = False
+                        elif pt[:16] != _SQLITE_MAGIC:
+                            valid = False
                     elif pt[0] not in (0, 2, 5, 10, 13):
-                        continue
-                    out.seek((pgno - 1) * PAGE_SZ)
-                    out.write(pt)
-                    max_pgno = max(max_pgno, pgno)
-            out.flush()
-            db_pages = (os.path.getsize(dst) + 4095) // PAGE_SZ
-            out.seek(0)
-            page1 = out.read(PAGE_SZ)
-            if len(page1) >= 32:
-                hdr_pages = struct.unpack(">I", page1[28:32])[0]
-                new_pages = max(hdr_pages, max_pgno, db_pages)
-                if new_pages != hdr_pages:
-                    page1 = page1[:28] + struct.pack(">I", new_pages) + page1[32:]
-                    out.seek(0)
-                    out.write(page1)
-            out.flush()
+                        valid = False
+                    if valid:
+                        pending_tx.append((pgno, pt))
+                    if commit_pages > 0:
+                        for tx_pgno, tx_pt in pending_tx:
+                            out.seek((tx_pgno - 1) * PAGE_SZ)
+                            out.write(tx_pt)
+                            if touched_pages is not None:
+                                touched_pages.add(tx_pgno)
+                            if tx_pgno > max_pgno:
+                                max_pgno = tx_pgno
+                        pending_tx.clear()
+                        commit_db_pages = max(commit_db_pages, commit_pages)
+                        last = i + 1
+            if max_pgno > 0 or commit_db_pages > 0:
+                out.flush()
+                db_pages = (os.path.getsize(dst) + 4095) // PAGE_SZ
+                out.seek(0)
+                page1 = out.read(PAGE_SZ)
+                if len(page1) >= 32:
+                    hdr_pages = struct.unpack(">I", page1[28:32])[0]
+                    new_pages = max(hdr_pages, max_pgno, commit_db_pages, db_pages)
+                    if new_pages != hdr_pages:
+                        page1 = page1[:28] + struct.pack(">I", new_pages) + page1[32:]
+                        out.seek(0)
+                        out.write(page1)
+                        if touched_pages is not None:
+                            touched_pages.add(1)
+                out.flush()
         finally:
             out.close()
         return last
 
-    def _decrypt_file(self, src: str, dst: str, key: bytes) -> None:
+    def _decrypt_file(
+        self,
+        src: str,
+        dst: str,
+        key: bytes,
+        *,
+        page_tags_out: Optional[bytearray] = None,
+    ) -> None:
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        chunk_pages = 256
+        chunk_pages = 512
         chunk_size = PAGE_SZ * chunk_pages
         raw_key = key[:32] if len(key) == 48 else key
         aes_alg = algorithms.AES(raw_key)
+        collect_tags = page_tags_out is not None
 
-        def decrypt_chunk(first_pgno: int, data: bytes) -> bytes:
+        def decrypt_chunk(first_pgno: int, data: bytes):
             page_count = (len(data) + PAGE_SZ - 1) // PAGE_SZ
             out = bytearray(page_count * PAGE_SZ)
+            tags = bytearray(page_count * 16) if collect_tags else None
             for idx in range(page_count):
                 offset = idx * PAGE_SZ
                 page = data[offset:offset + PAGE_SZ]
                 if len(page) < PAGE_SZ:
                     page += b"\x00" * (PAGE_SZ - len(page))
+                if tags is not None:
+                    t_off = idx * 16
+                    tags[t_off:t_off + 16] = page[PAGE_SZ - 64:PAGE_SZ - 48]
                 out[offset:offset + PAGE_SZ] = _decrypt_page(
                     key, page, first_pgno + idx, aes_alg=aes_alg,
                 )
-            return bytes(out)
+            return out, tags
 
         try:
             src_size = os.path.getsize(src)
         except OSError:
             src_size = 0
         tmp_dst = f"{dst}.decrypt.{os.getpid()}.{threading.get_ident()}.tmp"
+        if page_tags_out is not None:
+            page_tags_out.clear()
         try:
             if src_size <= _SMALL_DECRYPT_THRESHOLD:
                 with open(src, "rb") as fin, open(tmp_dst, "wb") as fout:
@@ -1811,7 +1922,10 @@ class WeChatDB:
                         data = fin.read(chunk_size)
                         if not data:
                             break
-                        fout.write(decrypt_chunk(pgno, data))
+                        out_buf, tag_buf = decrypt_chunk(pgno, data)
+                        fout.write(out_buf)
+                        if page_tags_out is not None and tag_buf is not None:
+                            page_tags_out.extend(tag_buf)
                         pgno += (len(data) + PAGE_SZ - 1) // PAGE_SZ
             else:
                 workers = min(8, max(2, os.cpu_count() or 2))
@@ -1826,16 +1940,117 @@ class WeChatDB:
                         pending.append(pool.submit(decrypt_chunk, pgno, data))
                         pgno += (len(data) + PAGE_SZ - 1) // PAGE_SZ
                         if len(pending) >= workers * 2:
-                            fout.write(pending.popleft().result())
+                            out_buf, tag_buf = pending.popleft().result()
+                            fout.write(out_buf)
+                            if page_tags_out is not None and tag_buf is not None:
+                                page_tags_out.extend(tag_buf)
                     while pending:
-                        fout.write(pending.popleft().result())
+                        out_buf, tag_buf = pending.popleft().result()
+                        fout.write(out_buf)
+                        if page_tags_out is not None and tag_buf is not None:
+                            page_tags_out.extend(tag_buf)
+            for suffix in ("-wal", "-shm"):
+                try:
+                    os.remove(dst + suffix)
+                except OSError:
+                    pass
             os.replace(tmp_dst, dst)
         except Exception:
+            if page_tags_out is not None:
+                page_tags_out.clear()
             try:
                 os.remove(tmp_dst)
             except OSError:
                 pass
             raise
+
+    def _sync_decrypted_file(
+        self,
+        src: str,
+        dst: str,
+        key: bytes,
+        old_tags: bytearray,
+        dirty_pages: Optional[set] = None,
+    ) -> Tuple[bytearray, int]:
+        """按页比对加密 HMAC 指纹，仅增量重解 checkpoint 变更页与 WAL 脏页。
+
+        大型消息分片（数百 MB 至数 GB）每次 checkpoint 实际只改写少量页面，
+        增量同步可直接跳过 99%+ 未变页的 AES-CBC 解密与全盘临时文件重写。
+        """
+        src_size = os.path.getsize(src)
+        new_total_pages = (src_size + PAGE_SZ - 1) // PAGE_SZ
+        if new_total_pages <= 0:
+            raise OSError("source database is empty")
+        old_total_pages = len(old_tags) // 16
+        if old_total_pages <= 0 or os.path.getsize(dst) < old_total_pages * PAGE_SZ:
+            raise OSError("cached decrypted copy incompatible with page tags")
+        tags = bytearray(old_tags)
+        if new_total_pages > old_total_pages:
+            tags.extend(b"\x00" * ((new_total_pages - old_total_pages) * 16))
+        elif new_total_pages < old_total_pages:
+            del tags[new_total_pages * 16:]
+        old_mv = memoryview(old_tags)
+        dirty = dirty_pages or set()
+        raw_key = key[:32] if len(key) == 48 else key
+        aes_alg = algorithms.AES(raw_key)
+        chunk_pages = 512
+        chunk_size = PAGE_SZ * chunk_pages
+        updated = 0
+        for suffix in ("-wal", "-shm"):
+            try:
+                os.remove(dst + suffix)
+            except OSError:
+                pass
+        with open(src, "rb") as fin, open(dst, "r+b") as fout:
+            pgno = 1
+            while True:
+                data = fin.read(chunk_size)
+                if not data:
+                    break
+                data_len = len(data)
+                page_count = (data_len + PAGE_SZ - 1) // PAGE_SZ
+                mv = memoryview(data)
+                for idx in range(page_count):
+                    cur_pgno = pgno + idx
+                    offset = idx * PAGE_SZ
+                    end_off = offset + PAGE_SZ
+                    tag_off = (cur_pgno - 1) * 16
+                    if end_off <= data_len:
+                        tag_mv = mv[offset + PAGE_SZ - 64:offset + PAGE_SZ - 48]
+                        if (
+                            cur_pgno > old_total_pages
+                            or cur_pgno in dirty
+                            or tag_mv != old_mv[tag_off:tag_off + 16]
+                        ):
+                            plain = _decrypt_page(
+                                key, data[offset:end_off], cur_pgno, aes_alg=aes_alg,
+                            )
+                            fout.seek((cur_pgno - 1) * PAGE_SZ)
+                            fout.write(plain)
+                            tags[tag_off:tag_off + 16] = tag_mv
+                            updated += 1
+                    else:
+                        page = data[offset:] + b"\x00" * (end_off - data_len)
+                        tag_bytes = page[PAGE_SZ - 64:PAGE_SZ - 48]
+                        if (
+                            cur_pgno > old_total_pages
+                            or cur_pgno in dirty
+                            or tag_bytes != old_mv[tag_off:tag_off + 16]
+                        ):
+                            plain = _decrypt_page(
+                                key, page, cur_pgno, aes_alg=aes_alg,
+                            )
+                            fout.seek((cur_pgno - 1) * PAGE_SZ)
+                            fout.write(plain)
+                            tags[tag_off:tag_off + 16] = tag_bytes
+                            updated += 1
+                pgno += page_count
+            expected_size = new_total_pages * PAGE_SZ
+            fout.seek(0, os.SEEK_END)
+            if fout.tell() != expected_size:
+                fout.truncate(expected_size)
+            fout.flush()
+        return tags, updated
 
     def _message_dbs(self) -> List[str]:
         """返回当前所有消息分片库。微信运行中可能新建分片（如 message_5.db），

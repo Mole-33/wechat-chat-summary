@@ -180,6 +180,8 @@ class GUIStateManager:
         self.startup_message = ""
         self._startup_restore_started = False
         self._startup_restore_thread: Optional[threading.Thread] = None
+        self._connecting = False
+        self._conn_generation = 0
         self._stop_monitor = threading.Event()
         self._stop_scheduler = threading.Event()
         self._monitor_thread: Optional[threading.Thread] = None
@@ -213,6 +215,7 @@ class GUIStateManager:
             "version": APP_VERSION,
             "wechat_running": self.reader.is_wechat_running(),
             "connected": self.reader.connected,
+            "connecting": bool(getattr(self, "_connecting", False)),
             "account": account,
             "is_monitoring": is_monitoring,
             "monitor_error": monitor_error,
@@ -352,6 +355,7 @@ class GUIStateManager:
             if self.should_exit:
                 return
             self.connect(account)
+            conn_gen = getattr(self, "_conn_generation", 0)
             available = {
                 item["id"]: {"id": item["id"], "name": item["name"]}
                 for item in self.groups.values()
@@ -362,17 +366,38 @@ class GUIStateManager:
                 raise RuntimeError("上次选择的群聊已不存在，请重新选择群聊")
             if restored != selected:
                 self.settings.set("selected_groups", restored)
-            if self.should_exit:
+            reader = getattr(self, "reader", None)
+            if (
+                self.should_exit
+                or getattr(self, "_conn_generation", 0) != conn_gen
+                or (reader is not None and not getattr(reader, "connected", True))
+            ):
                 return
+            self.startup_state = "starting_monitor"
+            self.startup_message = "已连接微信，正在初始化实时读取"
             result = self.start_monitoring()
+            if self.should_exit or getattr(self, "_conn_generation", 0) != conn_gen:
+                return
             self.startup_state = "monitoring"
             self.startup_message = result.get("message", "实时读取已自动开启")
         except Exception as exc:
+            if self.should_exit:
+                return
             self.startup_state = "error"
             self.startup_message = f"自动开启实时读取失败：{exc}"
 
     def connect(self, account: str) -> Dict[str, Any]:
+        if not str(account or "").strip():
+            raise ValueError("请选择微信账号")
         self.stop_monitoring()
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                self._conn_generation = getattr(self, "_conn_generation", 0) + 1
+                self._connecting = True
+        else:
+            self._conn_generation = getattr(self, "_conn_generation", 0) + 1
+            self._connecting = True
         try:
             with self._db_lock:
                 info = self.reader.connect(account)
@@ -385,28 +410,32 @@ class GUIStateManager:
         except Exception:
             with self._db_lock:
                 self.reader.close()
-            lock = getattr(self, "_lock", None)
             if lock is not None:
                 with lock:
                     self.account_info = {}
                     self.groups = {}
+                    self._connecting = False
             else:
                 self.account_info = {}
                 self.groups = {}
+                self._connecting = False
             raise
-        lock = getattr(self, "_lock", None)
         if lock is not None:
             with lock:
                 self.account_info = info
                 self.groups = {item["id"]: item for item in groups}
+                self._connecting = False
         else:
             self.account_info = info
             self.groups = {item["id"]: item for item in groups}
+            self._connecting = False
         self.settings.set("selected_account", account)
         return {"success": True, "account": info, "groups": groups}
 
     def disconnect(self) -> None:
         self.stop_monitoring()
+        with self._lock:
+            self._conn_generation = getattr(self, "_conn_generation", 0) + 1
         with self._db_lock:
             self.reader.close()
         with self._lock:
@@ -414,6 +443,7 @@ class GUIStateManager:
             self.groups = {}
             self.live_messages.clear()
             self.live_version = getattr(self, "live_version", 0) + 1
+            self.monitor_error = ""
 
     def select_groups(self, groups: List[Dict[str, str]]) -> None:
         clean = []
@@ -471,6 +501,8 @@ class GUIStateManager:
         if not selected:
             raise ValueError("请至少选择一个群聊")
         with self._db_lock:
+            if not self.reader.connected:
+                raise RuntimeError("请先连接微信账号")
             with self._lock:
                 if self.is_monitoring:
                     return {"success": True, "message": "实时读取已在运行"}
@@ -573,8 +605,12 @@ class GUIStateManager:
                 if callable(read_many):
                     try:
                         with self._db_lock:
+                            if event.is_set() or not getattr(self.reader, "connected", True):
+                                break
                             batches = read_many(active, watermarks)
                     except Exception as exc:
+                        if event.is_set():
+                            break
                         for group in active:
                             self._monitor_failed(group["id"], group["name"], exc)
                         continue
@@ -594,11 +630,15 @@ class GUIStateManager:
                     group_id, name = group["id"], group["name"]
                     try:
                         with self._db_lock:
+                            if event.is_set() or not getattr(self.reader, "connected", True):
+                                break
                             batch = self.reader.read_new(
                                 group_id, name, watermarks[group_id],
                             )
                         self._accept_monitor_batch(group_id, name, batch, event)
                     except Exception as exc:
+                        if event.is_set():
+                            break
                         self._monitor_failed(group_id, name, exc)
         finally:
             with self._lock:
@@ -612,13 +652,14 @@ class GUIStateManager:
         target = date.fromisoformat(day)
         start = datetime.combine(target, dt_time.min)
         end = datetime.combine(target, dt_time.max)
-        if self.reader.connected:
-            with self._db_lock:
+        summary = None
+        with self._db_lock:
+            if self.reader.connected:
                 messages = self.reader.read_range(group_id, group["name"], start, end)
-            summary = self.engine.compute_daily_summary(messages, group["name"], day)
-            self.storage.replace_daily_summary(group_id, summary)
-            messages.clear()
-        else:
+                summary = self.engine.compute_daily_summary(messages, group["name"], day)
+                self.storage.replace_daily_summary(group_id, summary)
+                messages.clear()
+        if summary is None:
             summary = self.storage.get_daily_summary(group_id, day)
         if summary is None:
             return {
@@ -989,13 +1030,16 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
 
     def _json(self, data: Any, status: int = 200):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self._send_security_headers()
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            LOGGER.debug("客户端已关闭连接（%s）", self.path)
 
     def _reject(self, message: str, status: int = 403) -> None:
         self._json({"success": False, "message": message}, status)
@@ -1064,6 +1108,9 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
         return parsed if isinstance(parsed, dict) else {}
 
     def _error(self, exc: Exception):
+        if isinstance(exc, (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)):
+            LOGGER.debug("客户端连接中断（%s）：%s", self.path, exc)
+            return
         if isinstance(exc, (ValueError, APIClientError)):
             LOGGER.warning("本地接口请求被拒绝（%s）：%s", self.path, exc)
             code = 400
