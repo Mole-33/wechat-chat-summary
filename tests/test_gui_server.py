@@ -2274,6 +2274,36 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
                 time.sleep(0.02)
         self.assertEqual(jc["status"], "cancelled")
 
+    def test_whale_girl_gallery_theme_and_static_assets(self):
+        for asset_path, expected_mime in (
+            ("/whale-girl-avatar.jpg", "image/jpeg"),
+            ("/whale-girl-chibi.jpg", "image/jpeg"),
+            ("/whale-girl-banner.jpg", "image/jpeg"),
+            ("/favicon.png", "image/png"),
+        ):
+            status, headers, body = self._raw_request("GET", asset_path)
+            self.assertEqual(status, 200, asset_path)
+            self.assertIn(expected_mime, headers.get("Content-Type", ""))
+            self.assertGreater(len(body), 1000, asset_path)
+
+        status, _, html_bytes = self._raw_request("GET", "/")
+        self.assertEqual(status, 200)
+        html_text = html_bytes.decode("utf-8")
+        for needle in (
+            'data-theme="light"',
+            'href="favicon.png"',
+            "whale-girl-avatar.jpg",
+            "whale-girl-chibi.jpg",
+            "whale-hero",
+            "hero-sections",
+        ):
+            self.assertIn(needle, html_text)
+
+        _, _, css_bytes = self._raw_request("GET", "/style.css")
+        css_text = css_bytes.decode("utf-8")
+        self.assertIn('url("whale-girl-banner.jpg")', css_text)
+        self.assertIn(".btn.hero-btn", css_text)
+
 
 if __name__ == "__main__":
     unittest.main()

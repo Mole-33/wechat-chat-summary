@@ -90,8 +90,10 @@ function applyTheme(theme) {
 function initTheme() {
   try {
     const saved = localStorage.getItem("ds_theme");
-    if (saved === "light") applyTheme("light");
-  } catch (_) {}
+    applyTheme(saved === "dark" ? "dark" : "light");
+  } catch (_) {
+    applyTheme("light");
+  }
 }
 
 function renderSafeValue(value) {
@@ -1584,7 +1586,7 @@ async function runSummary() {
   $("progressPercent").textContent = "0%";
   $("progressBar").style.width = "0%";
   setSummaryStatusBadge("queued", "准备中");
-  $("summaryResults").innerHTML = '<div class="empty-state whale-empty"><p><strong>小鲸鱼正在潜海提炼</strong> · 正在读取聊天记录并调用 AI 生成结构化总结…</p></div>';
+  $("summaryResults").innerHTML = '<div class="empty-state whale-empty"><p><strong>鲸鱼娘正在潜海提炼</strong> · 正在读取聊天记录并调用 AI 生成结构化总结…</p></div>';
   try {
     const templateId = $("summaryTemplate")?.value || "general";
     const customPrompt = ($("summaryCustomPrompt")?.value || "").trim();
@@ -2881,7 +2883,7 @@ function renderAskThread(loadingQuestion = "") {
     pending.className = "ask-turn";
     pending.innerHTML = `<div class="ask-q-bubble"><strong>Q：</strong>${escapeHtml(
       loadingQuestion
-    )}</div><div class="empty-state compact">小鲸鱼正在结合上下文检索相关聊天记录并整理回答…</div>`;
+    )}</div><div class="empty-state compact">鲸鱼娘正在结合上下文检索相关聊天记录并整理回答…</div>`;
     thread.appendChild(pending);
   }
   box.appendChild(thread);
