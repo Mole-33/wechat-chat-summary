@@ -79,7 +79,7 @@ class StatsEngine:
         hourly_dist: Dict[int, int] = {h: 0 for h in range(24)}
 
         for m in valid_messages:
-            nick = m.sender_nickname.strip() or "未知昵称"
+            nick = (m.sender_nickname or "").strip() or "未知昵称"
             sender_id = str(m.sender_id).strip() if m.sender_id is not None else ""
             member_key = f"id:{sender_id}" if sender_id else f"nickname:{nick}"
             info = member_dict[member_key]

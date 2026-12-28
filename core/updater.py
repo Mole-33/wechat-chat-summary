@@ -199,16 +199,19 @@ class UpdateManager:
         manifest = self.verify_manifest(self._get_json(manifest_url))
         latest_version = str(manifest.get("version") or "")
         available = _version_tuple(latest_version) > _version_tuple(APP_VERSION)
+        asset_info = manifest.get("asset")
         return {
             "available": available,
             "current_version": APP_VERSION,
             "latest_version": latest_version,
             "adapter_version": manifest.get("adapter_version", ""),
-            "asset": manifest.get("asset", {}),
+            "asset": asset_info if isinstance(asset_info, dict) else {},
             "message": "发现新版本" if available else "当前已是最新版本",
         }
 
     def stage(self, asset: Dict) -> Path:
+        if not isinstance(asset, dict):
+            raise ValueError("更新资源信息无效或不在受信任域名内")
         url = str(asset.get("url") or "").strip()
         expected = str(asset.get("sha256") or "").strip()
         name = Path(str(asset.get("name") or "update.zip")).name

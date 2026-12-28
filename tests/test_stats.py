@@ -446,6 +446,16 @@ class TestStatsAndPrivacy(unittest.TestCase):
         res2 = _call_and_parse(FailingRepairClient(True), "prompt", totals2, threading.Lock())
         self.assertEqual(res2["core_summary"], "原始可读中文总结内容，但不是JSON")
 
+    def test_empty_daily_brief_omits_top_zero_heading(self):
+        from core.models import GroupDailySummary
+        from core.reporter import ReportGenerator
+
+        brief = ReportGenerator(Path(self.tmp.name)).generate_text_brief(
+            GroupDailySummary(group_name="安静群", date_str="2026-09-17")
+        )
+        self.assertNotIn("TOP 0", brief)
+        self.assertIn("暂无群员发言记录", brief)
+
 
 if __name__ == "__main__":
     unittest.main()

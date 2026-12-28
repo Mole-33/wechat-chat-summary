@@ -63,16 +63,19 @@ class ReportGenerator:
             )
 
         lines.append("═" * 32)
-        lines.append(f"🏆 今日发言活跃榜 TOP {min(top_n, len(summary.member_stats))}：")
+        if not summary.member_stats:
+            lines.append("🏆 今日暂无群员发言记录")
+        else:
+            lines.append(f"🏆 今日发言活跃榜 TOP {min(top_n, len(summary.member_stats))}：")
 
-        medal_map = {1: "🥇", 2: "🥈", 3: "🥉"}
-        for stat in summary.member_stats[:top_n]:
-            rank_icon = medal_map.get(stat.rank, f" {stat.rank}.")
-            pct = f"{stat.ratio * 100:.1f}%"
-            lines.append(f"{rank_icon} {stat.nickname}：{stat.message_count} 条 ({pct})")
+            medal_map = {1: "🥇", 2: "🥈", 3: "🥉"}
+            for stat in summary.member_stats[:top_n]:
+                rank_icon = medal_map.get(stat.rank, f" {stat.rank}.")
+                pct = f"{stat.ratio * 100:.1f}%"
+                lines.append(f"{rank_icon} {stat.nickname}：{stat.message_count} 条 ({pct})")
 
-        if len(summary.member_stats) > top_n:
-            lines.append(f"... 还有 {len(summary.member_stats) - top_n} 位群友参与了互动")
+            if len(summary.member_stats) > top_n:
+                lines.append(f"... 还有 {len(summary.member_stats) - top_n} 位群友参与了互动")
 
         lines.append("═" * 32)
         lines.append("祝大家交流愉快，期待明天的精彩话题！✨")

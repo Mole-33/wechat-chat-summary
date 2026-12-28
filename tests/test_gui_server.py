@@ -917,6 +917,15 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertEqual(len(self.manager.live_messages), 1)
         self.assertFalse(self.manager.live_messages[0]["is_self"])
 
+    def test_sanitize_filename_part_strips_control_characters(self):
+        from gui.server import _sanitize_filename_part
+
+        cleaned = _sanitize_filename_part("群\x00\x07\x1f名/测试")
+        self.assertNotIn("\x00", cleaned)
+        self.assertNotIn("\x07", cleaned)
+        self.assertNotIn("/", cleaned)
+        self.assertEqual(cleaned, "群_名_测试")
+
 
 if __name__ == "__main__":
     unittest.main()

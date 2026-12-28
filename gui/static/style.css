@@ -503,6 +503,7 @@ select.form-control{cursor:pointer}
   color:var(--ds-blue-bright);
 }
 .summary-content h4:first-child{margin-top:0}
+.summary-content h4.section-row{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .summary-content p{margin:6px 0;color:var(--text-soft)}
 .summary-content ul{margin:6px 0;padding-left:18px}
 .summary-content li{margin:8px 0;color:var(--text)}

@@ -206,6 +206,20 @@ class SettingsStore:
                 except (OSError, json.JSONDecodeError) as exc:
                     LOGGER.warning("读取设置文件失败，将使用默认配置：%s", exc)
             self._settings.setdefault("providers", [])
+            if not isinstance(self._settings.get("providers"), list):
+                self._settings["providers"] = []
+            else:
+                self._settings["providers"] = [
+                    item for item in self._settings["providers"] if isinstance(item, dict)
+                ]
+            if not isinstance(self._settings.get("selected_groups"), list):
+                self._settings["selected_groups"] = []
+            else:
+                self._settings["selected_groups"] = [
+                    item for item in self._settings["selected_groups"] if isinstance(item, dict)
+                ]
+            if not isinstance(self._settings.get("first_backfill"), dict):
+                self._settings["first_backfill"] = {}
 
             self._secrets = {}
             self._secrets_load_failed = False

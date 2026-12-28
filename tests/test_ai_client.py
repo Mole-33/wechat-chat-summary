@@ -489,6 +489,22 @@ class TestCompatibleAIClient(unittest.TestCase):
             with self.assertRaisesRegex(APIClientError, "格式异常"):
                 client.chat("system", "user")
 
+    def test_settings_store_tolerates_corrupted_collection_types(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "settings.json").write_text(
+                json.dumps({
+                    "providers": "invalid",
+                    "selected_groups": 123,
+                    "first_backfill": ["not-a-dict"],
+                }),
+                encoding="utf-8",
+            )
+            store = SettingsStore(root / "settings.json", root / "secrets.bin")
+            self.assertEqual(store.list_providers(), [])
+            self.assertEqual(store.get("selected_groups"), [])
+            self.assertEqual(store.get("first_backfill"), {})
+
 
 if __name__ == "__main__":
     unittest.main()

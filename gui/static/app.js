@@ -226,7 +226,9 @@ async function loadAccounts() {
       select.add(new Option(`${a.wxid} · ${new Date(a.last_activity * 1000).toLocaleString()}`, a.account))
     );
     const saved = state.settings.selected_account;
-    if (saved) select.value = saved;
+    if (saved && [...select.options].some((o) => o.value === saved)) {
+      select.value = saved;
+    }
   } catch (e) {
     toast(e.message, "error");
   } finally {
@@ -1270,6 +1272,10 @@ function renderSummaryResults(job) {
     const chunkText = Number(s.chunk_count) > 1 ? ` · 分 ${fmt(s.chunk_count)} 段` : "";
     const elapsedText =
       typeof s.elapsed_seconds === "number" && s.elapsed_seconds > 0 ? ` · 耗时 ${s.elapsed_seconds}s` : "";
+    const actionItems = Array.isArray(s.action_items) ? s.action_items : [];
+    const copyTodosBtn = actionItems.length
+      ? '<button type="button" class="btn btn-tonal btn-xs copy-todos-btn">复制待办</button>'
+      : "";
     const card = document.createElement("article");
     card.className = "summary-card";
     card.innerHTML = `<header><div><h3>${escapeHtml(s.group_name)}</h3><p>${escapeHtml(s.start)} 至 ${escapeHtml(
@@ -1280,13 +1286,13 @@ function renderSummaryResults(job) {
       job.id
     )}&group_id=${encodeURIComponent(gid)}&format=html">HTML</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
-    )}&group_id=${encodeURIComponent(gid)}&format=txt">文本</a></div></header><div class="summary-content"><h4>核心摘要</h4><p class="summary-hero">${escapeHtml(
+    )}&group_id=${encodeURIComponent(gid)}&format=txt">文本</a><button type="button" class="btn btn-secondary btn-xs toggle-summary-card" aria-expanded="true">收起</button></div></header><div class="summary-content"><h4>核心摘要</h4><p class="summary-hero">${escapeHtml(
       s.core_summary || "暂无"
     )}</p><h4>主要话题</h4>${listHtml(
       s.topics,
       (x) => `<strong>${escapeHtml(x.title || "话题")}</strong>：${escapeHtml(x.summary || "")}`
-    )}<h4>关键结论</h4>${listHtml(s.decisions, (x) => escapeHtml(x.text || ""))}<h4>待办事项</h4>${listHtml(
-      s.action_items,
+    )}<h4>关键结论</h4>${listHtml(s.decisions, (x) => escapeHtml(x.text || ""))}<h4 class="section-row"><span>待办事项</span>${copyTodosBtn}</h4>${listHtml(
+      actionItems,
       (x) =>
         `${escapeHtml(x.task || "")}<span class="meta-pill">负责人：${escapeHtml(x.owner || "未明确")}</span><span class="meta-pill">截止：${escapeHtml(
           x.deadline || "未明确"
@@ -1309,6 +1315,34 @@ function renderSummaryResults(job) {
         toast(err.message || "复制失败", "error");
       }
     };
+    const toggleBtn = card.querySelector(".toggle-summary-card");
+    const contentEl = card.querySelector(".summary-content");
+    if (toggleBtn && contentEl) {
+      toggleBtn.onclick = () => {
+        const collapsed = contentEl.classList.toggle("hidden");
+        toggleBtn.textContent = collapsed ? "展开" : "收起";
+        toggleBtn.setAttribute("aria-expanded", String(!collapsed));
+      };
+    }
+    const todosBtn = card.querySelector(".copy-todos-btn");
+    if (todosBtn) {
+      todosBtn.onclick = async () => {
+        const checklist = actionItems
+          .map((x) => {
+            if (x && typeof x === "object") {
+              return `- [ ] ${x.task || ""}（负责人：${x.owner || "未明确"}；截止：${x.deadline || "未明确"}）`;
+            }
+            return `- [ ] ${String(x || "")}`;
+          })
+          .join("\n");
+        try {
+          await copyText(`【${s.group_name || "群聊"}】待办事项\n${checklist}`);
+          toast(`已复制 ${actionItems.length} 条待办清单`, "success");
+        } catch (err) {
+          toast(err.message || "复制失败", "error");
+        }
+      };
+    }
     box.appendChild(card);
   });
   Object.entries(job.errors || {}).forEach(([gid, msg]) => {

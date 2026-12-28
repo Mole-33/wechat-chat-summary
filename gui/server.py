@@ -77,7 +77,7 @@ def _parse_datetime(value: str, field: str) -> datetime:
 
 
 def _sanitize_filename_part(value: str, fallback: str = "群聊") -> str:
-    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", str(value or "").strip())
+    cleaned = re.sub(r'[\x00-\x1f\\/:*?"<>|]+', "_", str(value or "").strip())
     cleaned = cleaned.strip(" ._")
     return cleaned[:48] or fallback
 
@@ -1376,10 +1376,14 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 return self._json({"success": True, "path": str(path_out)})
             if path == "/api/report/open-folder":
                 REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+                if not hasattr(os, "startfile"):
+                    raise ValueError("当前系统不支持自动打开目录")
                 os.startfile(REPORTS_DIR.resolve())
                 return self._json({"success": True})
             if path == "/api/logs/open-folder":
                 LOGS_DIR.mkdir(parents=True, exist_ok=True)
+                if not hasattr(os, "startfile"):
+                    raise ValueError("当前系统不支持自动打开目录")
                 os.startfile(LOGS_DIR.resolve())
                 return self._json({"success": True})
             if path == "/api/shutdown":
