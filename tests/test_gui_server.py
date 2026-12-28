@@ -1681,6 +1681,14 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         for needle in ("discoverLocalLLMs", "saveMcpSettings", "copyMcpConfig", "togglePrivateChats"):
             self.assertIn(needle, js_text)
 
+        # 6. Clear live messages endpoint works cleanly.
+        self.manager.live_messages = [{"time": "10:00:00", "sender": "张三", "content": "hi", "group": "研发群"}]
+        st_clr, _, _ = self._raw_request("POST", "/api/messages/live/clear", body=b"{}", headers=auth)
+        self.assertEqual(st_clr, 200)
+        self.assertEqual(self.manager.live_messages, [])
+        self.assertIn('id="btnClearLive"', html_text)
+        self.assertIn("loadCheckedTodoSet", js_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -161,8 +161,29 @@ def discover_local_llms(timeout: float = 1.2) -> List[Dict[str, Any]]:
                 for m in (raw_models if isinstance(raw_models, list) else [])
                 if isinstance(m, dict) and str(m.get("id") or "").strip()
             ]
+            if not models and ":11434/" in base_url:
+                raise ValueError("fallback to ollama /api/tags")
             return {"name": name, "base_url": base_url, "models": models[:50]}
         except Exception:
+            if ":11434/" in base_url:
+                try:
+                    tag_req = urllib.request.Request(
+                        "http://127.0.0.1:11434/api/tags",
+                        method="GET",
+                        headers={"Accept": "application/json", "User-Agent": f"WeChatAISummary/{APP_VERSION}"},
+                    )
+                    with opener.open(tag_req, timeout=timeout) as resp:
+                        raw = resp.read(262_144).decode("utf-8", errors="replace")
+                    parsed = json.loads(raw)
+                    raw_models = parsed.get("models") if isinstance(parsed, dict) else []
+                    models = [
+                        str(m.get("name")).strip()
+                        for m in (raw_models if isinstance(raw_models, list) else [])
+                        if isinstance(m, dict) and str(m.get("name") or "").strip()
+                    ]
+                    return {"name": name, "base_url": base_url, "models": models[:50]}
+                except Exception:
+                    return None
             return None
 
     found: List[Dict[str, Any]] = []
@@ -2269,6 +2290,11 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 return self._json(manager.start_monitoring())
             if path == "/api/monitor/stop":
                 return self._json(manager.stop_monitoring())
+            if path == "/api/messages/live/clear":
+                with manager._lock:
+                    manager.live_messages.clear()
+                    manager.live_version = getattr(manager, "live_version", 0) + 1
+                return self._json({"success": True})
             if path == "/api/providers/save":
                 provider = manager.settings.upsert_provider(payload)
                 if not manager.settings.get("active_provider_id"):

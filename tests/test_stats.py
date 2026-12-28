@@ -810,6 +810,43 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertEqual(res["latest_version"], "v9.9.0")
         self.assertIn("github.com", res["release_url"])
 
+    def test_deterministic_link_file_harvest_and_secret_pii_redaction(self):
+        import json
+        from core.summarizer import redact_sensitive_text, summarize_messages
+
+        masked = redact_sensitive_text(
+            "密钥 sk-proj-1234567890abcdef1234567890 与 ghp_abcdefghijklmnopqrstuv123456，卡号 6222021234567890123"
+        )
+        self.assertNotIn("sk-proj-1234567890abcdef1234567890", masked)
+        self.assertNotIn("ghp_abcdefghijklmnopqrstuv123456", masked)
+        self.assertNotIn("6222021234567890123", masked)
+        self.assertIn("[已脱敏密钥]", masked)
+
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", "看下仓库 https://github.com/Mole-33/wechat-chat-summary。", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 1), "研发群", "李四", "[文件] 发布清单.xlsx (128 KB)", sender_id="u2", msg_type="file"),
+        ]
+
+        class EmptyLinksClient:
+            profile = {}
+
+            def chat(self, _s, _u):
+                return {
+                    "content": json.dumps({"core_summary": "同步了仓库和发布清单。", "links_files": []}, ensure_ascii=False),
+                    "usage": {"total_tokens": 30},
+                }
+
+        res = summarize_messages(
+            EmptyLinksClient(),
+            "研发群",
+            datetime(2026, 9, 17, 9, 0),
+            datetime(2026, 9, 17, 12, 0),
+            msgs,
+        )
+        vals = [item["value"] for item in res["links_files"]]
+        self.assertIn("https://github.com/Mole-33/wechat-chat-summary", vals)
+        self.assertIn("发布清单.xlsx (128 KB)", vals)
+
 
 if __name__ == "__main__":
     unittest.main()

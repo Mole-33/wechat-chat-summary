@@ -29,6 +29,11 @@ _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.S | re.I)
 _CN_MOBILE_RE = re.compile(r"(?<!\d)(1[3-9]\d)\d{4}(\d{4})(?!\d)")
 _EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
 _ID_CARD_RE = re.compile(r"(?<!\d)(\d{4})\d{10,13}(\d{3}[\dXx])(?!\d)")
+_SECRET_TOKEN_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b")
+_BANK_CARD_RE = re.compile(r"(?<!\d)(\d{4})\d{8,11}(\d{4})(?!\d)")
+_URL_EXTRACT_RE = re.compile(r"https?://[^\s<>\"'\]）】》]+", re.I)
+_RICH_FILE_RE = re.compile(r"^\[文件\]\s+(.+)$")
+_RICH_LINK_RE = re.compile(r"^\[链接\]\s+(.+?)\s+\((https?://[^)\s]+)\)$", re.I)
 _ASK_TOKEN_RE = re.compile(r"[A-Za-z0-9_.\-]{2,}|[\u4e00-\u9fff]{2,}")
 
 
@@ -133,10 +138,12 @@ def estimate_tokens(text: str) -> int:
 
 
 def redact_sensitive_text(text: str) -> str:
-    """Mask mobile numbers, emails, and long ID/card digits before sending text to cloud AI."""
+    """Mask API keys, mobile numbers, emails, ID cards, and bank card digits before cloud AI calls."""
     if not text:
         return ""
-    masked = _ID_CARD_RE.sub(r"\1**********\2", text)
+    masked = _SECRET_TOKEN_RE.sub("[已脱敏密钥]", text)
+    masked = _ID_CARD_RE.sub(r"\1**********\2", masked)
+    masked = _BANK_CARD_RE.sub(r"\1********\2", masked)
     masked = _CN_MOBILE_RE.sub(r"\1****\2", masked)
     masked = _EMAIL_RE.sub(r"\1***\2", masked)
     return masked
@@ -608,6 +615,53 @@ def _extract_direct_self_mentions(
     return hits
 
 
+def _extract_deterministic_links_files(
+    messages: List[ChatMessage], *, redact_pii: bool = False, limit: int = 30,
+) -> List[Dict[str, str]]:
+    """Deterministically harvest shared URLs and files so multi-chunk LLM merges never drop them."""
+    found: List[Dict[str, str]] = []
+    seen_keys: set = set()
+    for msg in messages:
+        raw = str(msg.content or "").strip()
+        if not raw:
+            continue
+        ts_str = f"{msg.timestamp:%Y-%m-%d %H:%M:%S}"
+        sender = str(msg.sender_nickname or "群友")
+        m_file = _RICH_FILE_RE.match(raw)
+        if m_file:
+            fname = m_file.group(1).strip()
+            key = f"file:{fname.casefold()}"
+            if fname and key not in seen_keys:
+                seen_keys.add(key)
+                found.append({"type": "文件", "value": fname, "sender": sender, "time": ts_str})
+                if len(found) >= limit:
+                    break
+            continue
+        m_link = _RICH_LINK_RE.match(raw)
+        if m_link:
+            url = m_link.group(2).strip().rstrip(".,;!?，。；！？")
+            key = f"url:{url.casefold()}"
+            if url and key not in seen_keys:
+                seen_keys.add(key)
+                found.append({"type": "链接", "value": url, "sender": sender, "time": ts_str})
+                if len(found) >= limit:
+                    break
+            continue
+        for u_match in _URL_EXTRACT_RE.finditer(raw):
+            url = u_match.group(0).strip().rstrip(".,;!?，。；！？)")
+            if redact_pii:
+                url = redact_sensitive_text(url)
+            key = f"url:{url.casefold()}"
+            if len(url) >= 10 and key not in seen_keys:
+                seen_keys.add(key)
+                found.append({"type": "链接", "value": url, "sender": sender, "time": ts_str})
+                if len(found) >= limit:
+                    break
+        if len(found) >= limit:
+            break
+    return found
+
+
 _PASTE_BRACKET_RE = re.compile(
     r"^\[(?:(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s+)?(\d{1,2}:\d{2}(?::\d{2})?)\]\s*([^:：\n]{1,40})[:：]\s*(.*)$"
 )
@@ -915,6 +969,22 @@ def summarize_messages(
                 existing_about.append(hit)
                 existing_blob += " " + ev_quote
             result["about_me"] = existing_about[:16]
+    det_resources = _extract_deterministic_links_files(non_empty, redact_pii=bool(redact_pii))
+    if det_resources:
+        existing_links = list(result.get("links_files") or [])
+        existing_vals = {
+            str(item.get("value") or "").strip().casefold()
+            for item in existing_links
+            if isinstance(item, dict)
+        }
+        existing_blob = " ".join(existing_vals)
+        for res_item in det_resources:
+            val_low = res_item["value"].casefold()
+            if val_low in existing_vals or val_low in existing_blob:
+                continue
+            existing_links.append(res_item)
+            existing_vals.add(val_low)
+        result["links_files"] = existing_links[:30]
     result["group_name"] = group_name
     result["start"] = start.isoformat(sep=" ", timespec="seconds")
     result["end"] = end.isoformat(sep=" ", timespec="seconds")

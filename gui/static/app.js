@@ -15,6 +15,7 @@ const state = {
   liveMessages: [],
   liveAlertsOnly: false,
   currentJob: null,
+  checkedTodos: {},
   lastStats: null,
   lastStatsBrief: "",
   statsSeq: 0,
@@ -1654,6 +1655,34 @@ function listHtml(items, format) {
     .join("")}</ul>`;
 }
 
+function todoStorageKey(jobId, gid) {
+  return `wx_todos:${jobId}:${gid}`;
+}
+
+function loadCheckedTodoSet(jobId, gid) {
+  const key = todoStorageKey(jobId, gid);
+  if (state.checkedTodos[key]) return state.checkedTodos[key];
+  let arr = [];
+  try {
+    const raw = sessionStorage.getItem(key);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) arr = parsed.filter((n) => Number.isInteger(n));
+    }
+  } catch (_) {}
+  const set = new Set(arr);
+  state.checkedTodos[key] = set;
+  return set;
+}
+
+function saveCheckedTodoSet(jobId, gid, set) {
+  const key = todoStorageKey(jobId, gid);
+  state.checkedTodos[key] = set;
+  try {
+    sessionStorage.setItem(key, JSON.stringify([...set]));
+  } catch (_) {}
+}
+
 function renderSummaryResults(job) {
   state.currentJob = job;
   const box = $("summaryResults");
@@ -1903,6 +1932,7 @@ function renderSummaryResults(job) {
       };
     }
     const todosBtn = card.querySelector(".copy-todos-btn");
+    const checkedSet = loadCheckedTodoSet(job.id, gid);
     const updateTodoBtnLabel = () => {
       if (!todosBtn) return;
       const allItems = [...card.querySelectorAll(".todo-item")];
@@ -1913,11 +1943,23 @@ function renderSummaryResults(job) {
           : `复制未完成待办 (${remaining}/${allItems.length})`;
     };
     card.querySelectorAll(".todo-check").forEach((cb) => {
+      const idx = Number(cb.dataset.idx);
+      if (checkedSet.has(idx)) {
+        cb.checked = true;
+        cb.closest(".todo-item")?.classList.add("is-done");
+      }
       cb.onchange = () => {
+        if (cb.checked) {
+          checkedSet.add(idx);
+        } else {
+          checkedSet.delete(idx);
+        }
+        saveCheckedTodoSet(job.id, gid, checkedSet);
         cb.closest(".todo-item")?.classList.toggle("is-done", cb.checked);
         updateTodoBtnLabel();
       };
     });
+    updateTodoBtnLabel();
     if (todosBtn) {
       todosBtn.onclick = async () => {
         const unchecked = [...card.querySelectorAll(".todo-item")]
@@ -3049,6 +3091,18 @@ function bind() {
       renderLiveFeed();
     };
   }
+  if ($("btnClearLive")) {
+    $("btnClearLive").onclick = async () => {
+      try {
+        await api("/api/messages/live/clear", { method: "POST", body: "{}" });
+      } catch (_) {}
+      state.liveMessages = [];
+      state.liveVersion = -1;
+      $("liveCount").textContent = "0";
+      renderLiveFeed();
+      toast("已清空实时消息列表", "success");
+    };
+  }
   if ($("btnSaveWatchKeywords")) $("btnSaveWatchKeywords").onclick = saveWatchKeywords;
   if ($("watchKeywordsInput")) {
     $("watchKeywordsInput").addEventListener("keydown", (e) => {
@@ -3108,7 +3162,7 @@ function bind() {
     });
   }
   if ($("settingsForm")) $("settingsForm").addEventListener("submit", (e) => e.preventDefault());
-  ["summaryStart", "summaryEnd", "summaryProvider"].forEach((id) => {
+  ["summaryStart", "summaryEnd", "summaryProvider", "summaryKeyword", "summaryCustomPrompt"].forEach((id) => {
     const el = $(id);
     if (el) {
       el.addEventListener("keydown", (e) => {
@@ -3118,6 +3172,13 @@ function bind() {
       });
     }
   });
+  if ($("pasteTextInput")) {
+    $("pasteTextInput").addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !$("btnSummarizePaste")?.disabled) {
+        summarizePastedText();
+      }
+    });
+  }
   $("providerProfile").onchange = (e) => loadProviderForm(e.target.value);
   $("providerKind").onchange = applyProviderDefault;
   $("providerModelList").onchange = (e) => {
