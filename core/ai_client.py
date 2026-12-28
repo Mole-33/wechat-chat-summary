@@ -32,7 +32,7 @@ TRANSIENT_HTTP_CODES = {429, 502, 503, 504}
 REDIRECT_HTTP_CODES = {301, 302, 303, 307, 308}
 MAX_RETRY_AFTER_SECONDS = 30.0
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
-_REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "deepseek-reasoner")
+_REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5", "deepseek-reasoner")
 _TRANSIENT_STREAM_ERRORS = (
     http.client.RemoteDisconnected,
     http.client.IncompleteRead,
@@ -411,6 +411,16 @@ class CompatibleAIClient:
             ):
                 fallback_body = dict(body)
                 fallback_body.pop("response_format", None)
+                payload = self._request(
+                    "POST", url, fallback_body, timeout=timeout, max_attempts=max_attempts, cancel_event=cancel_event,
+                )
+            elif (
+                "temperature" in body
+                and "http 400" in msg
+                and "temperature" in msg
+            ):
+                fallback_body = dict(body)
+                fallback_body.pop("temperature", None)
                 payload = self._request(
                     "POST", url, fallback_body, timeout=timeout, max_attempts=max_attempts, cancel_event=cancel_event,
                 )

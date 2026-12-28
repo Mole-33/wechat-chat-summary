@@ -194,7 +194,25 @@ class UpdateManager:
         release = self._get_json(RELEASE_API)
         manifest_asset = next((a for a in release.get("assets", []) if a.get("name") == "update-manifest.json"), None)
         if not manifest_asset:
-            return {"available": False, "message": "最新 Release 未提供签名更新清单"}
+            tag_name = str(release.get("tag_name") or "").strip()
+            html_url = str(release.get("html_url") or "").strip()
+            safe_url = html_url if _is_allowed_update_url(html_url) else f"https://github.com/{GITHUB_REPOSITORY}/releases"
+            if not tag_name:
+                return {"available": False, "message": "最新 Release 未提供签名更新清单"}
+            available = _version_tuple(tag_name) > _version_tuple(APP_VERSION)
+            return {
+                "available": available,
+                "signed": False,
+                "current_version": APP_VERSION,
+                "latest_version": tag_name,
+                "release_url": safe_url,
+                "asset": {},
+                "message": (
+                    f"发现新版本 {tag_name}，可前往 GitHub Release 下载最新 EXE / ZIP"
+                    if available
+                    else f"当前已是最新版本（v{APP_VERSION}）"
+                ),
+            }
         manifest_url = str(manifest_asset.get("browser_download_url") or "")
         manifest = self.verify_manifest(self._get_json(manifest_url))
         latest_version = str(manifest.get("version") or "")
@@ -202,6 +220,7 @@ class UpdateManager:
         asset_info = manifest.get("asset")
         return {
             "available": available,
+            "signed": True,
             "current_version": APP_VERSION,
             "latest_version": latest_version,
             "adapter_version": manifest.get("adapter_version", ""),

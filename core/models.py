@@ -28,9 +28,14 @@ class ChatMessage:
 
     @property
     def word_count(self) -> int:
-        if self.msg_type != "text":
-            return 0
-        return len((self.content or "").strip())
+        if self.msg_type == "text":
+            return len((self.content or "").strip())
+        if self.msg_type == "quote":
+            body = (self.content or "").strip()
+            idx = body.find(" [引用 ")
+            own = body[:idx].strip() if idx > 0 else body
+            return len(own)
+        return 0
 
 
 @dataclass

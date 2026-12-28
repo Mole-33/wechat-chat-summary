@@ -3144,6 +3144,12 @@ function bind() {
     try {
       const check = await api("/api/update/check", { method: "POST", body: "{}" });
       if (!check.available) return toast(check.message, "success");
+      if (check.signed === false && check.release_url) {
+        if (confirm(`发现新版本 ${check.latest_version}，是否前往 GitHub Release 页面下载最新 EXE / ZIP？`)) {
+          window.open(check.release_url, "_blank", "noopener,noreferrer");
+        }
+        return;
+      }
       if (confirm(`发现 ${check.latest_version}，是否下载已签名更新包？`)) {
         btn.textContent = "正在下载验证…";
         const staged = await api("/api/update/stage", { method: "POST", body: "{}" });

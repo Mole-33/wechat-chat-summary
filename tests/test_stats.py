@@ -785,6 +785,31 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertIn("高效协作", html_doc)
         self.assertIn("与我相关", html_doc)
 
+    def test_quoted_reply_word_count_and_unsigned_release_check_fallback(self):
+        from unittest.mock import patch
+        from core.updater import UpdateManager
+
+        q_msg = ChatMessage(
+            datetime(2026, 9, 17, 10, 0),
+            "研发群",
+            "张三",
+            "同意今晚发版 [引用 李四: 很长很长的被引用原文不应计入回复者字数]",
+            msg_type="quote",
+        )
+        self.assertEqual(q_msg.word_count, len("同意今晚发版"))
+
+        mgr = UpdateManager()
+        with patch.object(mgr, "_get_json", return_value={
+            "tag_name": "v9.9.0",
+            "html_url": "https://github.com/Mole-33/wechat-chat-summary/releases/tag/v9.9.0",
+            "assets": [],
+        }):
+            res = mgr.check()
+        self.assertTrue(res["available"])
+        self.assertFalse(res["signed"])
+        self.assertEqual(res["latest_version"], "v9.9.0")
+        self.assertIn("github.com", res["release_url"])
+
 
 if __name__ == "__main__":
     unittest.main()
