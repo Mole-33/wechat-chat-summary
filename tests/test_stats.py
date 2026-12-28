@@ -627,6 +627,76 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertEqual(qa["evidence"][0]["sender"], "王五")
         self.assertNotIn("13900001234", seen_user_prompts[-1])
 
+    def test_combine_group_summaries_merges_multi_group_briefings(self):
+        import json
+        from core.summarizer import combine_group_summaries, summary_to_wechat_text
+
+        summaries = [
+            {
+                "group_name": "研发群",
+                "start": "2026-09-17 09:00:00",
+                "end": "2026-09-17 18:00:00",
+                "message_count": 25,
+                "core_summary": "完成 v1.5 Webhook 联调。",
+                "topics": [{"title": "Webhook联调", "summary": "飞书和钉钉测试通过"}],
+                "decisions": [],
+                "action_items": [{"task": "发布 v1.5", "owner": "张三", "deadline": "今晚"}],
+                "highlights": [],
+                "links_files": [],
+                "open_questions": [],
+                "active_members": [],
+            },
+            {
+                "group_name": "运营群",
+                "start": "2026-09-17 10:00:00",
+                "end": "2026-09-17 19:30:00",
+                "message_count": 18,
+                "core_summary": "准备新版本发布公告。",
+                "topics": [{"title": "公告准备", "summary": "确认海报文案"}],
+                "decisions": [],
+                "action_items": [{"task": "推送更新日志", "owner": "李四", "deadline": "明早"}],
+                "highlights": [],
+                "links_files": [],
+                "open_questions": [],
+                "active_members": [],
+            },
+        ]
+
+        with self.assertRaisesRegex(ValueError, "至少需要 2 个群聊总结"):
+            combine_group_summaries(object(), summaries[:1])
+
+        class CombineClient:
+            def chat(self, system, user):
+                self.last_system = system
+                self.last_user = user
+                return {
+                    "content": json.dumps({
+                        "core_summary": "【研发群】已完成联调，【运营群】已备好公告，准备统一发版。",
+                        "topics": [{"title": "【研发群/运营群】v1.5 发版协同", "summary": "联调完成并同步公告"}],
+                        "decisions": [],
+                        "action_items": [
+                            {"task": "【研发群】发布 v1.5", "owner": "张三", "deadline": "今晚"},
+                            {"task": "【运营群】推送更新日志", "owner": "李四", "deadline": "明早"},
+                        ],
+                        "highlights": [],
+                        "links_files": [],
+                        "open_questions": [],
+                        "active_members": [],
+                    }, ensure_ascii=False),
+                    "usage": {"total_tokens": 180},
+                }
+
+        client = CombineClient()
+        combined = combine_group_summaries(client, summaries, custom_prompt="优先突出上线阻塞项")
+        self.assertTrue(combined["is_combined"])
+        self.assertEqual(combined["group_name"], "跨群联合总览（2个群）")
+        self.assertEqual(combined["source_groups"], ["研发群", "运营群"])
+        self.assertEqual(combined["message_count"], 43)
+        self.assertEqual(combined["start"], "2026-09-17 09:00:00")
+        self.assertEqual(combined["end"], "2026-09-17 19:30:00")
+        self.assertIn("优先突出上线阻塞项", client.last_system)
+        self.assertIn("跨群联合总览", summary_to_wechat_text(combined))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,307 @@
+"""Multi-platform Webhook push client (WeCom, DingTalk, Feishu, Generic JSON)."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import ipaddress
+import json
+import logging
+import ssl
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from typing import Any, Callable, Dict, Optional
+
+from config import APP_NAME, APP_VERSION
+from core.ai_client import _build_proxy_url
+
+
+LOGGER = logging.getLogger("wechat_ai_summary")
+
+WEBHOOK_KINDS = {
+    "wecom": "企业微信机器人",
+    "dingtalk": "钉钉群机器人",
+    "feishu": "飞书群机器人",
+    "generic": "通用 JSON Webhook",
+}
+DEFAULT_WEBHOOK_TIMEOUT = 15
+_MAX_WECOM_BYTES = 3900
+_MAX_BODY_CHARS = 3800
+
+
+class WebhookError(RuntimeError):
+    """Raised when webhook URL validation or delivery fails."""
+
+
+def _is_loopback_host(hostname: str) -> bool:
+    host = str(hostname or "").strip().lower()
+    if host in {"localhost", "localhost.localdomain"}:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_webhook_url(url: str) -> str:
+    """Validate and normalize a webhook URL (HTTPS required except localhost/loopback)."""
+    raw = str(url or "").strip()
+    if not raw:
+        raise WebhookError("Webhook 地址不能为空")
+    parsed = urllib.parse.urlsplit(raw)
+    scheme = (parsed.scheme or "").lower()
+    hostname = parsed.hostname or ""
+    if scheme not in {"http", "https"} or not hostname:
+        raise WebhookError("Webhook 地址必须是以 https:// 开头的有效网址")
+    if scheme == "http" and not _is_loopback_host(hostname):
+        raise WebhookError("为保护推送安全，远程 Webhook 必须使用 https://（仅本机 127.0.0.1/localhost 允许 http://）")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise WebhookError("Webhook 端口号无效") from None
+    if port is not None and not 1 <= port <= 65535:
+        raise WebhookError("Webhook 端口号超出范围")
+    return raw
+
+
+def mask_webhook_url(url: str) -> str:
+    """Return a privacy-safe masked preview hiding query tokens and secret path segments."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return ""
+    host = parsed.netloc
+    segments = [seg for seg in (parsed.path or "").split("/") if seg]
+    if len(segments) >= 2:
+        last = segments[-1]
+        masked_last = (last[:4] + "…" + last[-4:]) if len(last) > 10 else "***"
+        path_preview = "/" + "/".join(segments[:-1] + [masked_last])
+    elif segments:
+        seg = segments[0]
+        path_preview = "/" + ((seg[:4] + "…") if len(seg) > 8 else seg)
+    else:
+        path_preview = ""
+    suffix = "?…" if parsed.query else ""
+    return f"{parsed.scheme}://{host}{path_preview}{suffix}"
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    encoded = str(text or "").encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return str(text or "")
+    suffix = "\n…（内容过长已截断）"
+    budget = max(32, max_bytes - len(suffix.encode("utf-8")))
+    cut = encoded[:budget].decode("utf-8", errors="ignore").rstrip()
+    return cut + suffix
+
+
+def _truncate_chars(text: str, max_chars: int) -> str:
+    raw = str(text or "")
+    if len(raw) <= max_chars:
+        return raw
+    suffix = "\n…（内容过长已截断）"
+    return raw[: max(32, max_chars - len(suffix))].rstrip() + suffix
+
+
+def _dingtalk_signed_url(url: str, secret: str, *, timestamp_ms: Optional[int] = None) -> str:
+    """Append DingTalk HMAC-SHA256 timestamp and sign parameters when secret is configured."""
+    clean_secret = str(secret or "").strip()
+    if not clean_secret:
+        return url
+    ts = str(int(timestamp_ms if timestamp_ms is not None else time.time() * 1000))
+    string_to_sign = f"{ts}\n{clean_secret}".encode("utf-8")
+    digest = hmac.new(clean_secret.encode("utf-8"), string_to_sign, hashlib.sha256).digest()
+    sign = urllib.parse.quote_plus(base64.b64encode(digest).decode("utf-8"))
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}timestamp={ts}&sign={sign}"
+
+
+def _feishu_sign(secret: str, timestamp_sec: int) -> str:
+    """Compute Feishu custom-bot HMAC-SHA256 signature."""
+    string_to_sign = f"{timestamp_sec}\n{secret}".encode("utf-8")
+    digest = hmac.new(string_to_sign, b"", hashlib.sha256).digest()
+    return base64.b64encode(digest).decode("utf-8")
+
+
+def build_webhook_request(
+    kind: str,
+    url: str,
+    title: str,
+    markdown: str,
+    *,
+    plain_text: str = "",
+    secret: str = "",
+    group_name: str = "",
+    event: str = "summary",
+    now_ts: Optional[float] = None,
+) -> tuple[str, Dict[str, Any]]:
+    """Build (target_url, json_payload) for the selected webhook platform."""
+    norm_kind = str(kind or "wecom").strip().lower()
+    if norm_kind not in WEBHOOK_KINDS:
+        norm_kind = "generic"
+    target_url = validate_webhook_url(url)
+    clean_title = str(title or APP_NAME).strip()[:120]
+    clean_md = str(markdown or plain_text or "").strip()
+    clean_plain = str(plain_text or markdown or "").strip()
+    ts_float = time.time() if now_ts is None else float(now_ts)
+
+    if norm_kind == "wecom":
+        content = _truncate_utf8(clean_md, _MAX_WECOM_BYTES)
+        return target_url, {"msgtype": "markdown", "markdown": {"content": content}}
+
+    if norm_kind == "dingtalk":
+        signed_url = _dingtalk_signed_url(target_url, secret, timestamp_ms=int(ts_float * 1000))
+        content = _truncate_chars(clean_md, _MAX_BODY_CHARS)
+        return signed_url, {
+            "msgtype": "markdown",
+            "markdown": {"title": clean_title, "text": content},
+        }
+
+    if norm_kind == "feishu":
+        ts_sec = int(ts_float)
+        card_body = _truncate_chars(clean_md, _MAX_BODY_CHARS)
+        payload: Dict[str, Any] = {
+            "msg_type": "interactive",
+            "card": {
+                "header": {
+                    "template": "blue" if event != "alert" else "orange",
+                    "title": {"tag": "plain_text", "content": clean_title},
+                },
+                "elements": [
+                    {"tag": "markdown", "content": card_body},
+                    {
+                        "tag": "note",
+                        "elements": [
+                            {"tag": "plain_text", "content": f"{APP_NAME} v{APP_VERSION}"}
+                        ],
+                    },
+                ],
+            },
+        }
+        clean_secret = str(secret or "").strip()
+        if clean_secret:
+            payload["timestamp"] = str(ts_sec)
+            payload["sign"] = _feishu_sign(clean_secret, ts_sec)
+        return target_url, payload
+
+    return target_url, {
+        "event": str(event or "summary"),
+        "app": APP_NAME,
+        "version": APP_VERSION,
+        "group_name": str(group_name or ""),
+        "title": clean_title,
+        "markdown": clean_md,
+        "text": clean_plain,
+        "timestamp": datetime.fromtimestamp(ts_float).isoformat(timespec="seconds"),
+    }
+
+
+def _build_opener(proxy_config: Optional[Dict[str, str]], target_url: str) -> urllib.request.OpenerDirector:
+    handlers = []
+    host = urllib.parse.urlsplit(target_url).hostname or ""
+    if _is_loopback_host(host):
+        handlers.append(urllib.request.ProxyHandler({}))
+    elif isinstance(proxy_config, dict) and str(proxy_config.get("proxy_url") or "").strip():
+        proxy = _build_proxy_url(
+            proxy_config.get("proxy_url", ""),
+            proxy_config.get("proxy_username", ""),
+            proxy_config.get("proxy_password", ""),
+        )
+        if proxy:
+            handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    return urllib.request.build_opener(*handlers)
+
+
+def _check_platform_response(kind: str, raw_body: str) -> None:
+    if not raw_body.strip():
+        return
+    try:
+        parsed = json.loads(raw_body)
+    except json.JSONDecodeError:
+        return
+    if not isinstance(parsed, dict):
+        return
+    if kind in {"wecom", "dingtalk"}:
+        errcode = parsed.get("errcode")
+        if errcode not in (None, 0, "0"):
+            errmsg = parsed.get("errmsg") or "未知错误"
+            raise WebhookError(f"{WEBHOOK_KINDS.get(kind, kind)}返回错误（{errcode}）：{errmsg}")
+    elif kind == "feishu":
+        code = parsed.get("code", parsed.get("StatusCode"))
+        if code not in (None, 0, "0"):
+            msg = parsed.get("msg") or parsed.get("StatusMessage") or "未知错误"
+            raise WebhookError(f"飞书机器人返回错误（{code}）：{msg}")
+
+
+def send_webhook(
+    kind: str,
+    url: str,
+    title: str,
+    markdown: str,
+    *,
+    plain_text: str = "",
+    secret: str = "",
+    group_name: str = "",
+    event: str = "summary",
+    proxy_provider: Optional[Callable[[], Dict[str, str]]] = None,
+    timeout: int = DEFAULT_WEBHOOK_TIMEOUT,
+) -> Dict[str, Any]:
+    """Send a formatted summary or keyword alert to the configured Webhook endpoint."""
+    norm_kind = str(kind or "wecom").strip().lower()
+    if norm_kind not in WEBHOOK_KINDS:
+        norm_kind = "generic"
+    target_url, payload = build_webhook_request(
+        norm_kind,
+        url,
+        title,
+        markdown,
+        plain_text=plain_text,
+        secret=secret,
+        group_name=group_name,
+        event=event,
+    )
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        target_url,
+        data=body_bytes,
+        method="POST",
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": f"WeChatAISummary/{APP_VERSION}",
+        },
+    )
+    proxy_cfg = proxy_provider() if callable(proxy_provider) else None
+    opener = _build_opener(proxy_cfg, target_url)
+    try:
+        with opener.open(req, timeout=max(3, min(int(timeout or DEFAULT_WEBHOOK_TIMEOUT), 60))) as resp:
+            status_code = getattr(resp, "status", 200)
+            resp_text = resp.read(65_536).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read(4096).decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        raise WebhookError(
+            f"Webhook 推送失败（HTTP {exc.code}）" + (f"：{detail[:200]}" if detail else "")
+        ) from None
+    except urllib.error.URLError as exc:
+        raise WebhookError(f"无法连接 Webhook 地址：{exc.reason}") from None
+    except OSError as exc:
+        raise WebhookError(f"Webhook 网络请求异常：{exc}") from None
+
+    _check_platform_response(norm_kind, resp_text)
+    return {
+        "success": True,
+        "status_code": status_code,
+        "kind": norm_kind,
+        "message": f"已推送到{WEBHOOK_KINDS.get(norm_kind, 'Webhook')}",
+    }

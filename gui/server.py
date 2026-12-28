@@ -41,6 +41,7 @@ from core.summarizer import (
     SummaryCancelledError,
     _strip_reasoning_blocks,
     ask_group_messages,
+    combine_group_summaries,
     filter_messages_by_keyword,
     list_summary_templates,
     summarize_messages,
@@ -49,6 +50,7 @@ from core.summarizer import (
     summary_to_wechat_text,
 )
 from core.updater import UpdateManager
+from core.webhook import WEBHOOK_KINDS, WebhookError, send_webhook
 from listeners.wechat4_reader import WeChat4Reader
 
 try:
@@ -94,6 +96,35 @@ def _markdown_to_plain_text(text: str) -> str:
     plain = re.sub(r"\*\*(.+?)\*\*", r"\1", plain)
     plain = re.sub(r"`([^`]+)`", r"\1", plain)
     return plain
+
+
+def _parse_watch_keywords(raw: Any) -> List[str]:
+    """Normalize comma/semicolon/newline-separated watch keywords into a clean unique list."""
+    if isinstance(raw, list):
+        candidates = [str(item or "") for item in raw]
+    else:
+        candidates = re.split(r"[,，;；\r\n]+", str(raw or ""))
+    seen: set = set()
+    cleaned: List[str] = []
+    for item in candidates:
+        term = item.replace("\x00", "").strip()[:40]
+        if not term:
+            continue
+        key = term.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(term)
+        if len(cleaned) >= 30:
+            break
+    return cleaned
+
+
+def _match_watch_keywords(sender: str, content: str, keywords: List[str]) -> List[str]:
+    if not keywords:
+        return []
+    haystack = f"{sender or ''}\n{content or ''}".casefold()
+    return [kw for kw in keywords if kw and kw.casefold() in haystack]
 
 
 def _parse_host_header(host_header: str) -> tuple[str, Optional[int]]:
@@ -196,6 +227,7 @@ class GUIStateManager:
         self.monitor_watermarks: Dict[str, int] = {}
         self.monitor_failures: Dict[str, int] = {}
         self.monitor_retry_after: Dict[str, float] = {}
+        self._watch_last_notified: Dict[tuple[str, str], float] = {}
         self.monitor_error = ""
         self.is_monitoring = False
         self.should_exit = False
@@ -648,6 +680,23 @@ class GUIStateManager:
         self, group_id: str, name: str, batch: Dict[str, Any],
         event: threading.Event,
     ) -> None:
+        settings = getattr(self, "settings", None)
+        watch_keywords: List[str] = []
+        watch_desktop = True
+        watch_webhook = False
+        watch_cooldown = 60.0
+        if settings is not None and callable(getattr(settings, "get", None)):
+            raw_kw = settings.get("watch_keywords", [])
+            if isinstance(raw_kw, list):
+                watch_keywords = [str(k).strip() for k in raw_kw if isinstance(k, str) and k.strip()]
+            watch_desktop = bool(settings.get("watch_notify_desktop", True))
+            watch_webhook = bool(settings.get("watch_notify_webhook", False))
+            try:
+                watch_cooldown = float(max(10, min(int(settings.get("watch_cooldown_seconds", 60) or 60), 3600)))
+            except (TypeError, ValueError):
+                watch_cooldown = 60.0
+
+        alerts_to_send: List[Dict[str, Any]] = []
         with self._lock:
             if event.is_set() or group_id not in self.monitor_watermarks:
                 return
@@ -657,21 +706,171 @@ class GUIStateManager:
                 self.monitor_error = ""
             self.monitor_watermarks[group_id] = int(batch["latest_seq"])
             self_wxid = str(self.account_info.get("wxid") or "").strip()
+            last_notified = getattr(self, "_watch_last_notified", None)
+            if last_notified is None:
+                last_notified = {}
+                self._watch_last_notified = last_notified
+            now_mono = time.monotonic()
+
             for message in batch["messages"]:
+                is_self = bool(self_wxid and message.sender_id == self_wxid)
+                matched = _match_watch_keywords(message.sender_nickname, message.content, watch_keywords)
                 self.live_messages.append({
                     "time": message.timestamp.strftime("%H:%M:%S"),
                     "timestamp": message.timestamp.isoformat(timespec="seconds"),
                     "sender": message.sender_nickname,
                     "content": message.content,
                     "group": name,
-                    "is_self": bool(self_wxid and message.sender_id == self_wxid),
+                    "is_self": is_self,
+                    "matched_keywords": matched,
                 })
+                if matched and not is_self:
+                    fresh = [
+                        kw for kw in matched
+                        if now_mono - last_notified.get((group_id, kw.casefold()), -1e9) >= watch_cooldown
+                    ]
+                    if fresh:
+                        for kw in fresh:
+                            last_notified[(group_id, kw.casefold())] = now_mono
+                        alerts_to_send.append({
+                            "group": name,
+                            "sender": message.sender_nickname,
+                            "time": message.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+                            "content": message.content,
+                            "keywords": fresh,
+                        })
             if batch["messages"]:
                 self.live_messages.sort(
                     key=lambda item: item.get("timestamp", ""), reverse=True,
                 )
                 del self.live_messages[500:]
                 self.live_version = getattr(self, "live_version", 0) + 1
+
+        if alerts_to_send:
+            for alert in alerts_to_send:
+                kw_label = "、".join(alert["keywords"][:3])
+                if watch_desktop:
+                    notify(
+                        f"关键词提醒 · {alert['group']}",
+                        f"[{kw_label}] {alert['sender']}: {alert['content'][:120]}",
+                    )
+                if watch_webhook and settings is not None and callable(getattr(settings, "webhook_config", None)):
+                    wh_cfg = settings.webhook_config()
+                    if wh_cfg.get("url"):
+                        self._dispatch_webhook_async(
+                            title=f"关键词提醒 · {alert['group']}（{kw_label}）",
+                            markdown=(
+                                f"### 🔔 微信群聊关键词提醒\n\n"
+                                f"- **群聊**：{alert['group']}\n"
+                                f"- **命中词**：`{kw_label}`\n"
+                                f"- **发言人**：{alert['sender']}（{alert['time']}）\n\n"
+                                f"> {alert['content'][:400]}"
+                            ),
+                            plain_text=f"【关键词提醒｜{alert['group']}】命中「{kw_label}」\n{alert['sender']} ({alert['time']}): {alert['content'][:400]}",
+                            group_name=alert["group"],
+                            event="alert",
+                        )
+
+    def _dispatch_webhook_async(
+        self,
+        *,
+        title: str,
+        markdown: str,
+        plain_text: str = "",
+        group_name: str = "",
+        event: str = "summary",
+    ) -> None:
+        def _run() -> None:
+            try:
+                self.push_webhook(
+                    title,
+                    markdown,
+                    plain_text=plain_text,
+                    group_name=group_name,
+                    event=event,
+                )
+            except Exception as exc:
+                LOGGER.warning("后台 Webhook 推送失败（已忽略）：%s", exc)
+
+        threading.Thread(target=_run, name="wx-webhook-push", daemon=True).start()
+
+    def push_webhook(
+        self,
+        title: str,
+        markdown: str,
+        *,
+        plain_text: str = "",
+        group_name: str = "",
+        event: str = "summary",
+    ) -> Dict[str, Any]:
+        settings = getattr(self, "settings", None)
+        if settings is None or not callable(getattr(settings, "webhook_config", None)):
+            raise ValueError("尚未初始化 Webhook 配置")
+        cfg = settings.webhook_config()
+        if not cfg.get("url"):
+            raise ValueError("请先在“AI 与代理设置”中配置并保存 Webhook 地址")
+        proxy_provider = getattr(settings, "proxy_config", None)
+        return send_webhook(
+            cfg.get("kind", "wecom"),
+            cfg["url"],
+            title,
+            markdown,
+            plain_text=plain_text,
+            secret=cfg.get("secret", ""),
+            group_name=group_name,
+            event=event,
+            proxy_provider=proxy_provider if callable(proxy_provider) else None,
+        )
+
+    def push_summary_to_webhook(self, job_id: str, group_id: str) -> Dict[str, Any]:
+        result = self.get_summary_result(job_id, group_id)
+        if not result:
+            raise ValueError("未找到可推送的总结")
+        summary_meta = result.get("summary") or {}
+        group_name = str(summary_meta.get("group_name") or "群聊")
+        title = f"{group_name} · 群聊总结"
+        markdown = str(result.get("markdown") or summary_to_markdown(summary_meta))
+        wechat_text = str(result.get("wechat_text") or summary_to_wechat_text(summary_meta))
+        return self.push_webhook(
+            title,
+            markdown,
+            plain_text=wechat_text,
+            group_name=group_name,
+            event="summary",
+        )
+
+    def combine_summary_job(
+        self, job_id: str, provider_id: str = "", custom_prompt: str = "",
+    ) -> Dict[str, Any]:
+        """Generate and attach a cross-group consolidated executive briefing for a multi-group job."""
+        job = self.get_summary_job(job_id)
+        if not job:
+            raise ValueError("未找到总结任务")
+        results = job.get("results") or {}
+        source_summaries = [
+            item.get("summary")
+            for gid, item in results.items()
+            if gid != "__combined__" and isinstance(item, dict) and isinstance(item.get("summary"), dict)
+        ]
+        if len(source_summaries) < 2:
+            raise ValueError("当前任务至少需要 2 个群聊总结才能生成跨群联合总览")
+        effective_provider = (
+            str(provider_id or "").strip()
+            or str(job.get("provider_id") or "").strip()
+            or str(self.settings.get("active_provider_id", "") or "").strip()
+        )
+        client = self._client(effective_provider, require_model=True)
+        merged = combine_group_summaries(client, source_summaries, custom_prompt=custom_prompt)
+        entry = {
+            "summary": merged,
+            "markdown": summary_to_markdown(merged),
+            "wechat_text": summary_to_wechat_text(merged),
+        }
+        with self._summary_job_lock:
+            live_job = self.summary_jobs.get(job_id)
+            if live_job is not None:
+                live_job.setdefault("results", {})["__combined__"] = entry
+        return {"success": True, "group_id": "__combined__", "result": copy.deepcopy(entry)}
 
     def _monitor_loop(self, stop_event: Optional[threading.Event] = None) -> None:
         event = stop_event or self._stop_monitor
@@ -1032,12 +1231,24 @@ class GUIStateManager:
             raise ValueError("已有总结任务正在运行，请等待当前任务完成")
         client = self._client(provider_id, require_model=True)
         settings = getattr(self, "settings", None)
-        raw_tpl = str(
-            template_id
-            or (settings.get("summary_template", "general") if settings and callable(getattr(settings, "get", None)) else "general")
+        raw_explicit_tpl = str(template_id or "").strip().lower()
+        use_per_group_templates = (raw_explicit_tpl == "auto") or (automatic and not raw_explicit_tpl)
+        saved_global_tpl = str(
+            (settings.get("summary_template", "general") if settings and callable(getattr(settings, "get", None)) else "general")
             or "general"
         ).strip().lower()
-        effective_template = raw_tpl if raw_tpl in SUMMARY_TEMPLATES else "general"
+        fallback_template = saved_global_tpl if saved_global_tpl in SUMMARY_TEMPLATES else "general"
+        effective_template = (
+            raw_explicit_tpl
+            if raw_explicit_tpl in SUMMARY_TEMPLATES
+            else fallback_template
+        )
+        raw_group_templates = (
+            settings.get("group_templates", {})
+            if settings and callable(getattr(settings, "get", None))
+            else {}
+        )
+        group_templates = raw_group_templates if isinstance(raw_group_templates, dict) else {}
         effective_custom_prompt = str(
             custom_prompt
             if custom_prompt != ""
@@ -1079,7 +1290,8 @@ class GUIStateManager:
                 "id": job_id, "status": "queued", "progress": 0,
                 "message": "任务已创建，准备读取聊天记录", "results": {}, "errors": {},
                 "group_names": resolved_group_names,
-                "template_id": effective_template,
+                "provider_id": provider_id,
+                "template_id": "auto" if use_per_group_templates else effective_template,
                 "keyword": clean_keyword,
                 "created_at": datetime.now().isoformat(timespec="seconds"),
                 "automatic": automatic,
@@ -1189,10 +1401,15 @@ class GUIStateManager:
                             job["progress"] = max(job["progress"], pct)
                             job["message"] = f"【{group['name']}】{text}（{group_number}/{group_total} 群）"
 
+                    per_group_tpl = effective_template
+                    if use_per_group_templates:
+                        bound = str(group_templates.get(group_id) or "").strip().lower()
+                        if bound in SUMMARY_TEMPLATES:
+                            per_group_tpl = bound
                     result = summarize_messages(
                         client, group["name"], start, end, messages, progress,
                         cancel_event=cancel_event,
-                        template_id=effective_template,
+                        template_id=per_group_tpl,
                         custom_prompt=effective_custom_prompt,
                         keyword=clean_keyword,
                         recent_limit=effective_recent_limit,
@@ -1234,6 +1451,26 @@ class GUIStateManager:
                 "群聊总结完成" if has_results else "群聊总结失败",
                 f"成功 {result_count} 个群，失败 {error_count} 个群",
             )
+            if (
+                automatic
+                and has_results
+                and settings is not None
+                and callable(getattr(settings, "webhook_config", None))
+            ):
+                wh_cfg = settings.webhook_config()
+                if wh_cfg.get("auto_schedule") and wh_cfg.get("url"):
+                    with self._summary_job_lock:
+                        to_push = copy.deepcopy(list(job["results"].values()))
+                    for item in to_push:
+                        s_meta = item.get("summary") or {}
+                        g_name = str(s_meta.get("group_name") or "群聊")
+                        self._dispatch_webhook_async(
+                            title=f"{g_name} · 每日自动总结",
+                            markdown=str(item.get("markdown") or summary_to_markdown(s_meta)),
+                            plain_text=str(item.get("wechat_text") or summary_to_wechat_text(s_meta)),
+                            group_name=g_name,
+                            event="summary",
+                        )
 
         def worker():
             try:
@@ -1475,7 +1712,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
         if isinstance(exc, (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)):
             LOGGER.debug("客户端连接中断（%s）：%s", self.path, exc)
             return
-        if isinstance(exc, (ValueError, APIClientError)):
+        if isinstance(exc, (ValueError, APIClientError, WebhookError)):
             LOGGER.warning("本地接口请求被拒绝（%s）：%s", self.path, exc)
             code = 400
         else:
@@ -1733,6 +1970,75 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/proxy/save":
                 manager.settings.set_proxy(payload.get("url", ""), payload.get("username", ""), payload.get("password"), clear_password=bool(payload.get("clear_password")))
                 return self._json({"success": True})
+            if path == "/api/webhook/save":
+                saved = manager.settings.set_webhook(
+                    kind=str(payload.get("kind") or "wecom"),
+                    url=payload.get("url"),
+                    secret=payload.get("secret"),
+                    auto_schedule=payload.get("auto_schedule") if "auto_schedule" in payload else None,
+                    notify_watch=payload.get("notify_watch") if "notify_watch" in payload else None,
+                    clear_url=bool(payload.get("clear_url")),
+                    clear_secret=bool(payload.get("clear_secret")),
+                )
+                return self._json({"success": True, **saved})
+            if path == "/api/webhook/test":
+                if payload.get("url") or payload.get("kind") or payload.get("secret"):
+                    manager.settings.set_webhook(
+                        kind=str(payload.get("kind") or manager.settings.get("webhook_kind", "wecom")),
+                        url=payload.get("url"),
+                        secret=payload.get("secret"),
+                        auto_schedule=payload.get("auto_schedule") if "auto_schedule" in payload else None,
+                        notify_watch=payload.get("notify_watch") if "notify_watch" in payload else None,
+                    )
+                res = manager.push_webhook(
+                    f"{APP_NAME} · Webhook 连接测试",
+                    f"### 🐳 {APP_NAME} v{APP_VERSION}\n\nWebhook 通道测试成功！后续可一键推送群聊总结与实时关键词提醒。",
+                    plain_text=f"【{APP_NAME} v{APP_VERSION}】Webhook 通道测试成功！",
+                    group_name="测试消息",
+                    event="test",
+                )
+                return self._json(res)
+            if path == "/api/summary/push-webhook":
+                job_id = str(payload.get("id") or payload.get("job_id") or "").strip()
+                group_id = str(payload.get("group_id") or "").strip()
+                return self._json(manager.push_summary_to_webhook(job_id, group_id))
+            if path == "/api/summary/combine":
+                job_id = str(payload.get("id") or payload.get("job_id") or "").strip()
+                provider_id = str(payload.get("provider_id") or "").strip()
+                custom_prompt = str(payload.get("custom_prompt") or "").strip()[:800]
+                return self._json(manager.combine_summary_job(job_id, provider_id=provider_id, custom_prompt=custom_prompt))
+            if path == "/api/settings/watch-keywords":
+                cleaned_kw = _parse_watch_keywords(payload.get("keywords", ""))
+                updates: Dict[str, Any] = {"watch_keywords": cleaned_kw}
+                if "notify_desktop" in payload:
+                    updates["watch_notify_desktop"] = bool(payload.get("notify_desktop"))
+                if "notify_webhook" in payload:
+                    updates["watch_notify_webhook"] = bool(payload.get("notify_webhook"))
+                if "cooldown_seconds" in payload and payload.get("cooldown_seconds") not in (None, ""):
+                    try:
+                        updates["watch_cooldown_seconds"] = max(10, min(int(payload["cooldown_seconds"]), 3600))
+                    except (TypeError, ValueError):
+                        raise ValueError("提醒冷却时间必须为 10–3600 之间的整数（秒）") from None
+                manager.settings.update(updates)
+                return self._json({"success": True, **updates})
+            if path == "/api/settings/group-templates":
+                raw_map = payload.get("group_templates")
+                if not isinstance(raw_map, dict):
+                    raise ValueError("分群模板配置格式无效")
+                merged_map = dict(manager.settings.get("group_templates", {}) or {})
+                for raw_gid, raw_tpl in raw_map.items():
+                    gid = str(raw_gid or "").strip()
+                    if not gid:
+                        continue
+                    tpl = str(raw_tpl or "").strip().lower()
+                    if not tpl or tpl == "auto":
+                        merged_map.pop(gid, None)
+                    elif tpl in SUMMARY_TEMPLATES:
+                        merged_map[gid] = tpl
+                    else:
+                        raise ValueError(f"不支持的总结模板：{tpl}")
+                manager.settings.set("group_templates", merged_map)
+                return self._json({"success": True, "group_templates": merged_map})
             if path == "/api/update/check":
                 return self._json(manager.updater.check())
             if path == "/api/update/stage":

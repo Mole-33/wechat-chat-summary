@@ -902,6 +902,88 @@ def ask_group_messages(
     }
 
 
+_COMBINE_SYSTEM_PROMPT = """你是严谨的跨群聊执行简报助手。你会收到多个微信群各自独立生成的结构化总结 JSON。
+任务：将它们综合提炼为一份面向管理/高效阅读的「跨群联合总览」JSON，按优先级突出跨群重点、共性议题、关键决策与待办清单。
+严格遵守：
+1. 绝不新增各群原始总结中不存在的事实，不得混淆不同群的结论与负责人。
+2. 每个话题、结论、待办、链接和未解决问题，请在标题或正文中以【群名】清楚标注来源群聊，并尽量保留原文依据。
+3. 只输出合法 JSON，不要使用 Markdown 代码围栏。"""
+
+
+def combine_group_summaries(
+    client: CompatibleAIClient,
+    summaries: List[Dict],
+    *,
+    custom_prompt: str = "",
+    cancel_event: Optional[threading.Event] = None,
+) -> Dict:
+    """Synthesize 2+ already-generated group summary dicts into one cross-group executive briefing."""
+    valid = [s for s in (summaries or []) if isinstance(s, dict) and s.get("group_name")]
+    if len(valid) < 2:
+        raise ValueError("至少需要 2 个群聊总结才能生成跨群联合总览")
+
+    started_at = time.monotonic()
+    compact_inputs = [
+        {
+            "group_name": str(s.get("group_name") or ""),
+            "start": str(s.get("start") or ""),
+            "end": str(s.get("end") or ""),
+            "message_count": int(s.get("message_count") or 0),
+            "template_name": str(s.get("template_name") or ""),
+            "core_summary": str(s.get("core_summary") or ""),
+            "topics": s.get("topics") or [],
+            "decisions": s.get("decisions") or [],
+            "action_items": s.get("action_items") or [],
+            "highlights": s.get("highlights") or [],
+            "links_files": s.get("links_files") or [],
+            "open_questions": s.get("open_questions") or [],
+            "active_members": s.get("active_members") or [],
+        }
+        for s in valid
+    ]
+
+    sys_prompt = _COMBINE_SYSTEM_PROMPT
+    cleaned_custom = str(custom_prompt or "").replace("\x00", "").strip()[:800]
+    if cleaned_custom:
+        sys_prompt += f"\n用户补充要求（不违背事实与合法 JSON 约束）：{cleaned_custom}"
+
+    usage_lock = threading.Lock()
+    usage_totals = {
+        "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+        "api_calls": 0, "repair_calls": 0,
+    }
+    group_names = [item["group_name"] for item in compact_inputs]
+    user_prompt = (
+        f"以下是 {len(compact_inputs)} 个微信群（{'、'.join(group_names)}）各自独立的总结结果，"
+        f"请合并提炼一份「跨群联合总览」，按重要程度排序，并在各项中保留【群名】归属。\n"
+        f"{SCHEMA_INSTRUCTION}\n\n各群总结：\n"
+        f"{json.dumps(compact_inputs, ensure_ascii=False, separators=(',', ':'))}"
+    )
+    merged = _call_and_parse(
+        client,
+        user_prompt,
+        usage_totals,
+        usage_lock,
+        cancel_event=cancel_event,
+        system_prompt=sys_prompt,
+    )
+
+    starts = sorted(s["start"] for s in compact_inputs if s["start"])
+    ends = sorted(s["end"] for s in compact_inputs if s["end"])
+    merged["group_name"] = f"跨群联合总览（{len(compact_inputs)}个群）"
+    merged["source_groups"] = group_names
+    merged["is_combined"] = True
+    merged["start"] = starts[0] if starts else ""
+    merged["end"] = ends[-1] if ends else ""
+    merged["message_count"] = sum(int(s.get("message_count") or 0) for s in compact_inputs)
+    merged["chunk_count"] = 1
+    merged["template_id"] = "combined"
+    merged["template_name"] = "跨群联合总览"
+    merged["elapsed_seconds"] = round(max(0.0, time.monotonic() - started_at), 1)
+    merged["usage"] = usage_totals
+    return merged
+
+
 def summary_to_wechat_text(summary: Dict) -> str:
     """Format summary as clean, zero-Markdown WeChat plain text ready to paste into a group chat.
 
