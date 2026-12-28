@@ -112,6 +112,8 @@ def build_system_prompt(template_id: str = "general", custom_prompt: str = "") -
 SCHEMA_INSTRUCTION = """返回以下固定结构：
 {
   "core_summary": "核心摘要",
+  "atmosphere": {"mood":"氛围标签（如：高效协作/轻松活跃/激烈讨论/求助排障/平静日常）","score":7,"note":"一句话氛围速评"},
+  "about_me": [{"type":"@提及/回复我/指派给我/我参与","summary":"与当前用户直接相关的要点（无相关内容则为空数组）","evidence":[{"sender":"发送人","time":"时间","quote":"原文"}]}],
   "topics": [{"title":"话题","summary":"概述","evidence":[{"sender":"发送人","time":"YYYY-MM-DD HH:MM:SS","quote":"原文"}]}],
   "decisions": [{"text":"关键结论","evidence":[{"sender":"发送人","time":"时间","quote":"原文"}]}],
   "action_items": [{"task":"待办","owner":"负责人或未明确","deadline":"截止时间或未明确","evidence":[{"sender":"发送人","time":"时间","quote":"原文"}]}],
@@ -268,6 +270,8 @@ def _strip_reasoning_blocks(content: str) -> str:
 
 _SUMMARY_KEYS = frozenset({
     "core_summary",
+    "atmosphere",
+    "about_me",
     "topics",
     "decisions",
     "action_items",
@@ -277,6 +281,7 @@ _SUMMARY_KEYS = frozenset({
     "active_members",
 })
 _LIST_ITEM_TEXT_KEYS = {
+    "about_me": ("summary",),
     "topics": ("title", "summary"),
     "decisions": ("text",),
     "action_items": ("task",),
@@ -303,6 +308,8 @@ def _is_meaningful_item(key: str, item) -> bool:
 def _normalize_summary_dict(parsed: Dict | None, fallback_text: str = "") -> Dict:
     defaults: Dict = {
         "core_summary": "",
+        "atmosphere": {},
+        "about_me": [],
         "topics": [],
         "decisions": [],
         "action_items": [],
@@ -317,8 +324,24 @@ def _normalize_summary_dict(parsed: Dict | None, fallback_text: str = "") -> Dic
         defaults["core_summary"] = fallback_text
     if not isinstance(defaults["core_summary"], str):
         defaults["core_summary"] = str(defaults["core_summary"] or "")
+    raw_atmo = defaults.get("atmosphere")
+    if isinstance(raw_atmo, dict):
+        mood = str(raw_atmo.get("mood") or "").strip()[:24]
+        note = str(raw_atmo.get("note") or "").strip()[:120]
+        try:
+            score_val = int(round(float(raw_atmo.get("score"))))
+            score_val = max(1, min(score_val, 10))
+        except (TypeError, ValueError):
+            score_val = 0
+        defaults["atmosphere"] = (
+            {"mood": mood, "score": score_val, "note": note}
+            if (mood or note)
+            else {}
+        )
+    else:
+        defaults["atmosphere"] = {}
     for key in defaults:
-        if key != "core_summary":
+        if key not in {"core_summary", "atmosphere"}:
             raw_list = defaults[key]
             if not isinstance(raw_list, list):
                 defaults[key] = []
@@ -536,6 +559,162 @@ def _run_parallel_indexed(
     return [item for item in results if item is not None]
 
 
+def _extract_direct_self_mentions(
+    messages: List[ChatMessage],
+    self_names: List[str],
+    *,
+    redact_pii: bool = False,
+) -> List[Dict]:
+    """Deterministically detect direct @self or quoted replies to self so none are ever missed."""
+    clean_names = [
+        str(n).strip()
+        for n in dict.fromkeys(self_names or [])
+        if str(n or "").strip() and len(str(n).strip()) >= 1
+    ]
+    if not clean_names:
+        return []
+    folded_self = {n.casefold() for n in clean_names}
+    hits: List[Dict] = []
+    for msg in messages:
+        if str(msg.sender_nickname or "").strip().casefold() in folded_self:
+            continue
+        raw = str(msg.content or "").strip()
+        if not raw:
+            continue
+        body = redact_sensitive_text(raw) if redact_pii else raw
+        folded = body.casefold()
+        hit_kind = ""
+        for name in clean_names:
+            nf = name.casefold()
+            if f"@{nf}" in folded:
+                hit_kind = "@提及"
+                break
+            if f"[引用 {nf}:" in folded or f"[引用 {nf}]" in folded:
+                hit_kind = "回复我"
+                break
+        if hit_kind:
+            quote = body[:50] + ("…" if len(body) > 50 else "")
+            hits.append({
+                "type": hit_kind,
+                "summary": f"{msg.sender_nickname} {hit_kind}了你：{quote}",
+                "evidence": [{
+                    "sender": msg.sender_nickname,
+                    "time": f"{msg.timestamp:%Y-%m-%d %H:%M:%S}",
+                    "quote": quote,
+                }],
+            })
+            if len(hits) >= 12:
+                break
+    return hits
+
+
+_PASTE_BRACKET_RE = re.compile(
+    r"^\[(?:(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s+)?(\d{1,2}:\d{2}(?::\d{2})?)\]\s*([^:：\n]{1,40})[:：]\s*(.*)$"
+)
+_PASTE_HEADER_RE = re.compile(
+    r"^([^\s:：][^:：\n]{0,36}?)\s+(?:(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s+)?(\d{1,2}:\d{2}(?::\d{2})?)$"
+)
+_PASTE_SPEAKER_RE = re.compile(r"^([^\s:：][^:：\n]{0,24})(?:：\s*|:\s+)(.+)$")
+
+
+def _parse_loose_dt(date_part: Optional[str], time_part: Optional[str], base: datetime) -> datetime:
+    d_str = (date_part or "").replace("/", "-").strip()
+    t_str = (time_part or "").strip()
+    if d_str and t_str:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+            try:
+                return datetime.strptime(f"{d_str} {t_str}", fmt)
+            except ValueError:
+                pass
+    if t_str:
+        for fmt in ("%H:%M:%S", "%H:%M"):
+            try:
+                parsed_t = datetime.strptime(t_str, fmt).time()
+                return datetime.combine(base.date(), parsed_t)
+            except ValueError:
+                pass
+    return base
+
+
+def parse_pasted_chat_text(raw_text: str, title: str = "粘贴聊天记录") -> List[ChatMessage]:
+    """Parse arbitrary pasted WeChat/IM transcripts or meeting notes into ChatMessage objects."""
+    cleaned = str(raw_text or "").replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not cleaned:
+        raise ValueError("请先粘贴需要总结的聊天记录或文本内容")
+    group_label = str(title or "粘贴聊天记录").strip()[:60] or "粘贴聊天记录"
+    base_dt = datetime.now().replace(second=0, microsecond=0)
+    messages: List[ChatMessage] = []
+    pending_sender = ""
+    pending_ts = base_dt
+    pending_lines: List[str] = []
+
+    def flush_pending() -> None:
+        nonlocal pending_sender, pending_lines
+        body = "\n".join(line for line in pending_lines if line.strip()).strip()
+        if pending_sender and body:
+            messages.append(ChatMessage(
+                timestamp=pending_ts,
+                group_name=group_label,
+                sender_nickname=pending_sender,
+                content=body,
+                id=len(messages) + 1,
+            ))
+        pending_sender = ""
+        pending_lines = []
+
+    for raw_line in cleaned.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            if pending_sender and pending_lines:
+                flush_pending()
+            continue
+
+        m_br = _PASTE_BRACKET_RE.match(line)
+        if m_br:
+            flush_pending()
+            ts = _parse_loose_dt(m_br.group(1), m_br.group(2), base_dt)
+            sender = m_br.group(3).strip() or "发言人"
+            body = m_br.group(4).strip()
+            if body:
+                messages.append(ChatMessage(
+                    timestamp=ts, group_name=group_label,
+                    sender_nickname=sender, content=body, id=len(messages) + 1,
+                ))
+            continue
+
+        m_hdr = _PASTE_HEADER_RE.match(line)
+        if m_hdr and not line.startswith(("http://", "https://")):
+            flush_pending()
+            pending_sender = m_hdr.group(1).strip() or "发言人"
+            pending_ts = _parse_loose_dt(m_hdr.group(2), m_hdr.group(3), base_dt)
+            pending_lines = []
+            continue
+
+        if pending_sender:
+            pending_lines.append(line)
+            continue
+
+        m_spk = _PASTE_SPEAKER_RE.match(line)
+        if m_spk and not line.lower().startswith(("http:", "https:")):
+            sender = m_spk.group(1).strip()
+            body = m_spk.group(2).strip()
+            messages.append(ChatMessage(
+                timestamp=base_dt, group_name=group_label,
+                sender_nickname=sender, content=body, id=len(messages) + 1,
+            ))
+            continue
+
+        messages.append(ChatMessage(
+            timestamp=base_dt, group_name=group_label,
+            sender_nickname="记录", content=line, id=len(messages) + 1,
+        ))
+
+    flush_pending()
+    if not messages:
+        raise ValueError("未能从粘贴文本中解析出有效内容")
+    return messages
+
+
 def summarize_messages(
     client: CompatibleAIClient,
     group_name: str,
@@ -553,6 +732,7 @@ def summarize_messages(
     keyword: str = "",
     recent_limit: Optional[int] = None,
     redact_pii: bool = False,
+    self_names: Optional[List[str]] = None,
 ) -> Dict:
     non_empty = [m for m in (messages or []) if (m.content or "").replace("\x00", "").strip()]
     clean_keyword = str(keyword or "").replace("\x00", "").strip()
@@ -620,9 +800,15 @@ def summarize_messages(
         with progress_lock:
             emit_progress(completed_calls, total_calls, f"正在调用 AI 总结第 {index}/{total_chunks} 段")
         keyword_note = f"关键词聚焦：{clean_keyword}\n" if clean_keyword else ""
+        clean_self_names = [str(n).strip() for n in dict.fromkeys(self_names or []) if str(n or "").strip()]
+        self_note = (
+            f"当前用户（“我”）在群中的名称：{' / '.join(clean_self_names)}（请把 @我、回复我、指派给我或我重点参与的事项整理到 about_me 中，无则留空数组）。\n"
+            if clean_self_names
+            else ""
+        )
         prompt = (
             f"群聊：{group_name}\n时间范围：{start:%Y-%m-%d %H:%M:%S} 至 {end:%Y-%m-%d %H:%M:%S}\n"
-            f"总结模板：{template_meta['name']}\n{keyword_note}"
+            f"总结模板：{template_meta['name']}\n{keyword_note}{self_note}"
             f"这是第 {index}/{total_chunks} 段消息。\n{SCHEMA_INSTRUCTION}\n\n消息：\n{chunk}"
         )
         parsed = _call_and_parse(
@@ -717,6 +903,18 @@ def summarize_messages(
             )
 
     result = current_level[0]
+    if self_names:
+        deterministic_hits = _extract_direct_self_mentions(non_empty, list(self_names), redact_pii=bool(redact_pii))
+        if deterministic_hits:
+            existing_about = list(result.get("about_me") or [])
+            existing_blob = json.dumps(existing_about, ensure_ascii=False)
+            for hit in deterministic_hits:
+                ev_quote = (hit.get("evidence") or [{}])[0].get("quote", "")
+                if ev_quote and ev_quote[:16] in existing_blob:
+                    continue
+                existing_about.append(hit)
+                existing_blob += " " + ev_quote
+            result["about_me"] = existing_about[:16]
     result["group_name"] = group_name
     result["start"] = start.isoformat(sep=" ", timespec="seconds")
     result["end"] = end.isoformat(sep=" ", timespec="seconds")
@@ -1006,10 +1204,20 @@ def summary_to_wechat_text(summary: Dict) -> str:
         f"📋【{group_name} · 群聊总结】",
         f"🕒 {start} ~ {end}",
         f"📊 {' · '.join(header_bits)}",
+    ]
+    atmo = summary.get("atmosphere")
+    if isinstance(atmo, dict) and (atmo.get("mood") or atmo.get("note")):
+        mood_bits = [str(atmo.get("mood") or "").strip()]
+        if atmo.get("score"):
+            mood_bits.append(f"活跃度 {atmo['score']}/10")
+        if atmo.get("note"):
+            mood_bits.append(str(atmo["note"]).strip())
+        lines.append(f"🌊 群聊氛围：{' · '.join(b for b in mood_bits if b)}")
+    lines.extend([
         "",
         "💡【核心摘要】",
         str(summary.get("core_summary") or "暂无").strip(),
-    ]
+    ])
 
     def _add_section(title: str, items, formatter) -> None:
         if not isinstance(items, list) or not items:
@@ -1022,6 +1230,16 @@ def summary_to_wechat_text(summary: Dict) -> str:
         if rendered:
             lines.extend(["", title])
             lines.extend(rendered)
+
+    _add_section(
+        "🎯【与我相关】",
+        summary.get("about_me"),
+        lambda i, x: (
+            f"{i}. [{x.get('type', '相关')}] {x.get('summary', '')}"
+            if isinstance(x, dict)
+            else f"{i}. {x}"
+        ),
+    )
 
     _add_section(
         "🔥【主要话题】",
@@ -1083,6 +1301,60 @@ def summary_to_wechat_text(summary: Dict) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
+def summary_to_obsidian_markdown(summary: Dict) -> str:
+    """Format summary as an Obsidian-ready Markdown note with YAML frontmatter and Tasks checkboxes."""
+    def _yaml_str(val: object) -> str:
+        s = str(val or "").replace("\r", " ").replace("\n", " ").strip()
+        s = s.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{s}"'
+
+    group_name = str(summary.get("group_name") or "群聊").strip()
+    start = str(summary.get("start") or "").strip()
+    end = str(summary.get("end") or "").strip()
+    day_tag = (end or start)[:10] or datetime.now().strftime("%Y-%m-%d")
+    tpl_name = str(summary.get("template_name") or "通用标准").strip()
+    atmo = summary.get("atmosphere") if isinstance(summary.get("atmosphere"), dict) else {}
+    mood = str(atmo.get("mood") or "").strip()
+
+    tags = ["微信群聊总结", tpl_name]
+    if mood:
+        tags.append(mood)
+    if summary.get("is_combined"):
+        tags.append("跨群联合总览")
+
+    frontmatter = [
+        "---",
+        f"title: {_yaml_str(f'{group_name} 群聊总结 ({day_tag})')}",
+        f"date: {day_tag}",
+        f"group: {_yaml_str(group_name)}",
+        f"time_range: {_yaml_str(f'{start} ~ {end}')}",
+        f"template: {_yaml_str(tpl_name)}",
+        f"message_count: {int(summary.get('message_count') or 0)}",
+    ]
+    if mood:
+        frontmatter.append(f"mood: {_yaml_str(mood)}")
+    if atmo.get("score"):
+        frontmatter.append(f"activity_score: {int(atmo['score'])}")
+    frontmatter.append("tags:")
+    for t in dict.fromkeys(tags):
+        frontmatter.append(f"  - {_yaml_str(t)}")
+    frontmatter.append("---")
+    frontmatter.append("")
+
+    body = summary_to_markdown(summary)
+    # Convert action_items bullets into Obsidian Tasks checkboxes `- [ ] `.
+    in_todos = False
+    converted_lines: List[str] = []
+    for line in body.splitlines():
+        if line.startswith("## "):
+            in_todos = line.strip() == "## 待办事项"
+        if in_todos and line.startswith("- ") and line.strip() != "- 暂无":
+            converted_lines.append("- [ ] " + line[2:])
+        else:
+            converted_lines.append(line)
+    return "\n".join(frontmatter) + "\n".join(converted_lines).strip() + "\n"
+
+
 def summary_to_markdown(summary: Dict) -> str:
     def evidence_text(items) -> str:
         if not isinstance(items, list):
@@ -1114,6 +1386,10 @@ def summary_to_markdown(summary: Dict) -> str:
     elapsed = summary.get("elapsed_seconds")
     if isinstance(elapsed, (int, float)) and elapsed > 0:
         meta_parts.append(f"耗时 {elapsed}s")
+    atmo = summary.get("atmosphere")
+    if isinstance(atmo, dict) and atmo.get("mood"):
+        atmo_label = f"氛围：{atmo['mood']}" + (f" ({atmo['score']}/10)" if atmo.get("score") else "")
+        meta_parts.append(atmo_label)
 
     lines = [
         f"# {summary.get('group_name', '')} 群聊总结",
@@ -1124,6 +1400,20 @@ def summary_to_markdown(summary: Dict) -> str:
         "",
         summary.get("core_summary") or "暂无",
     ]
+    if isinstance(atmo, dict) and atmo.get("note"):
+        lines.extend(["", f"> 氛围速评：{atmo['note']}"])
+    about_me_items = summary.get("about_me") or []
+    if about_me_items:
+        lines.extend(["", "## 与我相关", ""])
+        for item in about_me_items:
+            if isinstance(item, dict):
+                ev = evidence_text(item.get("evidence", []))
+                lines.append(
+                    f"- **[{item.get('type', '相关')}]** {item.get('summary', '')}"
+                    + (f"\n  - 依据：{ev}" if ev else "")
+                )
+            else:
+                lines.append(f"- {item}")
     sections = [
         ("主要话题", "topics", lambda x: f"**{x.get('title', '话题')}**：{x.get('summary', '')}"),
         ("关键结论", "decisions", lambda x: str(x.get("text", ""))),
@@ -1164,6 +1454,60 @@ def summary_to_markdown(summary: Dict) -> str:
                 evidence = ""
             lines.append(f"- {line}" + (f"\n  - 依据：{evidence}" if evidence else ""))
     return "\n".join(lines).strip() + "\n"
+
+
+def summary_to_obsidian_markdown(summary: Dict) -> str:
+    """Format summary as an Obsidian-ready Markdown note with YAML frontmatter and Tasks checkboxes."""
+    def _yaml_str(val: object) -> str:
+        s = str(val or "").replace("\r", " ").replace("\n", " ").strip()
+        s = s.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{s}"'
+
+    group_name = str(summary.get("group_name") or "群聊").strip()
+    start = str(summary.get("start") or "").strip()
+    end = str(summary.get("end") or "").strip()
+    day_tag = (end or start)[:10] or datetime.now().strftime("%Y-%m-%d")
+    tpl_name = str(summary.get("template_name") or "通用标准").strip()
+    atmo = summary.get("atmosphere") if isinstance(summary.get("atmosphere"), dict) else {}
+    mood = str(atmo.get("mood") or "").strip()
+
+    tags = ["微信群聊总结", tpl_name]
+    if mood:
+        tags.append(mood)
+    if summary.get("is_combined"):
+        tags.append("跨群联合总览")
+
+    frontmatter = [
+        "---",
+        f"title: {_yaml_str(f'{group_name} 群聊总结 ({day_tag})')}",
+        f"date: {day_tag}",
+        f"group: {_yaml_str(group_name)}",
+        f"time_range: {_yaml_str(f'{start} ~ {end}')}",
+        f"template: {_yaml_str(tpl_name)}",
+        f"message_count: {int(summary.get('message_count') or 0)}",
+    ]
+    if mood:
+        frontmatter.append(f"mood: {_yaml_str(mood)}")
+    if atmo.get("score"):
+        frontmatter.append(f"activity_score: {int(atmo['score'])}")
+    frontmatter.append("tags:")
+    for t in dict.fromkeys(tags):
+        frontmatter.append(f"  - {_yaml_str(t)}")
+    frontmatter.append("---")
+    frontmatter.append("")
+
+    body = summary_to_markdown(summary)
+    # Convert action_items bullets into Obsidian Tasks checkboxes `- [ ] `.
+    in_todos = False
+    converted_lines: List[str] = []
+    for line in body.splitlines():
+        if line.startswith("## "):
+            in_todos = line.strip() == "## 待办事项"
+        if in_todos and line.startswith("- ") and line.strip() != "- 暂无":
+            converted_lines.append("- [ ] " + line[2:])
+        else:
+            converted_lines.append(line)
+    return "\n".join(frontmatter) + "\n".join(converted_lines).strip() + "\n"
 
 
 def _safe_html_link(value: object) -> str:
@@ -1213,8 +1557,14 @@ def summary_to_html(summary: Dict) -> str:
     elapsed = summary.get("elapsed_seconds")
     if isinstance(elapsed, (int, float)) and elapsed > 0:
         meta_parts.append(f"耗时 {elapsed}s")
+    atmo = summary.get("atmosphere")
+    if isinstance(atmo, dict) and atmo.get("mood"):
+        meta_parts.append(
+            f"氛围：{esc(atmo['mood'])}" + (f" ({int(atmo['score'])}/10)" if atmo.get("score") else "")
+        )
 
     sections_spec = [
+        ("与我相关", "about_me", lambda x: f'<span class="pill">{esc(x.get("type", "相关"))}</span> {esc(x.get("summary", ""))}'),
         ("主要话题", "topics", lambda x: f"<strong>{esc(x.get('title', '话题'))}</strong>：{esc(x.get('summary', ''))}"),
         ("关键结论", "decisions", lambda x: esc(x.get("text", ""))),
         (
@@ -1251,6 +1601,8 @@ def summary_to_html(summary: Dict) -> str:
     for title, key, formatter in sections_spec:
         items = summary.get(key) or []
         if not items:
+            if key == "about_me":
+                continue
             body = '<p class="muted">暂无</p>'
         else:
             li_parts = []

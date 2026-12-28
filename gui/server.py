@@ -34,7 +34,7 @@ from core.ai_client import APIClientCancelledError, APIClientError, CompatibleAI
 from core.notifications import notify
 from core.reporter import ReportGenerator
 from core.secure_settings import SettingsStore
-from core.stats_engine import StatsEngine, extract_hot_words
+from core.stats_engine import StatsEngine, extract_hot_words, extract_interactions
 from core.storage import StorageManager
 from core.summarizer import (
     SUMMARY_TEMPLATES,
@@ -44,9 +44,11 @@ from core.summarizer import (
     combine_group_summaries,
     filter_messages_by_keyword,
     list_summary_templates,
+    parse_pasted_chat_text,
     summarize_messages,
     summary_to_html,
     summary_to_markdown,
+    summary_to_obsidian_markdown,
     summary_to_wechat_text,
 )
 from core.updater import UpdateManager
@@ -872,6 +874,136 @@ class GUIStateManager:
                 live_job.setdefault("results", {})["__combined__"] = entry
         return {"success": True, "group_id": "__combined__", "result": copy.deepcopy(entry)}
 
+    def _self_names_for_group(self, group_id: str) -> List[str]:
+        names: List[str] = []
+        reader = getattr(self, "reader", None)
+        getter = getattr(reader, "self_display_names", None)
+        if callable(getter):
+            try:
+                names.extend(getter(group_id))
+            except Exception:
+                pass
+        acct = getattr(self, "account_info", {}) or {}
+        acct_nick = str(acct.get("nickname") or "").strip()
+        acct_wxid = str(acct.get("wxid") or "").strip()
+        if acct_nick and acct_nick != acct_wxid:
+            names.append(acct_nick)
+        return list(dict.fromkeys(n for n in names if n))
+
+    def summarize_pasted_text(
+        self,
+        raw_text: str,
+        title: str,
+        provider_id: str,
+        *,
+        template_id: str = "",
+        custom_prompt: str = "",
+        redact_pii: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Summarize pasted chat text or meeting notes in memory without requiring WeChat connection."""
+        clean_title = str(title or "").replace("\x00", "").strip()[:60] or "粘贴文本"
+        messages = parse_pasted_chat_text(raw_text, title=clean_title)
+        self._ensure_summary_job_state()
+        client = self._client(provider_id, require_model=True)
+        settings = getattr(self, "settings", None)
+        raw_tpl = str(
+            template_id
+            or (settings.get("summary_template", "general") if settings and callable(getattr(settings, "get", None)) else "general")
+            or "general"
+        ).strip().lower()
+        effective_template = raw_tpl if raw_tpl in SUMMARY_TEMPLATES else "general"
+        effective_redact = (
+            bool(redact_pii)
+            if redact_pii is not None
+            else bool(
+                settings.get("redact_pii", False)
+                if settings and callable(getattr(settings, "get", None))
+                else False
+            )
+        )
+        timestamps = [m.timestamp for m in messages]
+        start_dt, end_dt = min(timestamps), max(timestamps)
+        try:
+            result = summarize_messages(
+                client,
+                clean_title,
+                start_dt,
+                end_dt,
+                messages,
+                template_id=effective_template,
+                custom_prompt=str(custom_prompt or "").strip()[:1000],
+                redact_pii=effective_redact,
+            )
+        finally:
+            messages.clear()
+
+        job_id = uuid.uuid4().hex
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        entry = {
+            "summary": result,
+            "markdown": summary_to_markdown(result),
+            "wechat_text": summary_to_wechat_text(result),
+        }
+        job = {
+            "id": job_id,
+            "status": "completed",
+            "progress": 100,
+            "message": "文本总结完成",
+            "results": {"__paste__": entry},
+            "errors": {},
+            "group_names": [clean_title],
+            "provider_id": provider_id,
+            "template_id": effective_template,
+            "keyword": "",
+            "created_at": now_iso,
+            "finished_at": now_iso,
+            "automatic": False,
+        }
+        with self._summary_job_lock:
+            self._prune_summary_jobs()
+            self.summary_jobs[job_id] = job
+        return {"success": True, "job_id": job_id, "job": copy.deepcopy(job)}
+
+    def save_summary_to_vault(
+        self, job_id: str, group_id: str, vault_dir_override: str = "",
+    ) -> Dict[str, Any]:
+        """Explicitly archive one summary as an Obsidian-formatted Markdown note in a user-chosen folder."""
+        result = self.get_summary_result(job_id, group_id)
+        if not result:
+            raise ValueError("未找到可归档的总结")
+        settings = getattr(self, "settings", None)
+        raw_dir = str(
+            vault_dir_override
+            or (settings.get("vault_dir", "") if settings and callable(getattr(settings, "get", None)) else "")
+            or ""
+        ).strip()
+        if not raw_dir:
+            raise ValueError("请先在“AI 与代理设置”中填写并保存 Obsidian / 笔记库归档目录")
+        vault_path = Path(raw_dir).expanduser().resolve()
+        if not vault_path.exists() or not vault_path.is_dir():
+            raise ValueError(f"归档目录不存在或不是有效文件夹：{vault_path}")
+        summary_meta = result.get("summary") or {}
+        group_part = _sanitize_filename_part(summary_meta.get("group_name", ""), "群聊总结")
+        day_part = str(summary_meta.get("end") or summary_meta.get("start") or "")[:10] or date.today().isoformat()
+        filename = f"{day_part}_{group_part}_群聊总结.md"
+        target = (vault_path / filename).resolve()
+        if vault_path not in target.parents:
+            raise ValueError("非法的归档文件路径")
+        content = summary_to_obsidian_markdown(summary_meta)
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(content, encoding="utf-8")
+            os.replace(tmp, target)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        return {
+            "success": True,
+            "path": str(target),
+            "filename": target.name,
+            "message": f"已归档至笔记库：{target.name}",
+        }
+
     def _monitor_loop(self, stop_event: Optional[threading.Event] = None) -> None:
         event = stop_event or self._stop_monitor
         current_thread = threading.current_thread()
@@ -949,6 +1081,7 @@ class GUIStateManager:
         end = datetime.combine(target, dt_time.max)
         summary = None
         hot_words: List[Dict[str, Any]] = []
+        interactions: List[Dict[str, Any]] = []
         with self._db_lock:
             if self.reader.connected:
                 messages = self.reader.read_range(group_id, group["name"], start, end)
@@ -960,6 +1093,7 @@ class GUIStateManager:
                         if not self.engine.is_system_message(m.content, m.msg_type)
                     ]
                     hot_words = extract_hot_words(valid_msgs, top_n=12)
+                    interactions = extract_interactions(valid_msgs, top_n=8)
                 finally:
                     messages.clear()
         if summary is None:
@@ -969,7 +1103,7 @@ class GUIStateManager:
                 "group_name": group["name"], "date": day, "total_messages": 0,
                 "total_members": 0, "total_words": 0, "peak_hour": None,
                 "peak_hour_count": 0, "leaderboard": [], "hourly_distribution": [0] * 24,
-                "hot_words": [], "text_brief": "",
+                "hot_words": [], "interactions": [], "text_brief": "",
             }
         payload = _summary_json(
             summary,
@@ -977,6 +1111,7 @@ class GUIStateManager:
             self.account_info.get("wxid", ""),
         )
         payload["hot_words"] = hot_words
+        payload["interactions"] = interactions
         reporter = getattr(self, "reporter", None)
         payload["text_brief"] = (
             reporter.generate_text_brief(summary)
@@ -1406,6 +1541,7 @@ class GUIStateManager:
                         bound = str(group_templates.get(group_id) or "").strip().lower()
                         if bound in SUMMARY_TEMPLATES:
                             per_group_tpl = bound
+                    self_names = self._self_names_for_group(group_id)
                     result = summarize_messages(
                         client, group["name"], start, end, messages, progress,
                         cancel_event=cancel_event,
@@ -1414,6 +1550,7 @@ class GUIStateManager:
                         keyword=clean_keyword,
                         recent_limit=effective_recent_limit,
                         redact_pii=effective_redact,
+                        self_names=self_names,
                     )
                     with self._summary_job_lock:
                         job["results"][group_id] = {
@@ -1471,6 +1608,21 @@ class GUIStateManager:
                             group_name=g_name,
                             event="summary",
                         )
+            if (
+                automatic
+                and has_results
+                and settings is not None
+                and callable(getattr(settings, "get", None))
+                and settings.get("vault_auto_schedule", False)
+                and str(settings.get("vault_dir", "") or "").strip()
+            ):
+                with self._summary_job_lock:
+                    group_ids_done = list(job["results"].keys())
+                for done_gid in group_ids_done:
+                    try:
+                        self.save_summary_to_vault(job_id, done_gid)
+                    except Exception as exc:
+                        LOGGER.warning("定时总结自动归档笔记库失败（已忽略）：%s", exc)
 
         def worker():
             try:
@@ -1844,6 +1996,10 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     text = result.get("wechat_text") or summary_to_wechat_text(summary_meta)
                     ext = "txt"
                     mime = "text/plain; charset=utf-8"
+                elif fmt == "obsidian":
+                    text = summary_to_obsidian_markdown(summary_meta)
+                    ext = "md"
+                    mime = "text/markdown; charset=utf-8"
                 elif fmt == "txt":
                     text = _markdown_to_plain_text(result["markdown"])
                     ext = "txt"
@@ -2007,6 +2163,52 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 provider_id = str(payload.get("provider_id") or "").strip()
                 custom_prompt = str(payload.get("custom_prompt") or "").strip()[:800]
                 return self._json(manager.combine_summary_job(job_id, provider_id=provider_id, custom_prompt=custom_prompt))
+            if path == "/api/summary/text":
+                raw_text = str(payload.get("text") or "")
+                title = str(payload.get("title") or "粘贴文本")
+                provider_id = str(payload.get("provider_id") or "")
+                template_id = str(payload.get("template_id") or "").strip().lower()
+                custom_prompt = str(payload.get("custom_prompt") or "").strip()[:1000]
+                redact_pii = bool(payload.get("redact_pii", manager.settings.get("redact_pii", False)))
+                return self._json(
+                    manager.summarize_pasted_text(
+                        raw_text,
+                        title,
+                        provider_id,
+                        template_id=template_id,
+                        custom_prompt=custom_prompt,
+                        redact_pii=redact_pii,
+                    )
+                )
+            if path == "/api/summary/save-vault":
+                job_id = str(payload.get("id") or payload.get("job_id") or "").strip()
+                group_id = str(payload.get("group_id") or "").strip()
+                vault_dir = str(payload.get("vault_dir") or "").strip()
+                return self._json(manager.save_summary_to_vault(job_id, group_id, vault_dir_override=vault_dir))
+            if path == "/api/settings/vault":
+                raw_dir = str(payload.get("vault_dir") or "").replace("\x00", "").strip()
+                auto_sched = bool(payload.get("vault_auto_schedule", False))
+                resolved_dir = ""
+                if raw_dir:
+                    p = Path(raw_dir).expanduser().resolve()
+                    if not p.exists() or not p.is_dir():
+                        raise ValueError(f"归档目录不存在或不是有效文件夹：{p}")
+                    resolved_dir = str(p)
+                manager.settings.update({
+                    "vault_dir": resolved_dir,
+                    "vault_auto_schedule": bool(auto_sched and resolved_dir),
+                })
+                return self._json({
+                    "success": True,
+                    "vault_dir": resolved_dir,
+                    "vault_auto_schedule": bool(auto_sched and resolved_dir),
+                })
+            if path == "/api/settings/poster-theme":
+                theme = str(payload.get("poster_theme") or "deepseek").strip().lower()
+                if theme not in {"deepseek", "newspaper", "minimal", "terminal"}:
+                    raise ValueError("不支持的海报风格")
+                manager.settings.set("poster_theme", theme)
+                return self._json({"success": True, "poster_theme": theme})
             if path == "/api/settings/watch-keywords":
                 cleaned_kw = _parse_watch_keywords(payload.get("keywords", ""))
                 updates: Dict[str, Any] = {"watch_keywords": cleaned_kw}

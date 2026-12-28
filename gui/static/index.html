@@ -218,6 +218,12 @@
             <div class="action-row summary-action-row">
               <button id="btnRunSummary" type="button" class="btn btn-deepseek">立即开始总结</button>
               <button id="btnCancelSummary" type="button" class="btn btn-danger-ghost hidden">取消总结</button>
+              <select id="posterThemeSelect" class="form-control poster-theme-select" aria-label="长图海报风格" title="切换 2x 长图海报视觉主题">
+                <option value="deepseek">海报风格：深海鲸鱼</option>
+                <option value="newspaper">海报风格：早报纸媒</option>
+                <option value="minimal">海报风格：极简白卡</option>
+                <option value="terminal">海报风格：极客终端</option>
+              </select>
               <select id="summaryHistorySelect" class="form-control summary-history-select hidden" aria-label="本次会话历史总结"></select>
             </div>
           </div>
@@ -288,12 +294,13 @@
         <article id="explorePanel" class="panel glass-card search-panel">
           <div class="panel-header">
             <div class="section-heading">
-              <h2>本地检索 · AI 问问群聊</h2>
-              <p>基于已选群聊与当前总结时段纯内存分析，零正文落盘</p>
+              <h2>本地检索 · AI 问问群聊 · 粘贴文本总结</h2>
+              <p>纯内存检索问答，支持任意复制粘贴的私聊/会议记录直接总结，零正文落盘</p>
             </div>
             <div class="mode-tabs" role="tablist" aria-label="探索模式">
               <button id="tabBtnSearch" type="button" class="mode-tab active" role="tab" aria-selected="true">关键词搜索</button>
               <button id="tabBtnAsk" type="button" class="mode-tab" role="tab" aria-selected="false">问问群聊</button>
+              <button id="tabBtnPaste" type="button" class="mode-tab" role="tab" aria-selected="false">粘贴文本总结</button>
             </div>
           </div>
 
@@ -322,6 +329,16 @@
             </div>
             <div id="askResult" class="ask-result hidden"></div>
           </div>
+
+          <div id="tabPanePaste" class="tab-pane hidden">
+            <div class="paste-controls">
+              <input id="pasteTitleInput" class="form-control" placeholder="主题名称（可选，如：客户私聊记录 / 周会纪要）" aria-label="粘贴文本主题" autocomplete="off">
+              <textarea id="pasteTextInput" class="form-control paste-textarea" rows="5" placeholder="粘贴任意微信复制的聊天记录、转发记录、私聊或会议纪要（无需连接微信即可总结；复用上方已选 AI 平台、模板与脱敏开关）"></textarea>
+              <div class="action-row right">
+                <button id="btnSummarizePaste" type="button" class="btn btn-deepseek">🐳 AI 总结粘贴文本</button>
+              </div>
+            </div>
+          </div>
         </article>
 
         <article class="panel glass-card">
@@ -349,6 +366,10 @@
           <div id="hotWordsWrap" class="hot-words-wrap hidden">
             <span class="sub-section-label">今日高频热词（点击即搜）</span>
             <div id="hotWordsRow" class="hot-words-row"></div>
+          </div>
+          <div id="interactionsWrap" class="hot-words-wrap hidden">
+            <span class="sub-section-label">今日高频互动（引用回复 / @提及）</span>
+            <div id="interactionsRow" class="hot-words-row"></div>
           </div>
           <div id="trendWrap" class="trend-wrap hidden">
             <div class="trend-header">
@@ -469,6 +490,15 @@
             <button id="btnSaveWebhook" type="button" class="btn btn-primary">保存 Webhook</button>
             <button id="btnTestWebhook" type="button" class="btn btn-secondary">测试推送</button>
             <button id="btnClearWebhook" type="button" class="btn btn-danger-ghost">清空</button>
+          </div>
+          <hr class="settings-divider">
+          <h3>Obsidian / 本地笔记库归档（可选）</h3>
+          <label>笔记库文件夹路径<input id="vaultDirInput" class="form-control" placeholder="留空不启用；例如 D:\Obsidian\Vault\群聊总结" autocomplete="off" spellcheck="false"></label>
+          <div class="checkbox-row compact-checks">
+            <label><input id="vaultAutoSchedule" type="checkbox"> 每日定时总结完成后自动归档为 Markdown 笔记</label>
+          </div>
+          <div class="action-row">
+            <button id="btnSaveVault" type="button" class="btn btn-secondary">保存归档目录</button>
           </div>
           <div class="security-note">API Key、代理密码与 Webhook 地址/密钥均通过 Windows DPAPI 加密存储在本机，不会返回页面或写入日志。</div>
           <div class="action-row">

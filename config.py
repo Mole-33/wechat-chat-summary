@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 APP_NAME = "微信群聊 AI 总结助手"
-APP_VERSION = "1.5"
+APP_VERSION = "1.6"
 GITHUB_REPOSITORY = "Mole-33/wechat-chat-summary"
 
 if getattr(sys, "frozen", False):
@@ -60,6 +60,9 @@ DEFAULT_CONFIG = {
     "watch_cooldown_seconds": 60,
     "webhook_kind": "wecom",
     "webhook_auto_schedule": False,
+    "vault_dir": "",
+    "vault_auto_schedule": False,
+    "poster_theme": "deepseek",
 }
 
 PROVIDER_DEFAULTS = {

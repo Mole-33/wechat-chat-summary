@@ -32,8 +32,68 @@ _SYSTEM_REGEXES = (
 _URL_RE = re.compile(r"https?://\S+", re.I)
 _PLACEHOLDER_RE = re.compile(r"\[(?:图片|语音|视频|动画表情|表情|链接|文件|位置|红包|通话|系统消息)[^\]]*\]")
 _MENTION_RE = re.compile(r"@[^\s\u2005]{1,32}")
+_QUOTE_TARGET_RE = re.compile(r"\[引用\s+([^:\]]{1,40})(?::|\])")
+_AT_TARGET_RE = re.compile(r"@([^\s\u2005@，,。!！?？:：;；]{1,24})")
 _EN_WORD_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_.\-]{1,23}\b")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+
+
+def extract_interactions(messages: List[ChatMessage], top_n: int = 8) -> List[Dict]:
+    """Extract ephemeral top directed reply/@mention interaction pairs locally in memory."""
+    if not messages:
+        return []
+    pair_counts: Counter = Counter()
+    reply_counts: Counter = Counter()
+    known_nicks = {
+        str(m.sender_nickname or "").strip()
+        for m in messages
+        if str(m.sender_nickname or "").strip() not in {"", "系统", "未知成员", "未知昵称"}
+    }
+    for msg in messages:
+        sender = str(msg.sender_nickname or "").strip()
+        if not sender or sender in {"系统", "未知成员", "未知昵称"}:
+            continue
+        text = str(msg.content or "")
+        if not text:
+            continue
+        seen_targets = set()
+        for q_match in _QUOTE_TARGET_RE.finditer(text):
+            target = q_match.group(1).strip()
+            if target and target != sender and target not in {"所有人", "全体成员"}:
+                if target not in seen_targets:
+                    seen_targets.add(target)
+                    pair_counts[(sender, target)] += 1
+                    reply_counts[(sender, target)] += 1
+        for at_match in _AT_TARGET_RE.finditer(text):
+            raw_target = at_match.group(1).strip()
+            if not raw_target or raw_target == sender or raw_target in {"所有人", "全体成员"}:
+                continue
+            target = raw_target
+            if target not in known_nicks:
+                # Match longest known group member prefix for @NickName followed by punctuation/text.
+                matched_nick = max(
+                    (n for n in known_nicks if raw_target.startswith(n) and len(n) >= 2),
+                    key=len,
+                    default="",
+                )
+                if matched_nick:
+                    target = matched_nick
+            if target != sender and target not in seen_targets:
+                seen_targets.add(target)
+                pair_counts[(sender, target)] += 1
+    ranked = sorted(
+        pair_counts.items(),
+        key=lambda item: (-item[1], -reply_counts.get(item[0], 0), item[0][0], item[0][1]),
+    )
+    return [
+        {
+            "from": src,
+            "to": dst,
+            "count": int(cnt),
+            "replies": int(reply_counts.get((src, dst), 0)),
+        }
+        for (src, dst), cnt in ranked[: max(1, int(top_n or 8))]
+    ]
 
 _HOT_WORD_STOPWORDS = frozenset({
     "我们", "你们", "他们", "她们", "大家", "这个", "那个", "这些", "那些", "什么",
