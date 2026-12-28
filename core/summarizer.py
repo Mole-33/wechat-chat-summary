@@ -115,6 +115,15 @@ def _strip_reasoning_blocks(content: str) -> str:
     return text
 
 
+_SUMMARY_KEYS = frozenset({
+    "core_summary",
+    "topics",
+    "decisions",
+    "action_items",
+    "links_files",
+    "open_questions",
+    "active_members",
+})
 _LIST_ITEM_TEXT_KEYS = {
     "topics": ("title", "summary"),
     "decisions": ("text",),
@@ -164,6 +173,22 @@ def _normalize_summary_dict(parsed: Dict | None, fallback_text: str = "") -> Dic
     return defaults
 
 
+def _scan_summary_json(text: str) -> Optional[Dict]:
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        idx = text.find("{", pos)
+        if idx < 0:
+            return None
+        try:
+            candidate, _end = decoder.raw_decode(text, idx)
+            if isinstance(candidate, dict) and _SUMMARY_KEYS.intersection(candidate):
+                return candidate
+        except json.JSONDecodeError:
+            pass
+        pos = idx + 1
+
+
 def _try_parse_json(content: str) -> Tuple[Dict, bool]:
     cleaned = _strip_reasoning_blocks(content)
     text = cleaned.lstrip("\ufeff")
@@ -178,32 +203,24 @@ def _try_parse_json(content: str) -> Tuple[Dict, bool]:
         pass
 
     # Tolerate leading/trailing prose or notes around a valid JSON object without
-    # spending an extra repair API call.
-    decoder = json.JSONDecoder()
-    pos = 0
-    while True:
-        idx = text.find("{", pos)
-        if idx < 0:
-            break
-        try:
-            candidate, _end = decoder.raw_decode(text, idx)
-            if isinstance(candidate, dict):
-                return _normalize_summary_dict(candidate), True
-        except json.JSONDecodeError:
-            pass
-        pos = idx + 1
+    # modifying string contents or spending an extra repair API call; require at
+    # least one schema key so an inner topic/evidence sub-dict never hijacks it.
+    candidate = _scan_summary_json(text)
+    if candidate is not None:
+        return _normalize_summary_dict(candidate), True
 
-    # Last-resort cleanup for common LLM trailing commas inside JSON objects/arrays.
-    start_idx = text.find("{")
-    end_idx = text.rfind("}")
-    if 0 <= start_idx < end_idx:
-        repaired_text = _TRAILING_COMMA_RE.sub(r"\1", text[start_idx : end_idx + 1])
+    # Fallback: strip common LLM trailing commas inside objects/arrays, then re-parse.
+    repaired = _TRAILING_COMMA_RE.sub(r"\1", text)
+    if repaired != text:
         try:
-            parsed = json.loads(repaired_text)
-            if isinstance(parsed, dict):
+            parsed = json.loads(repaired)
+            if isinstance(parsed, dict) and (not parsed or _SUMMARY_KEYS.intersection(parsed)):
                 return _normalize_summary_dict(parsed), True
         except json.JSONDecodeError:
             pass
+        candidate = _scan_summary_json(repaired)
+        if candidate is not None:
+            return _normalize_summary_dict(candidate), True
 
     return _normalize_summary_dict(None, fallback_text=cleaned), False
 

@@ -266,6 +266,27 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertEqual(len(parsed["action_items"]), 1)
         self.assertEqual(parsed["action_items"][0]["task"], "发版")
 
+    def test_json_parser_does_not_accept_inner_evidence_dict_on_truncated_outer_json(self):
+        from core.summarizer import _try_parse_json
+
+        truncated = '{"core_summary": "总结", "decisions": [{"text": "发布", "evidence": [{"sender": "张三", "quote": "同意"}]}'
+        _parsed, ok = _try_parse_json(truncated)
+        self.assertFalse(ok)
+
+    def test_json_parser_preserves_string_commas_and_handles_prose_with_braces(self):
+        from core.summarizer import _try_parse_json
+
+        with_prose = '分析如下：{"core_summary": "保留, }原样", "topics": []} 以上。'
+        parsed, ok = _try_parse_json(with_prose)
+        self.assertTrue(ok)
+        self.assertEqual(parsed["core_summary"], "保留, }原样")
+
+        with_brace_prose = '提示 {示例} 结果：{"core_summary": "总结", "topics": [{"title": "A", "summary": "B",},]}'
+        parsed2, ok2 = _try_parse_json(with_brace_prose)
+        self.assertTrue(ok2)
+        self.assertEqual(parsed2["core_summary"], "总结")
+        self.assertEqual(len(parsed2["topics"]), 1)
+
     def test_api_key_is_dpapi_encrypted(self):
         settings = SettingsStore(Path(self.tmp.name) / "settings.json", Path(self.tmp.name) / "secrets.bin")
         profile = settings.upsert_provider({
