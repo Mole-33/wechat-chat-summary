@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections import defaultdict
-from typing import Dict, List
+from collections import Counter, defaultdict
+from typing import Dict, List, Tuple
 
 from core.models import ChatMessage, GroupDailySummary, MemberDailyStat
 
@@ -27,6 +27,100 @@ _SYSTEM_REGEXES = (
     re.compile(r"^.{1,40}解散了群聊$"),
     re.compile(r"^(?:以下为新消息|以上是历史消息|以上是打招呼的内容|你们已经是好友了，现在可以开始聊天了|.{1,40}加入了群聊，快和他打招呼吧)$"),
 )
+
+
+_URL_RE = re.compile(r"https?://\S+", re.I)
+_PLACEHOLDER_RE = re.compile(r"\[(?:图片|语音|视频|动画表情|表情|链接|文件|位置|红包|通话|系统消息)[^\]]*\]")
+_MENTION_RE = re.compile(r"@[^\s\u2005]{1,32}")
+_EN_WORD_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_.\-]{1,23}\b")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+
+_HOT_WORD_STOPWORDS = frozenset({
+    "我们", "你们", "他们", "她们", "大家", "这个", "那个", "这些", "那些", "什么",
+    "怎么", "为什么", "不是", "可以", "没有", "已经", "现在", "就是", "还是", "但是",
+    "因为", "所以", "如果", "应该", "需要", "觉得", "感觉", "知道", "一下", "一个",
+    "一些", "一样", "一直", "一起", "有点", "有些", "可能", "比较", "非常", "真的",
+    "哈哈", "哈哈哈", "哈哈哈哈", "好的", "收到", "谢谢", "感谢", "辛苦", "明白", "了解",
+    "没问题", "可以的", "不知道", "不好意思", "恭喜", "加油", "赞", "牛逼", "厉害", "确实",
+    "今天", "明天", "昨天", "上午", "下午", "晚上", "刚才", "待会", "目前", "这边", "那边",
+    "那里", "这里", "时候", "问题", "东西", "事情", "地方", "直接", "自己", "别人", "其实",
+    "不过", "然后", "而且", "或者", "以及", "还有", "这样", "那样", "的话", "一下吧",
+    "http", "https", "www", "com", "cn", "net", "org", "html", "the", "and", "for", "with",
+})
+_STOP_EDGE_CHARS = frozenset("的了是在我有他和就不人都一这中大来上个到说们为子你地出也时年得就那要下以生会自着去之过家学对可她里后小么心多天而能好都然没日于起还发成事只作当想看文无开手十用主行方又如前所本见经头面公同三已老从动两长知民样现分将外但身些与高意进把法此实回二理美点月明其种声全工己话儿者向情部正名定女问力机给等几很业最间新什打便位因重被走电四第门相次东政海口使教西再平真听世气信北少关并内加化由却代军产入先山五太水万市眼体别处总才场师书比住员九笑性通目华报立马命张活难神数常提感建月")
+
+
+def extract_hot_words(messages: List[ChatMessage], top_n: int = 12) -> List[Dict]:
+    """Extract ephemeral top keywords/phrases locally without external NLP deps or LLM calls."""
+    if not messages:
+        return []
+    en_counts: Counter = Counter()
+    ngram_counts: Counter = Counter()
+    for msg in messages:
+        text = str(msg.content or "").strip()
+        if not text:
+            continue
+        cleaned = _URL_RE.sub(" ", text)
+        cleaned = _PLACEHOLDER_RE.sub(" ", cleaned)
+        cleaned = _MENTION_RE.sub(" ", cleaned)
+
+        seen_in_msg = set()
+        for raw_en in _EN_WORD_RE.findall(cleaned):
+            low = raw_en.lower().strip("._-")
+            if len(low) < 2 or low in _HOT_WORD_STOPWORDS or low.isdigit():
+                continue
+            if low not in seen_in_msg:
+                seen_in_msg.add(low)
+                en_counts[raw_en if any(ch.isupper() for ch in raw_en) else low] += 1
+
+        for run in _CJK_RUN_RE.findall(cleaned):
+            run_len = len(run)
+            if 2 <= run_len <= 4:
+                if run not in _HOT_WORD_STOPWORDS and run[0] not in _STOP_EDGE_CHARS and run[-1] not in _STOP_EDGE_CHARS:
+                    if run not in seen_in_msg:
+                        seen_in_msg.add(run)
+                        ngram_counts[run] += 1
+                continue
+            limit_len = min(run_len, 40)
+            for n in (2, 3):
+                for i in range(0, limit_len - n + 1):
+                    gram = run[i : i + n]
+                    if gram in _HOT_WORD_STOPWORDS:
+                        continue
+                    if gram[0] in _STOP_EDGE_CHARS or gram[-1] in _STOP_EDGE_CHARS:
+                        continue
+                    if len(set(gram)) == 1:
+                        continue
+                    if gram not in seen_in_msg:
+                        seen_in_msg.add(gram)
+                        ngram_counts[gram] += 1
+
+    merged: Dict[str, int] = {}
+    canonical_en: Dict[str, Tuple[str, int]] = {}
+    for word, cnt in en_counts.items():
+        low = word.lower()
+        prev_word, prev_cnt = canonical_en.get(low, (word, 0))
+        canonical_en[low] = (prev_word if prev_cnt >= cnt else word, prev_cnt + cnt)
+    for word, cnt in canonical_en.values():
+        merged[word] = cnt
+
+    cjk_items = [(w, c) for w, c in ngram_counts.items() if c >= 2]
+    trigrams = {w: c for w, c in cjk_items if len(w) >= 3}
+    for w, c in cjk_items:
+        if len(w) == 2 and any(w in tri and tc >= c * 0.75 for tri, tc in trigrams.items()):
+            continue
+        merged[w] = c
+
+    ranked = sorted(
+        ((w, c) for w, c in merged.items() if c >= 2),
+        key=lambda item: (-item[1], -len(item[0]), item[0]),
+    )
+    if not ranked and len(messages) >= 2:
+        ranked = sorted(
+            ((w, c) for w, c in list(canonical_en.values()) + list(ngram_counts.items())),
+            key=lambda item: (-item[1], -len(item[0]), item[0]),
+        )
+    return [{"word": w, "count": int(c)} for w, c in ranked[: max(1, int(top_n or 12))]]
 
 
 class StatsEngine:

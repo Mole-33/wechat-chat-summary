@@ -1115,6 +1115,111 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         _, _, js_bytes = self._raw_request("GET", "/app.js")
         self.assertIn("复制微信纯文本", js_bytes.decode("utf-8"))
 
+    def test_ask_endpoint_trend_badges_and_message_export(self):
+        from core.models import ChatMessage, GroupDailySummary, MemberDailyStat
+        from core.stats_engine import StatsEngine
+        from gui.server import _summary_json
+
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+        self.manager.groups = {"g1@chatroom": {"id": "g1@chatroom", "name": "研发群"}}
+        self.manager.engine = StatsEngine(filter_system_messages=True)
+
+        # Badges on leaderboard rows.
+        summary = GroupDailySummary(
+            group_name="研发群",
+            date_str="2026-09-17",
+            total_messages=8,
+            total_members_spoke=2,
+            total_words=160,
+            member_stats=[
+                MemberDailyStat(
+                    nickname="早起冠军", member_key="k1", message_count=5, total_words=120,
+                    ratio=0.625, first_msg_time="07:30:00", last_msg_time="21:00:00", rank=1,
+                ),
+                MemberDailyStat(
+                    nickname="夜猫子", member_key="k2", message_count=3, total_words=40,
+                    ratio=0.375, first_msg_time="10:00:00", last_msg_time="23:15:00", rank=2,
+                ),
+            ],
+        )
+        rendered = _summary_json(summary)
+        self.assertIn("话痨冠军", rendered["leaderboard"][0]["badges"])
+        self.assertIn("早起", rendered["leaderboard"][0]["badges"])
+        self.assertIn("夜猫子", rendered["leaderboard"][1]["badges"])
+
+        # Trend endpoint returns chronological daily counts.
+        self.manager.storage.replace_daily_summary("g1@chatroom", summary)
+        self.manager.storage.replace_daily_summary(
+            "g1@chatroom",
+            GroupDailySummary(group_name="研发群", date_str="2026-09-18", total_messages=15, total_members_spoke=4, total_words=300),
+        )
+        st_t, _, body_t = self._raw_request("GET", "/api/stats/trend?group_id=g1@chatroom&days=14", headers=auth)
+        self.assertEqual(st_t, 200)
+        trend = json.loads(body_t)["trend"]
+        self.assertEqual([t["date"] for t in trend], ["2026-09-17", "2026-09-18"])
+        self.assertEqual(trend[1]["total_messages"], 15)
+
+        # Export messages endpoint (md / txt / json) + keyword filter.
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda _gid, _gname, _s, _e: [
+                ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", "周五发布 v1.4", sender_id="u1"),
+                ChatMessage(datetime(2026, 9, 17, 10, 5), "研发群", "李四", "中午吃面", sender_id="u2"),
+            ],
+        )
+        st_e, headers_e, body_e = self._raw_request(
+            "GET",
+            "/api/messages/export?group_id=g1@chatroom&start=2026-09-17T00:00&end=2026-09-17T23:59&format=md&keyword=v1.4",
+            headers=auth,
+        )
+        self.assertEqual(st_e, 200)
+        self.assertIn("text/markdown", headers_e.get("Content-Type", ""))
+        exported_md = body_e.decode("utf-8")
+        self.assertIn("周五发布 v1.4", exported_md)
+        self.assertNotIn("中午吃面", exported_md)
+
+        # Ask Q&A endpoint.
+        class FakeClient:
+            profile = {}
+
+            def chat(self, _s, _u):
+                return {
+                    "content": json.dumps({
+                        "answer": "计划在周五发布 v1.4。",
+                        "found": True,
+                        "evidence": [{"group": "研发群", "sender": "张三", "time": "2026-09-17 10:00:00", "quote": "周五发布 v1.4"}],
+                    }, ensure_ascii=False),
+                    "usage": {"total_tokens": 50},
+                }
+
+        self.manager._client = lambda _pid, require_model=False: FakeClient()
+        st_a, _, body_a = self._raw_request(
+            "POST",
+            "/api/chat/ask",
+            body=json.dumps({
+                "group_ids": ["g1@chatroom"],
+                "start": "2026-09-17T00:00",
+                "end": "2026-09-17T23:59",
+                "provider_id": "p1",
+                "question": "什么时候发布 v1.4？",
+            }).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_a, 200)
+        qa = json.loads(body_a)
+        self.assertTrue(qa["found"])
+        self.assertIn("v1.4", qa["answer"])
+
+        # Static UI hooks present.
+        _, _, html_bytes = self._raw_request("GET", "/")
+        html_text = html_bytes.decode("utf-8")
+        for needle in ('id="tabBtnAsk"', 'id="btnAskChat"', 'id="summaryRedactPii"', 'id="summaryRecentLimit"', 'id="hotWordsRow"', 'id="trendChart"'):
+            self.assertIn(needle, html_text)
+        _, _, js_bytes = self._raw_request("GET", "/app.js")
+        js_text = js_bytes.decode("utf-8")
+        for needle in ("renderSummaryPosterCanvas", "copySummaryPosterPng", "askGroupChat", "loadStatsTrend"):
+            self.assertIn(needle, js_text)
+
 
 if __name__ == "__main__":
     unittest.main()

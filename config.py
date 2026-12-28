@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 APP_NAME = "微信群聊 AI 总结助手"
-APP_VERSION = "1.3"
+APP_VERSION = "1.4"
 GITHUB_REPOSITORY = "Mole-33/wechat-chat-summary"
 
 if getattr(sys, "frozen", False):
@@ -52,6 +52,7 @@ DEFAULT_CONFIG = {
     "first_backfill": {},
     "summary_template": "general",
     "custom_prompt": "",
+    "redact_pii": False,
 }
 
 PROVIDER_DEFAULTS = {

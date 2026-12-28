@@ -252,6 +252,32 @@ class StorageManager:
             hourly_distribution=hourly,
         )
 
+    def get_group_trend(self, group_id: str, days: int = 14) -> List[Dict]:
+        """Return recent cached daily aggregate counts for multi-day trend display."""
+        if not group_id:
+            return []
+        cap = max(1, min(int(days or 14), 60))
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                """SELECT date_str, total_messages, total_members, total_words
+                FROM daily_group_stats
+                WHERE group_id=?
+                ORDER BY date_str DESC
+                LIMIT ?""",
+                (group_id, cap),
+            ).fetchall()
+        result = [
+            {
+                "date": str(row["date_str"]),
+                "total_messages": int(row["total_messages"] or 0),
+                "total_members": int(row["total_members"] or 0),
+                "total_words": int(row["total_words"] or 0),
+            }
+            for row in rows
+        ]
+        result.reverse()
+        return result
+
     def get_all_groups(self) -> List[Dict[str, str]]:
         """Return one entry per group_id using the most recent group_name."""
         with self._get_connection() as conn:
