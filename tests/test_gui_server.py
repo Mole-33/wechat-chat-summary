@@ -2374,6 +2374,78 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertIn("resume-partial-group", js_t)
         self.assertIn("一键断点补全", js_t)
 
+    def test_v19_security_redaction_temp_cleanup_and_pyinstaller_slimming(self):
+        import tempfile
+        from pathlib import Path
+        from gui.server import _scrub_sensitive_text
+
+        # 1. Error responses & /api/diagnostics scrub API keys, webhook tokens, proxy passwords & Windows user paths.
+        leaky = (
+            r"读取 C:\Users\Alice\Documents\secret.db 失败: "
+            "sk-proj-1234567890abcdef Bearer supersecrettoken "
+            "https://open.feishu.cn/open-apis/bot/v2/hook/abc123456789 "
+            "https://oapi.dingtalk.com/robot/send?access_token=ding999888 "
+            "http://bob:p4ssw0rd@127.0.0.1:7890"
+        )
+        scrubbed = _scrub_sensitive_text(leaky)
+        for secret in ("Alice", "sk-proj-1234567890abcdef", "supersecrettoken", "abc123456789", "ding999888", "p4ssw0rd"):
+            self.assertNotIn(secret, scrubbed)
+        self.assertIn("%USERPROFILE%", scrubbed)
+
+        self.manager.monitor_error = leaky
+        self.manager.storage.set_meta("schedule_last_error", leaky)
+        status, _, body = self._raw_request("GET", "/api/diagnostics")
+        self.assertEqual(status, 200)
+        diag_text = body.decode("utf-8")
+        for secret in ("Alice", "sk-proj-1234567890abcdef", "supersecrettoken", "abc123456789", "ding999888", "p4ssw0rd"):
+            self.assertNotIn(secret, diag_text)
+        self.assertIn("%USERPROFILE%", diag_text)
+
+        # Log filter also masks local user profile paths & webhook /hook/ tokens.
+        log_clean = gui_app._redact_log_text(leaky)
+        for secret in ("Alice", "sk-proj-1234567890abcdef", "abc123456789", "p4ssw0rd"):
+            self.assertNotIn(secret, log_clean)
+        self.assertIn("%USERPROFILE%", log_clean)
+
+        # 2. cleanup_stale_temp_artifacts reclaims orphan .tmp files and crashed wechat-ai-summary-* temp dirs
+        #    while preserving active non-temp files and unrelated temp directories.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            logs_dir = root / "logs"
+            runtime_dir = root / "runtime"
+            temp_root = root / "sys_temp"
+            for d in (data_dir, logs_dir, runtime_dir, temp_root):
+                d.mkdir(parents=True, exist_ok=True)
+            orphan_tmp = data_dir / "settings.json.tmp"
+            orphan_tmp.write_text("partial", encoding="utf-8")
+            real_cfg = data_dir / "settings.json"
+            real_cfg.write_text("{}", encoding="utf-8")
+            crashed_dir = temp_root / "wechat-ai-summary-dead123"
+            crashed_dir.mkdir()
+            (crashed_dir / "decrypted.db").write_bytes(b"db")
+            unrelated_dir = temp_root / "other-app-temp"
+            unrelated_dir.mkdir()
+
+            stats = gui_app.cleanup_stale_temp_artifacts(
+                data_dir=data_dir,
+                logs_dir=logs_dir,
+                runtime_dir=runtime_dir,
+                temp_root=temp_root,
+                max_age_seconds=0.0,
+            )
+            self.assertEqual(stats["removed_files"], 1)
+            self.assertEqual(stats["removed_dirs"], 1)
+            self.assertFalse(orphan_tmp.exists())
+            self.assertTrue(real_cfg.exists())
+            self.assertFalse(crashed_dir.exists())
+            self.assertTrue(unrelated_dir.exists())
+
+        # 3. PyInstaller packaging script excludes heavy unused stdlib/test modules to keep EXE lean.
+        build_ps1 = (Path(__file__).resolve().parent.parent / "tools" / "build_portable.ps1").read_text(encoding="utf-8")
+        for mod in ("unittest", "pydoc", "doctest", "pdb", "xmlrpc", "pip", "setuptools", "test"):
+            self.assertIn(f'"{mod}"', build_ps1)
+
 
 if __name__ == "__main__":
     unittest.main()

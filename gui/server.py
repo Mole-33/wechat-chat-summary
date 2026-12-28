@@ -71,6 +71,23 @@ except ImportError:  # pragma: no cover - backwards compatibility with older ai_
 
 LOGGER = logging.getLogger("wechat_ai_summary")
 SESSION_COOKIE_NAME = "wechat_ai_session"
+_SENSITIVE_SCRUB_PATTERNS = (
+    (re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b"), "[已脱敏密钥]"),
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-~+/=]{8,}"), r"\1[已脱敏令牌]"),
+    (re.compile(r"(?i)(/hook/)[A-Za-z0-9._\-]{8,}"), r"\1[已脱敏令牌]"),
+    (re.compile(r"(?i)([?&](?:token|key|sign|access_token|secret)=)[^&\s\"']+"), r"\1[已脱敏]"),
+    (re.compile(r"(https?://)([^:@\s/]+):([^@\s/]+)@"), r"\1\2:[已脱敏]@"),
+    (re.compile(r"(?i)[A-Za-z]:\\Users\\[^\\/\s\"']+"), "%USERPROFILE%"),
+    (re.compile(r"(?i)(?:/Users|/home)/[^/\s\"']+"), "~"),
+)
+
+
+def _scrub_sensitive_text(value: object) -> str:
+    """Redact secrets, webhook tokens, proxy passwords, and local user profile paths from API/diagnostics output."""
+    text = str(value or "")
+    for pattern, repl in _SENSITIVE_SCRUB_PATTERNS:
+        text = pattern.sub(repl, text)
+    return text
 SESSION_HEADER_NAME = "X-Session-Token"
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _PUBLIC_API_PATHS = {"/api/heartbeat"}
@@ -369,7 +386,7 @@ class GUIStateManager:
             "connecting": bool(getattr(self, "_connecting", False)),
             "account": account,
             "is_monitoring": is_monitoring,
-            "monitor_error": monitor_error,
+            "monitor_error": _scrub_sensitive_text(monitor_error),
             "startup_state": self.startup_state,
             "startup_message": self.startup_message,
             "selected_groups": selected,
@@ -1839,8 +1856,9 @@ class GUIStateManager:
                         return
                     except Exception as exc:
                         with self._summary_job_lock:
+                            safe_err = _scrub_sensitive_text(exc)
                             for group_id in group_ids:
-                                job["errors"][group_id] = str(exc)
+                                job["errors"][group_id] = safe_err
                             job["status"] = "failed"
                             job["stage"] = "failed"
                             job["progress"] = 100
@@ -1986,7 +2004,7 @@ class GUIStateManager:
                     if is_cancelled():
                         return
                     with self._summary_job_lock:
-                        job["errors"][group_id] = str(exc)
+                        job["errors"][group_id] = _scrub_sensitive_text(exc)
                 finally:
                     messages.clear()
                 with self._summary_job_lock:
@@ -2088,7 +2106,7 @@ class GUIStateManager:
                 LOGGER.exception("总结任务意外失败：%s", job_id)
                 with self._summary_job_lock:
                     job = self.summary_jobs[job_id]
-                    job["errors"]["_global"] = str(exc)
+                    job["errors"]["_global"] = _scrub_sensitive_text(exc)
                     job["status"] = "failed"
                     job["stage"] = "failed"
                     job["progress"] = 100
@@ -2389,7 +2407,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
         else:
             LOGGER.exception("本地接口处理失败：%s", self.path)
             code = 500
-        self._json({"success": False, "message": str(exc)}, code)
+        self._json({"success": False, "message": _scrub_sensitive_text(exc)}, code)
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -2471,7 +2489,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     "frozen": bool(getattr(sys, "frozen", False)),
                     "wechat_connected": bool(getattr(manager.reader, "connected", False)),
                     "is_monitoring": bool(getattr(manager, "is_monitoring", False)),
-                    "monitor_error": str(getattr(manager, "monitor_error", "") or ""),
+                    "monitor_error": _scrub_sensitive_text(getattr(manager, "monitor_error", "") or ""),
                     "groups_loaded": groups_loaded,
                     "selected_groups_count": len(pub.get("selected_groups") or []),
                     "live_buffered": live_buffered,
@@ -2482,9 +2500,9 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     "webhook_configured": bool(pub.get("webhook_url_saved")),
                     "schedule_enabled": bool(pub.get("schedule_enabled")),
                     "schedule_mode": str(pub.get("schedule_mode") or "daily"),
-                    "schedule_last_error": str(storage.get_meta("schedule_last_error", "") or "") if storage is not None else "",
-                    "settings_warning": str(pub.get("settings_warning") or ""),
-                    "secrets_warning": str(pub.get("secrets_warning") or ""),
+                    "schedule_last_error": _scrub_sensitive_text(storage.get_meta("schedule_last_error", "") or "") if storage is not None else "",
+                    "settings_warning": _scrub_sensitive_text(pub.get("settings_warning") or ""),
+                    "secrets_warning": _scrub_sensitive_text(pub.get("secrets_warning") or ""),
                     "autostart_enabled": bool(autostart_status().get("enabled")),
                     "summary_jobs_in_memory": jobs_count,
                     "chunk_checkpoint_entries": chunk_cache_count,

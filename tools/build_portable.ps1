@@ -37,7 +37,30 @@ try {
         "--collect-all", "winotify",
         "--exclude-module", "rich",
         "--exclude-module", "pytest",
-        "--exclude-module", "tkinter"
+        "--exclude-module", "tkinter",
+        "--exclude-module", "unittest",
+        "--exclude-module", "pydoc",
+        "--exclude-module", "doctest",
+        "--exclude-module", "pdb",
+        "--exclude-module", "bdb",
+        "--exclude-module", "idlelib",
+        "--exclude-module", "turtledemo",
+        "--exclude-module", "curses",
+        "--exclude-module", "xmlrpc",
+        "--exclude-module", "ftplib",
+        "--exclude-module", "imaplib",
+        "--exclude-module", "poplib",
+        "--exclude-module", "smtplib",
+        "--exclude-module", "nntplib",
+        "--exclude-module", "telnetlib",
+        "--exclude-module", "lib2to3",
+        "--exclude-module", "pip",
+        "--exclude-module", "setuptools",
+        "--exclude-module", "wheel",
+        "--exclude-module", "distutils",
+        "--exclude-module", "ensurepip",
+        "--exclude-module", "venv",
+        "--exclude-module", "test"
     )
 
     # 1. 目录解压秒开便携版 (--onedir -> ZIP)

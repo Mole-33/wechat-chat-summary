@@ -10,8 +10,10 @@ from logging.handlers import RotatingFileHandler
 import os
 import re
 import secrets
+import shutil
 import socket
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -19,9 +21,9 @@ import urllib.parse
 import urllib.request
 import webbrowser
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
-from config import APP_NAME, APP_VERSION, LOGS_DIR
+from config import APP_NAME, APP_VERSION, DATA_DIR, LOGS_DIR, RUNTIME_DIR
 try:
     from config import ensure_app_dirs
 except ImportError:  # pragma: no cover
@@ -57,8 +59,11 @@ def ensure_standard_streams() -> None:
 _LOG_SECRET_PATTERNS = (
     (re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b"), "[REDACTED_KEY]"),
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-~+/=]{8,}"), r"\1[REDACTED_TOKEN]"),
+    (re.compile(r"(?i)(/hook/)[A-Za-z0-9._\-]{8,}"), r"\1[REDACTED_TOKEN]"),
     (re.compile(r"(?i)([?&](?:token|key|sign|access_token|secret)=)[^&\s\"']+"), r"\1[REDACTED]"),
     (re.compile(r"(https?://)([^:@\s/]+):([^@\s/]+)@"), r"\1\2:[REDACTED]@"),
+    (re.compile(r"(?i)[A-Za-z]:\\Users\\[^\\/\s\"']+"), "%USERPROFILE%"),
+    (re.compile(r"(?i)(?:/Users|/home)/[^/\s\"']+"), "~"),
 )
 
 
@@ -67,6 +72,71 @@ def _redact_log_text(text: str) -> str:
     for pattern, repl in _LOG_SECRET_PATTERNS:
         cleaned = pattern.sub(repl, cleaned)
     return cleaned
+
+
+def cleanup_stale_temp_artifacts(
+    *,
+    data_dir: Path = DATA_DIR,
+    logs_dir: Path = LOGS_DIR,
+    runtime_dir: Path = RUNTIME_DIR,
+    temp_root: Optional[Path] = None,
+    max_age_seconds: float = 3600.0,
+) -> Dict[str, int]:
+    """Reclaim orphan .tmp files and stale decrypted WeChat working directories after abnormal exits.
+
+    Must only be called when single-instance ownership is established (or during clean shutdown).
+    """
+    now = time.time()
+    cutoff = now - max(0.0, float(max_age_seconds))
+    removed_files = 0
+    removed_dirs = 0
+
+    for folder in (data_dir, logs_dir):
+        try:
+            p = Path(folder)
+            if not p.exists() or not p.is_dir():
+                continue
+            for entry in p.iterdir():
+                if not entry.is_file() or entry.suffix.lower() != ".tmp":
+                    continue
+                try:
+                    if max_age_seconds <= 0 or entry.stat().st_mtime <= cutoff:
+                        entry.unlink(missing_ok=True)
+                        removed_files += 1
+                except OSError:
+                    continue
+        except OSError:
+            continue
+
+    scan_roots = []
+    if runtime_dir is not None:
+        scan_roots.append((Path(runtime_dir), ""))
+    resolved_temp = Path(temp_root) if temp_root is not None else Path(tempfile.gettempdir())
+    scan_roots.append((resolved_temp, "wechat-ai-summary-"))
+
+    for root, prefix in scan_roots:
+        try:
+            if not root.exists() or not root.is_dir():
+                continue
+            for entry in root.iterdir():
+                if not entry.is_dir():
+                    continue
+                if prefix:
+                    if not entry.name.startswith(prefix) or entry.name == "wechat-ai-summary-runtime":
+                        continue
+                try:
+                    if max_age_seconds <= 0 or entry.stat().st_mtime <= cutoff:
+                        shutil.rmtree(entry, ignore_errors=True)
+                        if not entry.exists():
+                            removed_dirs += 1
+                except OSError:
+                    continue
+        except OSError:
+            continue
+
+    if removed_files or removed_dirs:
+        LOGGER.info("已自动回收残留临时产物：文件 %d 个，目录 %d 个", removed_files, removed_dirs)
+    return {"removed_files": removed_files, "removed_dirs": removed_dirs}
 
 
 class _SecretRedactingFilter(logging.Filter):
@@ -319,6 +389,9 @@ def run() -> None:
             open_existing_dashboard(existing)
             return
 
+        # Single-instance ownership confirmed: safely sweep orphan .tmp files and crashed temp DB dirs.
+        cleanup_stale_temp_artifacts(max_age_seconds=0.0)
+
         from gui.server import state
 
         session_token = secrets.token_urlsafe(32)
@@ -366,6 +439,7 @@ def run() -> None:
                 tray.stop()
             _clear_instance_record(port)
             state.cleanup()
+            cleanup_stale_temp_artifacts(max_age_seconds=0.0)
             server.shutdown()
             server.server_close()
             LOGGER.info("应用已安全退出")
