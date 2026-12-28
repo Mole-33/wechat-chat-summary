@@ -1186,6 +1186,61 @@ class TestStatsAndPrivacy(unittest.TestCase):
             self.assertEqual(store.search_topic_history("旧词"), [])
             self.assertEqual(len(store.search_topic_history("新词")), 1)
 
+    def test_v19_compact_chunking_cloud_24k_window_corrupt_settings_backup_and_fast_excel(self):
+        import json
+        from core.reporter import ReportGenerator
+        from core.summarizer import CLOUD_LONG_CONTEXT_CHUNK_LIMIT
+
+        # 1. Compact same-day chunking emits a single date banner and saves tokens.
+        same_day_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, i % 60), "研发群", "张三", f"同步第 {i} 项进度")
+            for i in range(1, 8)
+        ]
+        chunks = chunk_messages(same_day_msgs, limit=2000)
+        self.assertEqual(len(chunks), 1)
+        self.assertIn("--- 2026-09-17 ---", chunks[0])
+        self.assertEqual(chunks[0].count("2026-09-17"), 1)
+
+        # 2. Cloud long-context providers default to 24K chunk window (fewer LLM calls -> faster!).
+        medium_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 9, i % 60), "研发群", "张三", f"讨论细节 {i} " * 45, sender_id="u1")
+            for i in range(120)
+        ]
+        cloud_calls = {"n": 0}
+
+        class CloudClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat"}
+
+            def chat(self, _s, _u):
+                cloud_calls["n"] += 1
+                return {"content": json.dumps({"core_summary": "快速单段完成"}, ensure_ascii=False), "usage": {"total_tokens": 100}}
+
+        res_cloud = summarize_messages(
+            CloudClient(), "研发群", datetime(2026, 9, 17, 9, 0), datetime(2026, 9, 17, 10, 0), medium_msgs,
+        )
+        self.assertEqual(CLOUD_LONG_CONTEXT_CHUNK_LIMIT, 24_000)
+        self.assertEqual(res_cloud["chunk_count"], 1)
+        self.assertEqual(cloud_calls["n"], 1)
+
+        # 3. Corrupted settings.json is backed up (.corrupt.*.bak) instead of silently lost.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "settings.json"
+            cfg.write_text("{broken json...", encoding="utf-8")
+            st = SettingsStore(cfg, root / "secrets.bin")
+            self.assertTrue(bool(st.settings_warning))
+            self.assertTrue(any(p.name.startswith("settings.json.corrupt.") for p in root.iterdir()))
+
+            # 4. Large-message (>2000) fast Excel export completes cleanly with valid workbook.
+            many_msgs = [
+                ChatMessage(datetime(2026, 9, 17, 10, i % 60), "大群", "成员", f"消息 {i}")
+                for i in range(2100)
+            ]
+            summary = self.engine.compute_daily_summary(many_msgs[:5], "大群", "2026-09-17")
+            out_xlsx = ReportGenerator(root).export_to_excel(summary, many_msgs, output_path=root / "fast.xlsx")
+            self.assertTrue(out_xlsx.exists())
+            self.assertGreater(out_xlsx.stat().st_size, 1000)
+
 
 if __name__ == "__main__":
     unittest.main()

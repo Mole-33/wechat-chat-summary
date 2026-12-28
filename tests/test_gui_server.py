@@ -2116,6 +2116,94 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertEqual(st_p, 200)
         self.assertTrue(json.loads(body_p)["success"])
 
+        # Diagnostics bar & frontend validation hooks present.
+        self.assertIn('id="diagnosticsSummaryBar"', html_bytes.decode("utf-8"))
+        self.assertIn("loadDiagnosticsSummary", js_text)
+        self.assertIn("请求超时必须在 10–600 秒之间", js_text)
+
+    def test_v19_preflight_cache_multigroup_parallel_and_scheduler_retry_on_total_failure(self):
+        from core.models import ChatMessage
+
+        # 1. SiliconFlow preflight succeeds once and is cached on the second run (faster repeat summary).
+        preflight_calls = {"n": 0}
+        chat_calls = {"n": 0}
+
+        class FastPreflightClient:
+            profile = {"kind": "siliconflow", "base_url": "https://api.siliconflow.cn/v1", "model": "Qwen/Test"}
+
+            def list_models(self):
+                preflight_calls["n"] += 1
+                return ["Qwen/Test"]
+
+            def chat(self, _s, _u):
+                chat_calls["n"] += 1
+                return {"content": json.dumps({"core_summary": f"摘要{chat_calls['n']}"}, ensure_ascii=False), "usage": {"total_tokens": 10}}
+
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "群1", "member_count": 3}
+        self.manager.groups["g2@chatroom"] = {"id": "g2@chatroom", "name": "群2", "member_count": 3}
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda gid, gname, _s, _e, progress=None: [
+                ChatMessage(datetime(2026, 9, 17, 10, 0), gname, "张三", f"{gname} 讨论内容", sender_id="u1")
+            ],
+            self_display_names=lambda _gid: [],
+        )
+        with patch.object(self.manager, "_client", return_value=FastPreflightClient()):
+            jid1 = self.manager.start_summary_job(
+                ["g1@chatroom", "g2@chatroom"], datetime(2026, 9, 17, 0, 0), datetime(2026, 9, 17, 23, 59), "p1", force_refresh=True,
+            )
+            for _ in range(80):
+                j1 = self.manager.get_summary_job(jid1)
+                if j1 and j1.get("status") in {"completed", "failed"}:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(j1["status"], "completed")
+            self.assertEqual(set(j1["results"].keys()), {"g1@chatroom", "g2@chatroom"})
+            self.assertEqual(preflight_calls["n"], 1)
+
+            # Second job reuses the 10-minute preflight cache without calling list_models() again!
+            jid2 = self.manager.start_summary_job(
+                ["g1@chatroom"], datetime(2026, 9, 17, 0, 0), datetime(2026, 9, 17, 23, 59), "p1", force_refresh=True,
+            )
+            for _ in range(80):
+                j2 = self.manager.get_summary_job(jid2)
+                if j2 and j2.get("status") in {"completed", "failed"}:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(j2["status"], "completed")
+            self.assertEqual(preflight_calls["n"], 1)
+
+        # 2. Scheduler records error & unlocks one bounded automatic retry when all groups fail.
+        meta = {}
+        values = {
+            "schedule_enabled": True,
+            "daily_summary_time": "23:30",
+            "schedule_mode": "daily",
+            "active_provider_id": "p1",
+            "selected_groups": [{"id": "g1@chatroom", "name": "群1"}],
+            "first_backfill": {"g1@chatroom": "2026-09-17T00:00"},
+        }
+        mgr = GUIStateManager.__new__(GUIStateManager)
+        mgr.reader = SimpleNamespace(connected=True)
+        mgr.settings = SimpleNamespace(get=lambda k, d=None: values.get(k, d))
+        mgr.storage = SimpleNamespace(
+            get_meta=lambda k, d=None: meta.get(k, d),
+            set_meta=lambda k, v: meta.__setitem__(k, v),
+        )
+        mgr.should_exit = False
+        mgr._stop_scheduler = threading.Event()
+        mgr.active_summary_job_id = lambda: ""
+        mgr.start_summary_job = lambda *_a, **_kw: "fail-job"
+        mgr.get_summary_job = lambda _jid: {"status": "failed", "errors": {"g1@chatroom": "临时超时"}}
+
+        with patch("gui.server.threading.Thread") as t_cls:
+            mgr._scheduler_tick(now=datetime(2026, 9, 17, 23, 31, 0))
+            t_cls.call_args.kwargs["target"]()
+
+        self.assertIn("临时超时", meta.get("schedule_last_error", ""))
+        self.assertEqual(meta.get("schedule_retry_day"), "2026-09-17")
+        self.assertEqual(meta.get("schedule_last_fired_day"), "")
+
 
 if __name__ == "__main__":
     unittest.main()

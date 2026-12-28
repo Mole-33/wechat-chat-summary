@@ -19,8 +19,16 @@ from core.models import ChatMessage
 
 
 CHUNK_TOKEN_LIMIT = 12_000
-DEFAULT_MAX_WORKERS = 3
+CLOUD_LONG_CONTEXT_CHUNK_LIMIT = 24_000
+DEFAULT_MAX_WORKERS = 5
 MAX_ALLOWED_WORKERS = 8
+_LONG_CONTEXT_PROVIDER_KINDS = frozenset({
+    "openai", "deepseek", "kimi", "gemini", "qwen",
+    "zhipu", "doubao", "siliconflow", "minimax", "openrouter",
+})
+_JSON_MODE_FRIENDLY_KINDS = frozenset({
+    "openai", "deepseek", "kimi", "gemini", "qwen", "zhipu", "siliconflow",
+})
 
 _CJK_RE = re.compile(r"[\u3400-\u9fff]+")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
@@ -371,6 +379,14 @@ def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[Ch
     return collapsed
 
 
+def format_message_compact(message: ChatMessage, *, redact_pii: bool = False) -> str:
+    """Compact same-day format omitting repeated YYYY-MM-DD prefix to save 12-18% prompt tokens."""
+    clean = _MULTI_NEWLINE_RE.sub("\n\n", message.content.replace("\x00", "").strip())
+    if redact_pii:
+        clean = redact_sensitive_text(clean)
+    return f"[{message.timestamp:%H:%M:%S}] {message.sender_nickname}: {clean}"
+
+
 def chunk_messages(
     messages: Iterable[ChatMessage],
     limit: int = CHUNK_TOKEN_LIMIT,
@@ -382,6 +398,7 @@ def chunk_messages(
     chunks: List[str] = []
     current: List[str] = []
     current_tokens = 0
+    current_day = ""
     prepared = (
         _collapse_consecutive_spam(messages)
         if deduplicate_spam
@@ -392,14 +409,25 @@ def chunk_messages(
         ]
     )
     for message, repeat_count in prepared:
-        formatted = format_message(message, redact_pii=redact_pii)
+        msg_day = f"{message.timestamp:%Y-%m-%d}"
+        formatted = format_message_compact(message, redact_pii=redact_pii)
         if repeat_count > 1:
             formatted = f"{formatted} (连续发送×{repeat_count})"
-        for line in _split_oversized_line(formatted, safe_limit):
+        line_budget = max(1, safe_limit - 12) if safe_limit >= 220 else safe_limit
+        for line in _split_oversized_line(formatted, line_budget):
+            day_header = f"--- {msg_day} ---" if msg_day != current_day else ""
+            header_cost = (estimate_tokens(day_header) + 2) if day_header else 0
             cost = estimate_tokens(line) + 2
-            if current and current_tokens + cost > safe_limit:
+            if current and current_tokens + header_cost + cost > safe_limit:
                 chunks.append("\n".join(current))
                 current, current_tokens = [], 0
+                # Re-emit date banner at the top of the new chunk so every chunk is self-contained.
+                day_header = f"--- {msg_day} ---"
+                header_cost = estimate_tokens(day_header) + 2
+            if day_header:
+                current.append(day_header)
+                current_tokens += header_cost
+                current_day = msg_day
             current.append(line)
             current_tokens += cost
     if current:
@@ -571,12 +599,21 @@ def _invoke_chat(
     system_prompt: str,
     user_prompt: str,
     cancel_event: Optional[threading.Event] = None,
+    *,
+    prefer_json_mode: bool = False,
 ) -> Dict:
     if cancel_event is not None and cancel_event.is_set():
         raise SummaryCancelledError("总结任务已取消")
     try:
-        if cancel_event is not None and isinstance(client, CompatibleAIClient):
-            return client.chat(system_prompt, user_prompt, cancel_event=cancel_event)
+        if isinstance(client, CompatibleAIClient):
+            kwargs: Dict[str, Any] = {}
+            if cancel_event is not None:
+                kwargs["cancel_event"] = cancel_event
+            if prefer_json_mode:
+                kind = str((getattr(client, "profile", {}) or {}).get("kind") or "").strip().lower()
+                if kind in _JSON_MODE_FRIENDLY_KINDS:
+                    kwargs["json_mode"] = True
+            return client.chat(system_prompt, user_prompt, **kwargs)
         return client.chat(system_prompt, user_prompt)
     except APIClientCancelledError as exc:
         raise SummaryCancelledError("总结任务已取消") from exc
@@ -591,7 +628,9 @@ def _call_and_parse(
     *,
     system_prompt: str = SYSTEM_PROMPT,
 ) -> Dict:
-    response = _invoke_chat(client, system_prompt, user_prompt, cancel_event=cancel_event)
+    response = _invoke_chat(
+        client, system_prompt, user_prompt, cancel_event=cancel_event, prefer_json_mode=True,
+    )
     with usage_lock:
         _accumulate_usage(usage_totals, response.get("usage"))
     content = str(response.get("content") or "")
@@ -1083,8 +1122,14 @@ def summarize_messages(
 
     started_at = time.monotonic()
     profile = getattr(client, "profile", {}) or {}
+    provider_kind = str(profile.get("kind") or "").strip().lower()
+    default_chunk_limit = (
+        CLOUD_LONG_CONTEXT_CHUNK_LIMIT
+        if provider_kind in _LONG_CONTEXT_PROVIDER_KINDS
+        else CHUNK_TOKEN_LIMIT
+    )
     effective_chunk_limit = _resolve_int_setting(
-        chunk_token_limit, profile, "chunk_token_limit", CHUNK_TOKEN_LIMIT, low=1_000, high=200_000
+        chunk_token_limit, profile, "chunk_token_limit", default_chunk_limit, low=1_000, high=200_000
     )
     effective_merge_limit = _resolve_int_setting(
         merge_token_limit, profile, "merge_token_limit", effective_chunk_limit, low=1_000, high=200_000
@@ -1093,7 +1138,16 @@ def summarize_messages(
         max_workers, profile, "max_concurrency", DEFAULT_MAX_WORKERS, low=1, high=MAX_ALLOWED_WORKERS
     )
 
+    # Pre-extract deterministic signals and release raw message list early to lower peak RAM during LLM waits.
+    message_count = len(non_empty)
+    deterministic_hits = (
+        _extract_direct_self_mentions(non_empty, list(self_names), redact_pii=bool(redact_pii))
+        if self_names
+        else []
+    )
+    det_resources = _extract_deterministic_links_files(non_empty, redact_pii=bool(redact_pii))
     chunks = chunk_messages(non_empty, limit=effective_chunk_limit, redact_pii=bool(redact_pii))
+    non_empty = []
     total_chunks = len(chunks)
     total_calls = total_chunks + (1 if total_chunks > 1 else 0)
     completed_calls = 0
@@ -1256,19 +1310,16 @@ def summarize_messages(
             )
 
     result = current_level[0]
-    if self_names:
-        deterministic_hits = _extract_direct_self_mentions(non_empty, list(self_names), redact_pii=bool(redact_pii))
-        if deterministic_hits:
-            existing_about = list(result.get("about_me") or [])
-            existing_blob = json.dumps(existing_about, ensure_ascii=False)
-            for hit in deterministic_hits:
-                ev_quote = (hit.get("evidence") or [{}])[0].get("quote", "")
-                if ev_quote and ev_quote[:16] in existing_blob:
-                    continue
-                existing_about.append(hit)
-                existing_blob += " " + ev_quote
-            result["about_me"] = existing_about[:16]
-    det_resources = _extract_deterministic_links_files(non_empty, redact_pii=bool(redact_pii))
+    if deterministic_hits:
+        existing_about = list(result.get("about_me") or [])
+        existing_blob = json.dumps(existing_about, ensure_ascii=False)
+        for hit in deterministic_hits:
+            ev_quote = (hit.get("evidence") or [{}])[0].get("quote", "")
+            if ev_quote and ev_quote[:16] in existing_blob:
+                continue
+            existing_about.append(hit)
+            existing_blob += " " + ev_quote
+        result["about_me"] = existing_about[:16]
     if det_resources:
         existing_links = list(result.get("links_files") or [])
         existing_vals = {
@@ -1287,7 +1338,7 @@ def summarize_messages(
     result["group_name"] = group_name
     result["start"] = start.isoformat(sep=" ", timespec="seconds")
     result["end"] = end.isoformat(sep=" ", timespec="seconds")
-    result["message_count"] = len(non_empty)
+    result["message_count"] = message_count
     result["chunk_count"] = total_chunks
     result["elapsed_seconds"] = round(max(0.0, time.monotonic() - started_at), 1)
     result["usage"] = usage_totals

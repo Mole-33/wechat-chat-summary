@@ -370,6 +370,8 @@ class GUIStateManager:
             self._chunk_checkpoint_lock = threading.Lock()
         if not hasattr(self, "_summary_dedup_cache"):
             self._summary_dedup_cache: Dict[str, Dict[str, Any]] = {}
+        if not hasattr(self, "_preflight_ok_cache"):
+            self._preflight_ok_cache: Dict[str, float] = {}
 
     def get_summary_job(self, job_id: str) -> Optional[Dict[str, Any]]:
         self._ensure_summary_job_state()
@@ -1783,54 +1785,72 @@ class GUIStateManager:
             provider_kind = getattr(client, "profile", {}).get("kind")
             if provider_kind in {"siliconflow", "minimax"}:
                 provider_name = "MiniMax" if provider_kind == "minimax" else "硅基流动"
+                preflight_key = f"{provider_id}:{provider_kind}:{getattr(client, 'profile', {}).get('base_url', '')}"
                 with self._summary_job_lock:
-                    job["progress"] = 1
-                    job["message"] = f"正在检查 {provider_name} API、Key 与网络连接"
-                try:
-                    if isinstance(client, CompatibleAIClient):
-                        client.list_models(cancel_event=cancel_event)
-                    else:
-                        client.list_models()
-                except (APIClientCancelledError, SummaryCancelledError):
-                    mark_cancelled()
-                    return
-                except Exception as exc:
+                    last_ok_ts = float(self._preflight_ok_cache.get(preflight_key, 0.0))
+                need_preflight = (time.monotonic() - last_ok_ts) > 600.0
+                if need_preflight:
                     with self._summary_job_lock:
-                        for group_id in group_ids:
-                            job["errors"][group_id] = str(exc)
-                        job["status"] = "failed"
-                        job["progress"] = 100
-                        job["message"] = "AI 平台连接检查失败，尚未读取微信消息"
-                        job["finished_at"] = datetime.now().isoformat(timespec="seconds")
-                    notify("群聊总结失败", f"{provider_name} 连接检查失败：{exc}")
-                    return
-            completed = 0
-            for group_id in group_ids:
+                        job["progress"] = 1
+                        job["message"] = f"正在检查 {provider_name} API、Key 与网络连接"
+                    try:
+                        if isinstance(client, CompatibleAIClient):
+                            client.list_models(cancel_event=cancel_event)
+                        else:
+                            client.list_models()
+                        with self._summary_job_lock:
+                            self._preflight_ok_cache[preflight_key] = time.monotonic()
+                    except (APIClientCancelledError, SummaryCancelledError):
+                        mark_cancelled()
+                        return
+                    except Exception as exc:
+                        with self._summary_job_lock:
+                            for group_id in group_ids:
+                                job["errors"][group_id] = str(exc)
+                            job["status"] = "failed"
+                            job["progress"] = 100
+                            job["message"] = "AI 平台连接检查失败，尚未读取微信消息"
+                            job["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                        notify("群聊总结失败", f"{provider_name} 连接检查失败：{exc}")
+                        return
+            completed_count = 0
+            group_total = len(group_ids)
+            group_progress_map: Dict[str, float] = {gid: 0.0 for gid in group_ids}
+
+            def update_overall_progress(gid: str, frac: float, text: str) -> None:
+                clamped = max(0.0, min(1.0, float(frac)))
+                with self._summary_job_lock:
+                    if job.get("status") == "cancelling":
+                        return
+                    if clamped > group_progress_map.get(gid, 0.0):
+                        group_progress_map[gid] = clamped
+                    pct = round(sum(group_progress_map.values()) / max(group_total, 1) * 100)
+                    job["progress"] = max(job["progress"], pct)
+                    job["message"] = text
+
+            def process_one_group(group_number: int, group_id: str) -> None:
+                nonlocal completed_count
                 if is_cancelled():
-                    mark_cancelled()
                     return
                 messages = []
                 try:
                     group = self._group(group_id)
-                    group_number = completed + 1
-                    group_total = len(group_ids)
-                    with self._summary_job_lock:
-                        job["progress"] = round(completed / group_total * 100)
-                        job["message"] = f"正在读取【{group['name']}】聊天记录（{group_number}/{group_total} 群）"
+                    update_overall_progress(
+                        group_id, 0.02, f"正在读取【{group['name']}】聊天记录（{group_number}/{group_total} 群）",
+                    )
 
                     def read_progress(percent, text):
                         if is_cancelled():
                             raise SummaryCancelledError("总结任务已取消")
-                        group_base = completed / group_total
-                        read_part = max(0, min(percent / 100, 1)) * 0.25 / group_total
-                        pct = round((group_base + read_part) * 100)
-                        with self._summary_job_lock:
-                            if job.get("status") == "cancelling":
-                                return
-                            job["progress"] = max(job["progress"], pct)
-                            job["message"] = f"【{group['name']}】{text}（{group_number}/{group_total} 群）"
+                        update_overall_progress(
+                            group_id,
+                            max(0.0, min(percent / 100.0, 1.0)) * 0.25,
+                            f"【{group['name']}】{text}（{group_number}/{group_total} 群）",
+                        )
 
                     with self._db_lock:
+                        if is_cancelled():
+                            raise SummaryCancelledError("总结任务已取消")
                         messages = self.reader.read_range(
                             group_id, group["name"], start, end, progress=read_progress,
                         )
@@ -1842,23 +1862,18 @@ class GUIStateManager:
                         ]
                     messages = self._apply_noise_filters(messages)
                     if is_cancelled():
-                        mark_cancelled()
                         return
-                    with self._summary_job_lock:
-                        if job.get("status") != "cancelling":
-                            job["progress"] = max(job["progress"], round((completed + 0.25) / group_total * 100))
-                            job["message"] = f"【{group['name']}】已读取 {len(messages)} 条，准备调用 AI"
+                    update_overall_progress(
+                        group_id, 0.25, f"【{group['name']}】已读取 {len(messages)} 条，准备调用 AI（{group_number}/{group_total} 群）",
+                    )
 
                     def progress(call_index, total_calls, text):
-                        group_base = completed / len(group_ids)
-                        call_ratio = max(0, min(call_index / max(total_calls, 1), 1))
-                        group_part = (0.25 + call_ratio * 0.70) / len(group_ids)
-                        pct = round((group_base + group_part) * 100)
-                        with self._summary_job_lock:
-                            if job.get("status") == "cancelling":
-                                return
-                            job["progress"] = max(job["progress"], pct)
-                            job["message"] = f"【{group['name']}】{text}（{group_number}/{group_total} 群）"
+                        call_ratio = max(0.0, min(call_index / max(total_calls, 1), 1.0))
+                        update_overall_progress(
+                            group_id,
+                            0.25 + call_ratio * 0.70,
+                            f"【{group['name']}】{text}（{group_number}/{group_total} 群）",
+                        )
 
                     per_group_tpl = effective_template
                     if use_per_group_templates:
@@ -1923,19 +1938,37 @@ class GUIStateManager:
                         if automatic:
                             storage.set_meta(f"last_summary_success:{group_id}", end.isoformat())
                 except SummaryCancelledError:
-                    mark_cancelled()
                     return
                 except Exception as exc:
                     if is_cancelled():
-                        mark_cancelled()
                         return
                     with self._summary_job_lock:
                         job["errors"][group_id] = str(exc)
                 finally:
                     messages.clear()
-                completed += 1
                 with self._summary_job_lock:
-                    job["progress"] = round(completed / len(group_ids) * 100)
+                    completed_count += 1
+                    group_progress_map[group_id] = 1.0
+                    job["progress"] = max(job["progress"], round(completed_count / group_total * 100))
+
+            group_workers = 2 if (not automatic and group_total >= 2) else 1
+            if group_workers == 1:
+                for idx, gid in enumerate(group_ids, 1):
+                    if is_cancelled():
+                        mark_cancelled()
+                        return
+                    process_one_group(idx, gid)
+                    if is_cancelled():
+                        mark_cancelled()
+                        return
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=group_workers) as pool:
+                    futures = [pool.submit(process_one_group, idx, gid) for idx, gid in enumerate(group_ids, 1)]
+                    for fut in concurrent.futures.as_completed(futures):
+                        fut.result()
+                if is_cancelled():
+                    mark_cancelled()
+                    return
             with self._summary_job_lock:
                 has_results = bool(job["results"])
                 result_count = len(job["results"])
@@ -2074,6 +2107,9 @@ class GUIStateManager:
             return bool(self.should_exit)
 
         def dispatch_scheduled_jobs():
+            today_key = now.strftime("%Y-%m-%d")
+            succeeded_any = False
+            last_error_text = ""
             for group_id, start in runnable:
                 if self.should_exit:
                     return
@@ -2085,14 +2121,29 @@ class GUIStateManager:
                 try:
                     job_id = self.start_summary_job([group_id], start, now, provider_id, automatic=True)
                 except Exception as exc:
+                    last_error_text = str(exc)
                     LOGGER.exception("定时总结启动失败：%s", exc)
                     continue
                 while True:
                     job = self.get_summary_job(job_id) or {}
                     if job.get("status") not in {"queued", "running", "cancelling"} or self.should_exit:
+                        if job.get("status") == "completed":
+                            succeeded_any = True
+                        elif job.get("errors"):
+                            last_error_text = "; ".join(str(v) for v in job["errors"].values())[:200]
                         break
                     if wait_tick():
                         return
+            storage = getattr(self, "storage", None)
+            if storage is not None:
+                if succeeded_any:
+                    storage.set_meta("schedule_last_error", "")
+                elif last_error_text:
+                    storage.set_meta("schedule_last_error", f"{today_key}: {last_error_text}")
+                    # Allow one bounded automatic retry within the catch-up window if every group failed.
+                    if storage.get_meta("schedule_retry_day", "") != today_key:
+                        storage.set_meta("schedule_retry_day", today_key)
+                        storage.set_meta("schedule_last_fired_day", "")
 
         threading.Thread(target=dispatch_scheduled_jobs, daemon=True).start()
 
@@ -2364,6 +2415,9 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     "webhook_configured": bool(pub.get("webhook_url_saved")),
                     "schedule_enabled": bool(pub.get("schedule_enabled")),
                     "schedule_mode": str(pub.get("schedule_mode") or "daily"),
+                    "schedule_last_error": str(storage.get_meta("schedule_last_error", "") or "") if storage is not None else "",
+                    "settings_warning": str(pub.get("settings_warning") or ""),
+                    "secrets_warning": str(pub.get("secrets_warning") or ""),
                     "autostart_enabled": bool(autostart_status().get("enabled")),
                     "summary_jobs_in_memory": jobs_count,
                     "chunk_checkpoint_entries": chunk_cache_count,
