@@ -235,6 +235,7 @@
             <div class="action-row summary-action-row">
               <button id="btnRunSummary" type="button" class="btn btn-deepseek">立即开始总结</button>
               <button id="btnCancelSummary" type="button" class="btn btn-danger-ghost hidden">取消总结</button>
+              <label class="inline-check" title="忽略本次会话去重缓存，强制重新调用 AI 生成"><input id="summaryForceRefresh" type="checkbox"> 强制重跑</label>
               <select id="posterThemeSelect" class="form-control poster-theme-select" aria-label="长图海报风格" title="切换 2x 长图海报视觉主题">
                 <option value="deepseek">海报风格：深海鲸鱼</option>
                 <option value="newspaper">海报风格：早报纸媒</option>
@@ -325,6 +326,7 @@
           <div id="tabPaneSearch" class="tab-pane">
             <div class="inline-controls">
               <input id="msgSearchInput" class="form-control" placeholder="输入关键词（空格表示同时包含，| 表示任意包含）" aria-label="搜索历史群聊消息" autocomplete="off">
+              <input id="msgSearchSender" class="form-control msg-sender-input" placeholder="按发言人筛选（可选）" aria-label="按发言人筛选" autocomplete="off">
               <button id="btnMsgSearch" type="button" class="btn btn-primary">搜索消息</button>
               <button id="btnMsgSearchSummarize" type="button" class="btn btn-tonal hidden" title="将当前搜索词带入 AI 总结">AI 总结此话题</button>
               <button id="btnExportMsgsMd" type="button" class="btn btn-secondary" title="导出当前时间范围（或筛选结果）为 Markdown">导出 MD</button>
@@ -332,6 +334,11 @@
               <span id="msgSearchBadge" class="badge badge-gray">待检索</span>
             </div>
             <div id="msgSearchResults" class="search-results hidden"></div>
+            <div class="topic-history-bar">
+              <input id="topicHistoryInput" class="form-control" placeholder="离线回溯历史话题索引（基于本地 SQLite 聚合热词，零正文落盘，例如：发版、报价）" aria-label="离线回溯历史话题" autocomplete="off">
+              <button id="btnSearchTopicHistory" type="button" class="btn btn-secondary btn-xs">回溯历史话题</button>
+            </div>
+            <div id="topicHistoryResults" class="hot-words-row topic-history-row hidden"></div>
           </div>
 
           <div id="tabPaneAsk" class="tab-pane hidden">

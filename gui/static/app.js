@@ -1,4 +1,5 @@
 const $ = (id) => document.getElementById(id);
+const LIST_PAGE_SIZE = 60;
 const state = {
   settings: {},
   groups: [],
@@ -21,6 +22,12 @@ const state = {
   countedTokenKeys: new Set(),
   lastResources: [],
   resourceType: "all",
+  lastSearchResults: [],
+  lastSearchKeyword: "",
+  leaderboardPageLimit: LIST_PAGE_SIZE,
+  livePageLimit: LIST_PAGE_SIZE,
+  searchPageLimit: LIST_PAGE_SIZE,
+  resourcePageLimit: LIST_PAGE_SIZE,
   lastStats: null,
   lastStatsBrief: "",
   statsSeq: 0,
@@ -801,7 +808,8 @@ function renderLiveFeed() {
     return;
   }
   const frag = document.createDocumentFragment();
-  filtered.forEach((m) => {
+  const visible = filtered.slice(0, state.livePageLimit || LIST_PAGE_SIZE);
+  visible.forEach((m) => {
     const matchedKws = Array.isArray(m.matched_keywords) ? m.matched_keywords : [];
     const isAlert = matchedKws.length > 0;
     const el = document.createElement("div");
@@ -821,6 +829,7 @@ function renderLiveFeed() {
         if (!input) return;
         const target = String(m.sender || "").trim();
         input.value = input.value.trim() === target ? "" : target;
+        state.livePageLimit = LIST_PAGE_SIZE;
         renderLiveFeed();
       };
     }
@@ -838,6 +847,17 @@ function renderLiveFeed() {
     }
     frag.appendChild(el);
   });
+  if (filtered.length > visible.length) {
+    const moreBtn = document.createElement("button");
+    moreBtn.type = "button";
+    moreBtn.className = "btn btn-secondary btn-xs load-more-btn";
+    moreBtn.textContent = `加载更多实时消息（已显示 ${visible.length} / ${filtered.length} 条）`;
+    moreBtn.onclick = () => {
+      state.livePageLimit = (state.livePageLimit || LIST_PAGE_SIZE) + LIST_PAGE_SIZE;
+      renderLiveFeed();
+    };
+    frag.appendChild(moreBtn);
+  }
   box.appendChild(frag);
 }
 
@@ -978,7 +998,9 @@ function renderLeaderboardRows() {
   });
   updateSortHeaders();
   const frag = document.createDocumentFragment();
-  filtered.forEach((m) => {
+  const limit = state.leaderboardPageLimit || LIST_PAGE_SIZE;
+  const visible = filtered.slice(0, limit);
+  visible.forEach((m) => {
     const rank = Number(m.rank) || 0;
     const ratio = Math.max(0, Math.min(Number(m.ratio) || 0, 100));
     const tr = document.createElement("tr");
@@ -996,6 +1018,15 @@ function renderLeaderboardRows() {
     )}</td><td>${escapeHtml(m.first_time || "--")}</td>`;
     frag.appendChild(tr);
   });
+  if (filtered.length > visible.length) {
+    const moreTr = document.createElement("tr");
+    moreTr.innerHTML = `<td colspan="6" class="empty-cell"><button type="button" class="btn btn-secondary btn-xs load-more-btn">展开更多成员（已显示 ${visible.length} / ${filtered.length} 人）</button></td>`;
+    moreTr.querySelector("button").onclick = () => {
+      state.leaderboardPageLimit = limit + LIST_PAGE_SIZE;
+      renderLeaderboardRows();
+    };
+    frag.appendChild(moreTr);
+  }
   body.appendChild(frag);
   if (!body.children.length) {
     body.innerHTML = `<tr><td colspan="6" class="empty-cell">${
@@ -1006,6 +1037,7 @@ function renderLeaderboardRows() {
 
 function renderStats(s) {
   state.lastStats = s || null;
+  state.leaderboardPageLimit = LIST_PAGE_SIZE;
   state.lastStatsBrief = s.text_brief || "";
   if ($("btnCopyBrief")) $("btnCopyBrief").disabled = !state.lastStatsBrief;
   $("kpiMessages").textContent = fmt(s.total_messages);
@@ -1518,6 +1550,7 @@ async function runSummary() {
     const recentRaw = ($("summaryRecentLimit")?.value || "").trim();
     const recentLimit = recentRaw ? Number(recentRaw) : undefined;
     const redactPii = !!$("summaryRedactPii")?.checked;
+    const forceRefresh = !!$("summaryForceRefresh")?.checked;
     const data = await api("/api/summary/run", {
       method: "POST",
       body: JSON.stringify({
@@ -1530,6 +1563,7 @@ async function runSummary() {
         keyword,
         recent_limit: recentLimit,
         redact_pii: redactPii,
+        force_refresh: forceRefresh,
       }),
     });
     state.jobId = data.job_id;
@@ -1858,6 +1892,11 @@ function renderSummaryResults(job) {
     const elapsedText =
       typeof s.elapsed_seconds === "number" && s.elapsed_seconds > 0 ? ` · 耗时 ${s.elapsed_seconds}s` : "";
     const modelBadge = s.model ? `<span class="meta-pill">${escapeHtml(s.model)}</span>` : "";
+    const dedupBadge = s.deduplicated
+      ? `<span class="meta-pill dedup-pill" title="命中本次会话去重缓存，未重复消耗 AI Token">♻️ 去重复用</span>`
+      : Number(s.reused_chunks) > 0
+      ? `<span class="meta-pill dedup-pill" title="已复用先前已完成的分段缓存">⚡ 断点复用 ${fmt(s.reused_chunks)} 段</span>`
+      : "";
     const tplBadge = s.template_name ? `<span class="meta-pill">${escapeHtml(s.template_name)}</span>` : "";
     const kwBadge = s.keyword ? `<span class="meta-pill">关键词：${escapeHtml(s.keyword)}</span>` : "";
     const atmo = s.atmosphere && typeof s.atmosphere === "object" ? s.atmosphere : null;
@@ -1927,11 +1966,15 @@ function renderSummaryResults(job) {
     card.className = `summary-card${isCombined ? " is-combined" : ""}`;
     card.dataset.groupName = s.group_name || "群聊";
     card.dataset.cardIndex = String(cardIndex);
-    card.innerHTML = `<header><div><h3>${isCombined ? "🐳 " : ""}${escapeHtml(s.group_name)}${modelBadge}${tplBadge}${moodBadge}${kwBadge}</h3><p>${escapeHtml(s.start)} 至 ${escapeHtml(
+    card.innerHTML = `<header><div><h3>${isCombined ? "🐳 " : ""}${escapeHtml(s.group_name)}${modelBadge}${dedupBadge}${tplBadge}${moodBadge}${kwBadge}</h3><p>${escapeHtml(s.start)} 至 ${escapeHtml(
       s.end
     )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button type="button" class="btn btn-tonal btn-xs ask-about-summary" title="带上此总结作为上下文继续向群聊追问细节">🔍 追问</button><button type="button" class="btn btn-tonal btn-xs copy-wechat" title="无星号纯文本排版，适合直接粘贴发到微信群">复制微信纯文本</button><button type="button" class="btn btn-tonal btn-xs copy-poster" title="渲染 2x 高清长图海报并复制到剪贴板，可直接 Ctrl+V 发群">复制长图</button><button type="button" class="btn btn-secondary btn-xs save-poster" title="保存 2x 高清 PNG 长图海报">保存长图</button><button type="button" class="btn btn-secondary btn-xs push-webhook" title="推送此总结到已配置的企业微信 / 钉钉 / 飞书 Webhook">推送 Webhook</button><button type="button" class="btn btn-secondary btn-xs save-vault" title="归档为带 YAML 属性的 Obsidian Markdown 笔记">归档笔记库</button><button type="button" class="btn btn-secondary btn-xs copy-summary">复制 MD</button><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
     )}&group_id=${encodeURIComponent(gid)}&format=md">MD</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
+      job.id
+    )}&group_id=${encodeURIComponent(gid)}&format=md&anonymize=1" title="将真实群员昵称替换为成员A/B并遮蔽手机号/邮箱/密钥后下载 Markdown">🛡 脱敏MD</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
+      job.id
+    )}&group_id=${encodeURIComponent(gid)}&format=html&anonymize=1" title="将真实群员昵称替换为成员A/B并遮蔽手机号/邮箱/密钥后下载 HTML">🛡 脱敏HTML</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
     )}&group_id=${encodeURIComponent(gid)}&format=obsidian" title="下载带 YAML Frontmatter 和任务复选框的 Obsidian Markdown">Obsidian</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
@@ -2446,7 +2489,9 @@ function renderResourceResults(data) {
     return;
   }
   const frag = document.createDocumentFragment();
-  list.forEach((item) => {
+  const limit = state.resourcePageLimit || LIST_PAGE_SIZE;
+  const visible = list.slice(0, limit);
+  visible.forEach((item) => {
     const el = document.createElement("div");
     el.className = "live-item resource-item";
     const domainTag = item.domain ? `<span class="resource-domain">${escapeHtml(item.domain)}</span>` : "";
@@ -2474,6 +2519,17 @@ function renderResourceResults(data) {
     };
     frag.appendChild(el);
   });
+  if (list.length > visible.length) {
+    const moreBtn = document.createElement("button");
+    moreBtn.type = "button";
+    moreBtn.className = "btn btn-secondary btn-xs load-more-btn";
+    moreBtn.textContent = `加载更多资源（已显示 ${visible.length} / ${list.length} 项）`;
+    moreBtn.onclick = () => {
+      state.resourcePageLimit = limit + LIST_PAGE_SIZE;
+      renderResourceResults(data);
+    };
+    frag.appendChild(moreBtn);
+  }
   box.appendChild(frag);
 }
 
@@ -2500,6 +2556,7 @@ async function extractSharedResources() {
         limit: 200,
       }),
     });
+    state.resourcePageLimit = LIST_PAGE_SIZE;
     renderResourceResults(data);
   } catch (e) {
     toast(e.message, "error");
@@ -2881,9 +2938,65 @@ function highlightKeywordHtml(text, keyword) {
   }
 }
 
+function renderSearchResultsPage() {
+  const box = $("msgSearchResults");
+  if (!box) return;
+  const list = state.lastSearchResults || [];
+  const keyword = state.lastSearchKeyword || "";
+  box.classList.remove("hidden");
+  box.innerHTML = "";
+  if (!list.length) {
+    box.innerHTML = '<div class="empty-state compact">当前时间范围内未找到匹配消息</div>';
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  const limit = state.searchPageLimit || LIST_PAGE_SIZE;
+  const visible = list.slice(0, limit);
+  visible.forEach((m) => {
+    const el = document.createElement("div");
+    el.className = `live-item${m.is_self ? " is-self" : ""}`;
+    el.innerHTML = `<header><strong title="点击按此发言人筛选">${escapeHtml(m.sender)} · ${escapeHtml(
+      m.group
+    )}</strong><span class="live-item-right"><button type="button" class="live-copy-btn">复制</button><time>${escapeHtml(
+      m.time
+    )}</time></span></header><p>${highlightKeywordHtml(m.content, keyword)}</p>`;
+    const senderStrong = el.querySelector("strong");
+    if (senderStrong) {
+      senderStrong.onclick = () => {
+        if ($("msgSearchSender")) {
+          $("msgSearchSender").value = m.sender || "";
+          searchLocalMessages();
+        }
+      };
+    }
+    el.querySelector(".live-copy-btn").onclick = async () => {
+      try {
+        await copyText(`[${m.time}] ${m.sender} (${m.group}): ${m.content}`);
+        toast("已复制命中消息", "success");
+      } catch (err) {
+        toast(err.message || "复制失败", "error");
+      }
+    };
+    frag.appendChild(el);
+  });
+  if (list.length > visible.length) {
+    const moreBtn = document.createElement("button");
+    moreBtn.type = "button";
+    moreBtn.className = "btn btn-secondary btn-xs load-more-btn";
+    moreBtn.textContent = `加载更多命中消息（已显示 ${visible.length} / ${list.length} 条）`;
+    moreBtn.onclick = () => {
+      state.searchPageLimit = limit + LIST_PAGE_SIZE;
+      renderSearchResultsPage();
+    };
+    frag.appendChild(moreBtn);
+  }
+  box.appendChild(frag);
+}
+
 async function searchLocalMessages() {
   const keyword = ($("msgSearchInput")?.value || "").trim();
-  if (!keyword) return toast("请输入要搜索的关键词", "error");
+  const sender = ($("msgSearchSender")?.value || "").trim();
+  if (!keyword && !sender) return toast("请输入搜索关键词或发言人昵称", "error");
   const groups = selectedGroups();
   if (!groups.length) return toast("请先连接微信并选择群聊", "error");
   const start = $("summaryStart").value;
@@ -2891,7 +3004,6 @@ async function searchLocalMessages() {
   if (!start || !end) return toast("请先选择时间范围", "error");
   const btn = $("btnMsgSearch");
   const badge = $("msgSearchBadge");
-  const box = $("msgSearchResults");
   const aiBtn = $("btnMsgSearchSummarize");
   btn.disabled = true;
   btn.textContent = "检索中…";
@@ -2907,39 +3019,20 @@ async function searchLocalMessages() {
         start,
         end,
         keyword,
+        sender,
         limit: 200,
       }),
     });
     const list = data.results || [];
+    state.lastSearchResults = list;
+    state.lastSearchKeyword = keyword;
+    state.searchPageLimit = LIST_PAGE_SIZE;
     if (badge) {
       badge.className = `badge ${list.length ? "badge-green" : "badge-gray"}`;
       badge.textContent = data.truncated ? `${data.total_matched} 条（显示前 ${list.length}）` : `${list.length} 条命中`;
     }
-    if (aiBtn) aiBtn.classList.toggle("hidden", !list.length);
-    box.classList.remove("hidden");
-    box.innerHTML = "";
-    if (!list.length) {
-      box.innerHTML = '<div class="empty-state compact">当前时间范围内未找到匹配消息</div>';
-      return;
-    }
-    const frag = document.createDocumentFragment();
-    list.forEach((m) => {
-      const el = document.createElement("div");
-      el.className = `live-item${m.is_self ? " is-self" : ""}`;
-      el.innerHTML = `<header><strong>${escapeHtml(m.sender)} · ${escapeHtml(m.group)}</strong><span class="live-item-right"><button type="button" class="live-copy-btn">复制</button><time>${escapeHtml(
-        m.time
-      )}</time></span></header><p>${highlightKeywordHtml(m.content, keyword)}</p>`;
-      el.querySelector(".live-copy-btn").onclick = async () => {
-        try {
-          await copyText(`[${m.time}] ${m.sender} (${m.group}): ${m.content}`);
-          toast("已复制命中消息", "success");
-        } catch (err) {
-          toast(err.message || "复制失败", "error");
-        }
-      };
-      frag.appendChild(el);
-    });
-    box.appendChild(frag);
+    if (aiBtn) aiBtn.classList.toggle("hidden", !list.length || !keyword);
+    renderSearchResultsPage();
   } catch (e) {
     if (badge) {
       badge.className = "badge badge-red";
@@ -2949,6 +3042,49 @@ async function searchLocalMessages() {
   } finally {
     btn.disabled = false;
     btn.textContent = "搜索消息";
+  }
+}
+
+async function searchOfflineTopicHistory() {
+  const q = ($("topicHistoryInput")?.value || "").trim();
+  const box = $("topicHistoryResults");
+  if (!box) return;
+  try {
+    const data = await api(`/api/stats/topics?q=${encodeURIComponent(q)}&limit=24`);
+    const items = Array.isArray(data.topics) ? data.topics : [];
+    box.classList.remove("hidden");
+    box.innerHTML = "";
+    if (!items.length) {
+      box.innerHTML = '<span class="form-help">暂无匹配的离线历史话题索引（刷新群统计后会自动建立热词索引）</span>';
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    items.forEach((item) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "hot-word-chip";
+      btn.innerHTML = `<span>${escapeHtml(item.date)} · ${escapeHtml(item.group_name)} · #${escapeHtml(
+        item.term
+      )}</span><small>${fmt(item.hit_count)}</small>`;
+      btn.title = "点击定位到该日期的统计与总结时间窗";
+      btn.onclick = () => {
+        if ($("summaryStart")) $("summaryStart").value = `${item.date}T00:00`;
+        if ($("summaryEnd")) $("summaryEnd").value = `${item.date}T23:59`;
+        if ($("msgSearchInput")) $("msgSearchInput").value = item.term;
+        setActivePreset("");
+        if ($("statsScope")) $("statsScope").value = "day";
+        if ($("statsGroup") && [...$("statsGroup").options].some((o) => o.value === item.group_id)) {
+          $("statsGroup").value = item.group_id;
+        }
+        if ($("statsDate")) $("statsDate").value = item.date;
+        refreshStats();
+        if (state.status.connected && selectedGroups().length) searchLocalMessages();
+      };
+      frag.appendChild(btn);
+    });
+    box.appendChild(frag);
+  } catch (e) {
+    toast(e.message, "error");
   }
 }
 
@@ -3432,11 +3568,22 @@ function bind() {
   if ($("btnCancelSummary")) $("btnCancelSummary").onclick = cancelSummary;
   if ($("summaryHistorySelect")) $("summaryHistorySelect").onchange = (e) => viewSummaryHistoryJob(e.target.value);
   if ($("btnMsgSearch")) $("btnMsgSearch").onclick = searchLocalMessages;
-  if ($("msgSearchInput")) {
-    $("msgSearchInput").addEventListener("keydown", (e) => {
+  if ($("btnSearchTopicHistory")) $("btnSearchTopicHistory").onclick = searchOfflineTopicHistory;
+  ["msgSearchInput", "msgSearchSender"].forEach((id) => {
+    if ($(id)) {
+      $(id).addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          searchLocalMessages();
+        }
+      });
+    }
+  });
+  if ($("topicHistoryInput")) {
+    $("topicHistoryInput").addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
-        searchLocalMessages();
+        searchOfflineTopicHistory();
       }
     });
   }

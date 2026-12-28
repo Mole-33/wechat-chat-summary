@@ -2049,6 +2049,21 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertEqual(len(t_data["topics"]), 1)
         self.assertEqual(t_data["topics"][0]["hit_count"], 6)
 
+        # 4. Static UI hooks for windowed pagination, sender search, offline topic history, anonymized export & force refresh.
+        _, _, html_bytes = self._raw_request("GET", "/")
+        html_text = html_bytes.decode("utf-8")
+        for needle in (
+            'id="msgSearchSender"',
+            'id="topicHistoryInput"',
+            'id="btnSearchTopicHistory"',
+            'id="summaryForceRefresh"',
+        ):
+            self.assertIn(needle, html_text)
+        _, _, js_bytes = self._raw_request("GET", "/app.js")
+        js_text = js_bytes.decode("utf-8")
+        for needle in ("LIST_PAGE_SIZE", "anonymize=1", "searchOfflineTopicHistory", "renderSearchResultsPage"):
+            self.assertIn(needle, js_text)
+
 
 if __name__ == "__main__":
     unittest.main()

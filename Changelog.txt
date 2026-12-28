@@ -170,3 +170,7 @@ v1.8 内置只读 MCP Server、单聊私聊支持、本机 Ollama/LM Studio 一�
 - 升级 **MCP Streamable HTTP (2025-03-26) 协议兼容性**：新增 `prompts` 能力（`prompts/list`、`prompts/get`，内置 `daily_briefing`、`action_items_audit`、`weekly_review` 3 套开箱即用提示词模板）、支持 JSON-RPC 2.0 批处理请求数组，并规范响应 `GET /mcp`（405 + `Allow`）与 `DELETE /mcp`（204）。
 - 新增 **多群失败单群一键重试**（`POST /api/summary/retry-group`）：多群总结遇到单群网络或限流失败时，错误条直接提供「🔄 仅重试此群」按钮，复原原任务参数单群重跑并无缝合入当前结果，不再重复消耗已成功群聊的 Token。
 - 增强 **AI 网关多参数降级容错与模型/Token 透明化**：`CompatibleAIClient.chat()` 升级为多轮参数剥离回退（同时兼容不支持 `response_format`、`temperature` 或 `store` 的推理模型与兼容网关）；总结卡片透出生成模型徽章，顶部新增本次会话累计 Token 消耗计数器。
+- 生产级内核加固与容灾自愈：SQLite 统计库新增 `PRAGMA quick_check` 损坏自愈隔离重建、`SQLITE_BUSY` 指数退避重试与退出时 `PASSIVE` WAL Checkpoint；日志系统新增 `_SecretRedactingFilter` 自动脱敏写入磁盘前的 API Key、Bearer/查询令牌与代理密码；微信 4.x 读取层加固畸形 ID、原始字节、NUL 字符与超长单条（32,768 字上限截断）防护。
+- 新增 **分段断点续跑缓存与重复总结去重**：长聊分段总结在内存建立 SHA-256 分段检查点（上限 256 段、零落盘、退出清理），中途某段失败重试时自动跳过已完成分段免重复计费；同参数重复点击总结默认 0 Token 秒级去重复用，并提供「强制重跑」开关。
+- 新增 **一键脱敏分享导出、按人多维检索与离线历史话题索引**：总结下载支持 `?anonymize=1`（「🛡 脱敏MD / 脱敏HTML」及 MCP `anonymize`），将成员昵称确定性匿名化为 `成员A/B` 并遮蔽敏感凭据；纯内存检索新增按发言人组合筛选；基于本地 SQLite 聚合热词新增零正文落盘的离线历史话题回溯（`GET /api/stats/topics` 及 MCP 9 号工具 `search_topic_history`）。
+- 前端大列表分批分页渲染优化：排行榜、实时消息、搜索结果与资源清单统一采用 60 条分页窗口加载，消除数百人活跃大群与密集消息流的 DOM 渲染卡顿。

@@ -928,6 +928,16 @@ select.form-control{cursor:pointer}
   background:var(--surface-well);border:1px solid var(--line);
 }
 .resource-title{font-size:13px;font-weight:600;color:var(--text);margin:2px 0 3px}
+.msg-sender-input{max-width:170px}
+.topic-history-bar{display:flex;gap:8px;align-items:center;margin-top:10px;padding-top:10px;border-top:1px dashed var(--line)}
+.topic-history-bar .form-control{flex:1}
+.topic-history-row{margin-top:8px}
+.load-more-btn{width:100%;margin-top:6px;justify-content:center}
+.dedup-pill{
+  background:color-mix(in srgb,var(--green) 16%,transparent);
+  color:var(--green);
+  border-color:color-mix(in srgb,var(--green) 36%,transparent);
+}
 .error-note{
   margin-top:10px;
   border:1px solid color-mix(in srgb,var(--red) 38%,transparent);
