@@ -31,6 +31,16 @@ from vendor.wechat4_db import (
 LOGGER = logging.getLogger("wechat_ai_summary")
 LARGE_DB_THRESHOLD_BYTES = 64 * 1024 * 1024
 PROCESS_CHECK_TTL_SECONDS = 2.5
+_RICH_TEXT_TYPE_MAP = {
+    "文本": "text",
+    "引用回复": "quote",
+    "链接": "link",
+    "文件": "file",
+    "聊天记录": "forward",
+    "小程序": "miniprogram",
+    "群公告": "notice",
+    "笔记": "note",
+}
 
 _PROCESS_CACHE_LOCK = threading.Lock()
 _PROCESS_CACHE_VALUE: Optional[bool] = None
@@ -806,6 +816,24 @@ class WeChat4Reader:
             self._self_info_loaded = True
         return self._self_username or getattr(db, "wxid", ""), self._self_nickname
 
+    def self_display_names(self, group_id: str = "") -> List[str]:
+        """Return deduplicated display names (group nickname + account nickname) for @me detection."""
+        names: List[str] = []
+        if self.db is None:
+            return names
+        try:
+            self_id, self_nick = self._self_identity(self.db)
+            if group_id and self_id:
+                members = self._members(group_id)
+                group_nick = str(members.get(self_id) or "").strip()
+                if group_nick and group_nick != self_id:
+                    names.append(group_nick)
+            if self_nick:
+                names.append(self_nick)
+        except Exception:
+            pass
+        return list(dict.fromkeys(n for n in names if n))
+
     def _convert(
         self,
         group_id: str,
@@ -835,6 +863,7 @@ class WeChat4Reader:
             sender = "未知成员"
         elif "\x00" in sender or "  " in sender:
             sender = self._clean_name(sender) or "未知成员"
+        raw_type = str(row.get("type") or "other")
         return ChatMessage(
             id=int(row.get("sort_seq") or row.get("local_id") or 0),
             timestamp=_safe_timestamp(row.get("create_time")),
@@ -842,7 +871,7 @@ class WeChat4Reader:
             sender_nickname=sender,
             sender_id=sender_id,
             content=str(row.get("content") or ""),
-            msg_type="text" if row.get("type") == "文本" else str(row.get("type") or "other"),
+            msg_type=_RICH_TEXT_TYPE_MAP.get(raw_type, raw_type),
         )
 
     def read_range(
@@ -946,7 +975,7 @@ class WeChat4Reader:
         members = self._members_for_rows(group_id, unique_rows)
         converted = [
             self._convert(group_id, group_name, row, members)
-            for row in unique_rows if row.get("type") == "文本"
+            for row in unique_rows if row.get("type") in _RICH_TEXT_TYPE_MAP
         ]
         converted.sort(key=lambda item: (item.timestamp, item.id or 0))
         # Advance the in-memory dedupe cursor only after name resolution and

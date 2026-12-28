@@ -872,6 +872,24 @@ select.form-control{cursor:pointer}
 .todo-label{display:flex;align-items:flex-start;gap:8px;margin:0;cursor:pointer;color:var(--text-soft)}
 .todo-check{margin-top:4px;accent-color:var(--ds-blue);flex-shrink:0}
 .todo-item.is-done .todo-text{text-decoration:line-through;opacity:.55}
+.poster-theme-select{width:auto;min-width:160px}
+.mood-pill{
+  background:color-mix(in srgb,var(--ds-sky,#38bdf8) 16%,transparent);
+  color:var(--ds-sky,#38bdf8);
+  border-color:color-mix(in srgb,var(--ds-sky,#38bdf8) 34%,transparent);
+}
+:root[data-theme="light"] .mood-pill{color:#0369a1}
+.mood-note{margin:6px 0 10px;font-size:12.5px;color:var(--muted)}
+.about-me-box{
+  margin:12px 0;padding:12px 14px;
+  border-radius:var(--radius-md);
+  border:1px solid color-mix(in srgb,var(--ds-blue) 42%,transparent);
+  background:color-mix(in srgb,var(--ds-blue) 8%,var(--surface-well));
+}
+.about-me-box h4{margin-top:0;color:var(--ds-blue-bright)}
+.paste-controls{display:flex;flex-direction:column;gap:10px}
+.paste-textarea{min-height:112px;resize:vertical;line-height:1.6;font-family:inherit}
+.interaction-chip{border-style:dashed}
 .error-note{
   margin-top:10px;
   border:1px solid color-mix(in srgb,var(--red) 38%,transparent);

@@ -1377,6 +1377,134 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         for needle in ("combineSummaryJob", "pushSummaryToWebhook", "saveWatchKeywords", "bindGroupTemplate"):
             self.assertIn(needle, js_text)
 
+    def test_v16_paste_summary_obsidian_vault_poster_theme_and_interactions(self):
+        import tempfile
+        from pathlib import Path
+        from core.models import ChatMessage
+        from core.stats_engine import StatsEngine
+
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+
+        # 1. Offline paste-text summary works without WeChat connected.
+        self.manager.reader = SimpleNamespace(connected=False)
+
+        class PasteClient:
+            profile = {}
+
+            def chat(self, _sys, _usr):
+                return {
+                    "content": json.dumps({
+                        "core_summary": "完成周会任务拆解。",
+                        "atmosphere": {"mood": "高效协作", "score": 8, "note": "沟通顺畅"},
+                        "about_me": [],
+                        "topics": [{"title": "任务拆解", "summary": "明确负责人"}],
+                        "decisions": [],
+                        "action_items": [{"task": "交付设计稿", "owner": "张三", "deadline": "周五"}],
+                        "highlights": [],
+                        "links_files": [],
+                        "open_questions": [],
+                        "active_members": [],
+                    }, ensure_ascii=False),
+                    "usage": {"total_tokens": 55},
+                }
+
+        self.manager._client = lambda _pid, require_model=False: PasteClient()
+        st_p, _, body_p = self._raw_request(
+            "POST",
+            "/api/summary/text",
+            body=json.dumps({
+                "title": "设计周会",
+                "text": "张三 10:00\n周五前交付设计稿\n\n李四 10:02\n收到",
+                "provider_id": "p1",
+                "template_id": "work",
+            }).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_p, 200)
+        pasted_res = json.loads(body_p)
+        job_id = pasted_res["job_id"]
+        self.assertEqual(pasted_res["job"]["results"]["__paste__"]["summary"]["group_name"], "设计周会")
+
+        # 2. Obsidian format download works.
+        st_obs, headers_obs, body_obs = self._raw_request(
+            "GET", f"/api/summary/download?id={job_id}&group_id=__paste__&format=obsidian", headers=auth
+        )
+        self.assertEqual(st_obs, 200)
+        self.assertIn("text/markdown", headers_obs.get("Content-Type", ""))
+        obs_text = body_obs.decode("utf-8")
+        self.assertTrue(obs_text.startswith("---\n"))
+        self.assertIn("- [ ] 交付设计稿", obs_text)
+
+        # 3. Vault settings validation + explicit vault archiving.
+        st_bad_v, _, _ = self._raw_request(
+            "POST",
+            "/api/settings/vault",
+            body=json.dumps({"vault_dir": "Z:/definitely/missing/vault/path/xyz"}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_bad_v, 400)
+
+        with tempfile.TemporaryDirectory() as vdir:
+            st_v, _, body_v = self._raw_request(
+                "POST",
+                "/api/settings/vault",
+                body=json.dumps({"vault_dir": vdir, "vault_auto_schedule": True}).encode("utf-8"),
+                headers=auth,
+            )
+            self.assertEqual(st_v, 200)
+            self.assertTrue(json.loads(body_v)["vault_auto_schedule"])
+
+            st_sv, _, body_sv = self._raw_request(
+                "POST",
+                "/api/summary/save-vault",
+                body=json.dumps({"id": job_id, "group_id": "__paste__"}).encode("utf-8"),
+                headers=auth,
+            )
+            self.assertEqual(st_sv, 200)
+            saved_path = Path(json.loads(body_sv)["path"])
+            self.assertTrue(saved_path.exists())
+            self.assertIn("- [ ] 交付设计稿", saved_path.read_text(encoding="utf-8"))
+
+        # 4. Poster theme endpoint validates and persists.
+        st_pt, _, _ = self._raw_request(
+            "POST",
+            "/api/settings/poster-theme",
+            body=json.dumps({"poster_theme": "newspaper"}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_pt, 200)
+        self.assertEqual(self.manager.settings.get("poster_theme"), "newspaper")
+        st_pt_bad, _, _ = self._raw_request(
+            "POST",
+            "/api/settings/poster-theme",
+            body=json.dumps({"poster_theme": "unknown"}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_pt_bad, 400)
+
+        # 5. refresh_stats exposes local interactions alongside hot_words.
+        self.manager.groups = {"g1@chatroom": {"id": "g1@chatroom", "name": "研发群"}}
+        self.manager.engine = StatsEngine(filter_system_messages=True)
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda _gid, _gname, _s, _e: [
+                ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", "好的 [引用 李四: 看看接口]", sender_id="u1"),
+                ChatMessage(datetime(2026, 9, 17, 10, 1), "研发群", "李四", "@张三 谢谢", sender_id="u2"),
+            ],
+        )
+        stats_data = self.manager.refresh_stats("g1@chatroom", "2026-09-17")
+        self.assertGreaterEqual(len(stats_data["interactions"]), 1)
+
+        # 6. Static UI hooks present.
+        _, _, html_bytes = self._raw_request("GET", "/")
+        html_text = html_bytes.decode("utf-8")
+        for needle in ('id="tabBtnPaste"', 'id="pasteTextInput"', 'id="posterThemeSelect"', 'id="vaultDirInput"', 'id="interactionsRow"'):
+            self.assertIn(needle, html_text)
+        _, _, js_bytes = self._raw_request("GET", "/app.js")
+        js_text = js_bytes.decode("utf-8")
+        for needle in ("summarizePastedText", "saveSummaryToVault", "renderInteractions", "newspaper"):
+            self.assertIn(needle, js_text)
+
 
 if __name__ == "__main__":
     unittest.main()

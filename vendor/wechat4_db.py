@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 import glob
 import hashlib
 import hmac as hmac_mod
+import html
 import json
 import os
 import queue
@@ -52,6 +53,120 @@ _ANY_MSG_DB_RE = re.compile(r"^message[\\/].*\.db$", re.IGNORECASE)
 _BLOB_CTRL_RE = re.compile(r"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]+")
 _GROUP_SENDER_PREFIX_RE = re.compile(r"^([A-Za-z0-9_@.\-]{3,128}):\r?\n")
 _COMPACT_COL_RE = re.compile(r"[^a-z0-9]")
+_CDATA_RE = re.compile(r"^<!\[CDATA\[(.*)\]\]>$", re.S)
+_APPMSG_BLOCK_RE = re.compile(r"<appmsg\b[^>]*>(.*?)</appmsg>", re.S | re.I)
+_REFERMSG_BLOCK_RE = re.compile(r"<refermsg\b[^>]*>(.*?)</refermsg>", re.S | re.I)
+_TEXT_RICH_MSG_TYPES = frozenset({"文本", "引用回复", "链接", "文件", "聊天记录", "小程序", "群公告", "笔记"})
+
+
+def _xml_tag_text(xml_text: str, tag: str) -> str:
+    if not xml_text:
+        return ""
+    m = re.search(rf"<{tag}(?:\s[^>]*)?>(.*?)</{tag}>", xml_text, re.S | re.I)
+    if not m:
+        return ""
+    val = m.group(1).strip()
+    cdata = _CDATA_RE.match(val)
+    if cdata:
+        val = cdata.group(1)
+    val = html.unescape(val).replace("\x00", "").strip()
+    return val
+
+
+def _format_file_size(raw_bytes: str) -> str:
+    try:
+        size = int(str(raw_bytes or "").strip())
+    except ValueError:
+        return ""
+    if size <= 0:
+        return ""
+    if size >= 1024 * 1024 * 1024:
+        return f"{size / (1024 ** 3):.1f} GB"
+    if size >= 1024 * 1024:
+        return f"{size / (1024 ** 2):.1f} MB"
+    if size >= 1024:
+        return f"{size / 1024:.0f} KB"
+    return f"{size} B"
+
+
+def _parse_appmsg_xml(raw_xml: str) -> Tuple[str, str]:
+    """Safely parse WeChat 4.x local_type=49 AppMsg XML into (type_label, readable_text)."""
+    if not raw_xml or "<appmsg" not in raw_xml.lower():
+        return "", ""
+    app_match = _APPMSG_BLOCK_RE.search(raw_xml)
+    appmsg = app_match.group(1) if app_match else raw_xml
+    raw_type = _xml_tag_text(appmsg, "type")
+    try:
+        app_type = int(raw_type) if raw_type else 0
+    except ValueError:
+        app_type = 0
+    title = _xml_tag_text(appmsg, "title")
+    des = _xml_tag_text(appmsg, "des")
+    url = _xml_tag_text(appmsg, "url")
+
+    # 57: 引用回复 (quoted reply)
+    if app_type == 57:
+        if not title:
+            return "", ""
+        ref_match = _REFERMSG_BLOCK_RE.search(appmsg)
+        ref_block = ref_match.group(1) if ref_match else ""
+        ref_sender = " ".join(_xml_tag_text(ref_block, "displayname").split())
+        ref_content = _xml_tag_text(ref_block, "content")
+        if ref_content.startswith("<"):
+            nested_title = _xml_tag_text(ref_content, "title")
+            ref_content = nested_title or "[引用消息]"
+        ref_content = " ".join(ref_content.split())
+        if len(ref_content) > 60:
+            ref_content = ref_content[:59] + "…"
+        if ref_sender and ref_content:
+            return "引用回复", f"{title} [引用 {ref_sender}: {ref_content}]"
+        if ref_sender:
+            return "引用回复", f"{title} [引用 {ref_sender}]"
+        return "引用回复", title
+
+    # 6: 群文件分享
+    if app_type == 6 and title:
+        size_label = _format_file_size(_xml_tag_text(appmsg, "totallen"))
+        return "文件", f"[文件] {title}" + (f" ({size_label})" if size_label else "")
+
+    # 4, 5, 51: 网页链接 / 公众号文章 / 视频号链接
+    if app_type in (4, 5, 51):
+        clean_title = " ".join(title.split())
+        clean_url = url.strip()[:300]
+        if clean_title and clean_url:
+            return "链接", f"[链接] {clean_title} ({clean_url})"
+        if clean_title:
+            clean_des = " ".join(des.split())[:80]
+            return "链接", f"[链接] {clean_title}" + (f" - {clean_des}" if clean_des and clean_des != clean_title else "")
+        if clean_url:
+            return "链接", f"[链接] {clean_url}"
+        return "", ""
+
+    # 19: 合并转发聊天记录
+    if app_type == 19 and title:
+        preview_lines = [line.strip() for line in des.splitlines() if line.strip()][:2]
+        snippet = " / ".join(preview_lines)[:120]
+        return "聊天记录", f"[聊天记录] {title}" + (f"：{snippet}" if snippet else "")
+
+    # 33, 36: 小程序
+    if app_type in (33, 36) and title:
+        src_name = " ".join(_xml_tag_text(appmsg, "sourcedisplayname").split())
+        tag = f"小程序·{src_name}" if src_name else "小程序"
+        return "小程序", f"[{tag}] {' '.join(title.split())}"
+
+    # 24: 笔记, 87: 群公告
+    if app_type in (24, 87):
+        body = " ".join((title or des).split())[:160]
+        if body:
+            label = "群公告" if app_type == 87 else "笔记"
+            return label, f"[{label}] {body}"
+        return "", ""
+
+    # 1: 纯文本 AppMsg
+    if app_type == 1 and title:
+        return "文本", title
+
+    return "", ""
 STAMP_VERSION = 4  # v4: 记录 WAL salt，安全区分 checkpoint 前后的 WAL 世代
 CONFIG_CIPHER_NAME = b"com.Tencent.WCDB.Config.Cipher"
 CONFIG_XOR_MASK = bytes.fromhex(
@@ -2365,10 +2480,10 @@ class WeChatDB:
         params = [start_ts * 1000, end_ts * 1000 + 999, start_ts, end_ts]
         if text_only:
             # 微信 4.x 还会把真实类型编码在复合整数的低 32 位/低字节中；
-            # 必须与 _msg_type_name 的判定保持一致，否则会漏掉复合文本消息。
+            # 同时包含 1（纯文本）与 49（引用回复 / 链接 / 群文件 / 合并转发 / 群公告）。
             where += (
-                " AND (local_type = 1 OR (local_type > 65535 AND "
-                "((local_type & 4294967295) = 1 OR (local_type & 255) = 1)))"
+                " AND (local_type IN (1, 49) OR (local_type > 65535 AND "
+                "((local_type & 4294967295) IN (1, 49) OR (local_type & 255) IN (1, 49))))"
             )
         def range_rows(tables):
             rows = []
@@ -2399,7 +2514,13 @@ class WeChatDB:
         if not rows:
             return []
         rows.sort(key=lambda r: (r["create_time"], r["sort_seq"], r["local_id"]))
-        return self._msg_rows_to_dicts(rows[:cap], user)
+        converted = self._msg_rows_to_dicts(rows[:cap], user)
+        if text_only:
+            converted = [
+                item for item in converted
+                if item.get("type") in _TEXT_RICH_MSG_TYPES
+            ]
+        return converted
 
     def get_message_rows_for_media(self, user: str, local_id: int) -> List[dict]:
         """返回跨分片 local_id 命中的全部消息行（供媒体分发判定类型）。
@@ -2640,6 +2761,11 @@ class WeChatDB:
         elif sender_id and sender_id not in (2, "2"):
             sender_index = self._sender_id_index()
             sender_username = sender_index.get(int(sender_id), "")
+        if mtype == "文件/链接/卡片" and isinstance(content, str) and "<appmsg" in content.lower():
+            parsed_type, parsed_text = _parse_appmsg_xml(content)
+            if parsed_type and parsed_text:
+                mtype = parsed_type
+                content = parsed_text
         return {
             "local_id": r["local_id"],
             "server_id": r["server_id"],

@@ -697,6 +697,94 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertIn("优先突出上线阻塞项", client.last_system)
         self.assertIn("跨群联合总览", summary_to_wechat_text(combined))
 
+    def test_v16_interactions_paste_parser_about_me_atmosphere_and_obsidian(self):
+        import json
+        from core.stats_engine import extract_interactions
+        from core.summarizer import (
+            parse_pasted_chat_text,
+            summarize_messages,
+            summary_to_html,
+            summary_to_obsidian_markdown,
+            summary_to_wechat_text,
+        )
+
+        # 1. Local directed interaction extraction (quoted replies + @mentions).
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", "同意 [引用 李四: 今晚上线吗]", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 1), "研发群", "张三", "@李四 记得发公告", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 2), "研发群", "王五", "@张三 @所有人 辛苦核对下", sender_id="u3"),
+            ChatMessage(datetime(2026, 9, 17, 10, 3), "研发群", "张三", "@张三 自己提醒自己", sender_id="u1"),
+        ]
+        interactions = extract_interactions(msgs, top_n=5)
+        self.assertEqual(interactions[0]["from"], "张三")
+        self.assertEqual(interactions[0]["to"], "李四")
+        self.assertEqual(interactions[0]["count"], 2)
+        self.assertEqual(interactions[0]["replies"], 1)
+        self.assertFalse(any(p["to"] == "所有人" or p["from"] == p["to"] for p in interactions))
+
+        # 2. Loose pasted chat text parser handles multiple formats cleanly.
+        pasted = (
+            "张三 2026-09-17 09:30\n"
+            "今天 10 点同步发布清单\n\n"
+            "[2026-09-17 09:35:00] 李四: 收到，我负责准备测试包\n"
+            "王五：文档已更新\n"
+        )
+        parsed_msgs = parse_pasted_chat_text(pasted, title="发版私聊")
+        self.assertEqual(len(parsed_msgs), 3)
+        self.assertEqual([m.sender_nickname for m in parsed_msgs], ["张三", "李四", "王五"])
+        self.assertEqual(parsed_msgs[0].group_name, "发版私聊")
+
+        # 3. Deterministic @me / quoted-reply about_me fallback + atmosphere + Obsidian export.
+        class AtmoClient:
+            profile = {}
+
+            def chat(self, system, user):
+                self.last_user = user
+                return {
+                    "content": json.dumps({
+                        "core_summary": "确认今晚 8 点上线并同步公告。",
+                        "atmosphere": {"mood": "高效协作", "score": 9, "note": "节奏紧凑、分工明确"},
+                        "about_me": [],
+                        "topics": [{"title": "上线安排", "summary": "确认发版和公告", "evidence": []}],
+                        "decisions": [],
+                        "action_items": [{"task": "发布公告", "owner": "李四", "deadline": "今晚", "evidence": []}],
+                        "highlights": [],
+                        "links_files": [],
+                        "open_questions": [],
+                        "active_members": [],
+                    }, ensure_ascii=False),
+                    "usage": {"total_tokens": 90},
+                }
+
+        client = AtmoClient()
+        result = summarize_messages(
+            client,
+            "研发群",
+            datetime(2026, 9, 17, 9, 0),
+            datetime(2026, 9, 17, 12, 0),
+            msgs,
+            self_names=["李四"],
+        )
+        self.assertIn("当前用户（“我”）在群中的名称：李四", client.last_user)
+        self.assertEqual(result["atmosphere"]["mood"], "高效协作")
+        self.assertEqual(result["atmosphere"]["score"], 9)
+        # Even though mock LLM returned empty about_me, deterministic scan guarantees @李四 / [引用 李四:] is captured!
+        self.assertGreaterEqual(len(result["about_me"]), 2)
+
+        obs_md = summary_to_obsidian_markdown(result)
+        self.assertTrue(obs_md.startswith("---\n"))
+        self.assertIn("mood: \"高效协作\"", obs_md)
+        self.assertIn("- [ ] 发布公告", obs_md)
+        self.assertIn("## 与我相关", obs_md)
+
+        wc_txt = summary_to_wechat_text(result)
+        self.assertIn("🌊 群聊氛围：高效协作", wc_txt)
+        self.assertIn("🎯【与我相关】", wc_txt)
+
+        html_doc = summary_to_html(result)
+        self.assertIn("高效协作", html_doc)
+        self.assertIn("与我相关", html_doc)
+
 
 if __name__ == "__main__":
     unittest.main()

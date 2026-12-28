@@ -1408,6 +1408,76 @@ class RangeQueryTests(unittest.TestCase):
             self.assertEqual(batch, {"room@chatroom": []})
             self.assertEqual(opened, [])
 
+    def test_appmsg_xml_parses_quotes_links_files_and_filters_junk_in_text_only(self):
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "CREATE TABLE Msg_test(local_id INT, local_type INT, real_sender_id INT, "
+            "create_time INT, message_content TEXT, source BLOB, packed_info_data BLOB, "
+            "compress_content BLOB, server_id INT, sort_seq INT)"
+        )
+        conn.execute("CREATE INDEX Msg_test_SORTSEQ ON Msg_test(sort_seq)")
+        quote_xml = (
+            "wxid_alice:\n<msg><appmsg><type>57</type><title>同意今晚发版</title>"
+            "<refermsg><displayname>张三</displayname><content>8点上线行吗</content></refermsg>"
+            "</appmsg></msg>"
+        )
+        link_xml = (
+            "wxid_bob:\n<msg><appmsg><type>5</type><title><![CDATA[GitHub 发布指南]]></title>"
+            "<url>https://github.com/example/repo</url></appmsg></msg>"
+        )
+        file_xml = (
+            "wxid_carol:\n<msg><appmsg><type>6</type><title>报价单.xlsx</title>"
+            "<appattach><totallen>1048576</totallen></appattach></appmsg></msg>"
+        )
+        mini_xml = (
+            "wxid_dave:\n<msg><appmsg><type>33</type><title>周报收集表</title>"
+            "<sourcedisplayname>腾讯文档</sourcedisplayname></appmsg></msg>"
+        )
+        redpacket_xml = (
+            "wxid_eve:\n<msg><appmsg><type>2001</type><title>恭喜发财</title></appmsg></msg>"
+        )
+        conn.executemany(
+            "INSERT INTO Msg_test VALUES(?,?,?,?,?,?,?,?,?,?)",
+            [
+                (1, (57 << 32) | 49, 7, 150, quote_xml, None, None, None, 1, 150_000),
+                (2, 49, 8, 160, link_xml, None, None, None, 2, 160_000),
+                (3, (6 << 32) | 49, 9, 170, file_xml, None, None, None, 3, 170_000),
+                (4, 49, 10, 180, mini_xml, None, None, None, 4, 180_000),
+                (5, 49, 11, 190, redpacket_xml, None, None, None, 5, 190_000),
+            ],
+        )
+        db = WeChatDB.__new__(WeChatDB)
+        db._run_msg_query = lambda _user, build: build([(conn, "Msg_test")])
+        db._sender_id_index = lambda: {}
+        try:
+            rows = db.get_messages_in_range("room@chatroom", 100, 200, text_only=True)
+        finally:
+            conn.close()
+
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[0]["sender_username"], "wxid_alice")
+        self.assertEqual(rows[0]["type"], "引用回复")
+        self.assertEqual(rows[0]["content"], "同意今晚发版 [引用 张三: 8点上线行吗]")
+        self.assertEqual(rows[1]["type"], "链接")
+        self.assertIn("https://github.com/example/repo", rows[1]["content"])
+        self.assertEqual(rows[2]["type"], "文件")
+        self.assertEqual(rows[2]["content"], "[文件] 报价单.xlsx (1.0 MB)")
+        self.assertEqual(rows[3]["type"], "小程序")
+        self.assertEqual(rows[3]["content"], "[小程序·腾讯文档] 周报收集表")
+
+        # Live reader also accepts parsed rich text types.
+        reader = WeChat4Reader()
+        reader.db = type("FakeDB", (), {
+            "wxid": "wxid_self",
+            "get_group_members": lambda self, _g: [{"username": "wxid_alice", "display_name": "Alice", "nick_name": ""}],
+            "get_nicknames": lambda self, _u: {},
+        })()
+        live = reader._convert_live_rows("room@chatroom", "研发群", 0, [rows[0], rows[2]])
+        self.assertEqual(len(live["messages"]), 2)
+        self.assertEqual(live["messages"][0].msg_type, "quote")
+        self.assertEqual(live["messages"][1].msg_type, "file")
+
 
 if __name__ == "__main__":
     unittest.main()
