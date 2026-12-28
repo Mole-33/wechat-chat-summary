@@ -456,6 +456,96 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertNotIn("TOP 0", brief)
         self.assertIn("暂无群员发言记录", brief)
 
+    def test_summary_templates_spam_collapse_keyword_filter_and_wechat_text(self):
+        import json
+        from core.summarizer import (
+            SUMMARY_TEMPLATES,
+            build_system_prompt,
+            chunk_messages,
+            filter_messages_by_keyword,
+            summarize_messages,
+            summary_to_html,
+            summary_to_markdown,
+            summary_to_wechat_text,
+        )
+
+        self.assertIn("tech", SUMMARY_TEMPLATES)
+        self.assertIn("info", SUMMARY_TEMPLATES)
+        sys_prompt = build_system_prompt("tech", "重点列出命令行示例")
+        self.assertIn("安全边界", sys_prompt)
+        self.assertIn("技术研发", sys_prompt)
+        self.assertIn("重点列出命令行示例", sys_prompt)
+
+        t0 = datetime(2026, 9, 17, 10, 0, 0)
+        msgs = [
+            ChatMessage(t0, "研发群", "张三", "+1", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 0, 20), "研发群", "张三", "+1", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 0, 40), "研发群", "张三", "+1", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 1, 0), "研发群", "李四", "今晚 20:00 发版上线", sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 10, 2, 0), "研发群", "王五", "报价单已发群文件", sender_id="u3"),
+        ]
+        chunks = chunk_messages(msgs)
+        self.assertEqual(len(chunks), 1)
+        self.assertIn("+1 (连续发送×3)", chunks[0])
+
+        filtered_and = filter_messages_by_keyword(msgs, "李四 发版")
+        self.assertEqual([m.sender_nickname for m in filtered_and], ["李四"])
+        filtered_or = filter_messages_by_keyword(msgs, "发版 | 报价单")
+        self.assertEqual([m.sender_nickname for m in filtered_or], ["李四", "王五"])
+
+        seen_prompts = []
+
+        class StubClient:
+            profile = {}
+
+            def chat(self, system, user):
+                seen_prompts.append((system, user))
+                return {
+                    "content": json.dumps({
+                        "core_summary": "确定今晚 20:00 发版。",
+                        "topics": [{"title": "发版排期", "summary": "确认 20:00 上线", "evidence": []}],
+                        "decisions": [],
+                        "action_items": [],
+                        "highlights": [{"quote": "今晚 20:00 发版上线", "sender": "李四", "time": "10:01:00", "context": "明确发布节点"}],
+                        "links_files": [],
+                        "open_questions": [],
+                        "active_members": [{"name": "李四", "contribution": "同步发版时间"}],
+                    }, ensure_ascii=False),
+                    "usage": {"total_tokens": 120},
+                }
+
+        result = summarize_messages(
+            StubClient(),
+            "研发群",
+            datetime(2026, 9, 17, 9, 0),
+            datetime(2026, 9, 17, 12, 0),
+            msgs,
+            template_id="work",
+            custom_prompt="突出排期",
+            keyword="发版",
+        )
+        self.assertEqual(result["template_id"], "work")
+        self.assertEqual(result["template_name"], "工作协作")
+        self.assertEqual(result["keyword"], "发版")
+        self.assertEqual(result["message_count"], 1)
+        self.assertIn("工作协作", seen_prompts[0][0])
+        self.assertIn("突出排期", seen_prompts[0][0])
+
+        wechat_txt = summary_to_wechat_text(result)
+        self.assertIn("【核心摘要】", wechat_txt)
+        self.assertIn("【群聊金句】", wechat_txt)
+        self.assertIn("今晚 20:00 发版上线", wechat_txt)
+        # Empty optional sections are omitted in WeChat plain-text digest, and no Markdown bold noise!
+        self.assertNotIn("【待办事项】", wechat_txt)
+        self.assertNotIn("【未解决问题】", wechat_txt)
+        self.assertNotIn("**", wechat_txt)
+
+        md = summary_to_markdown(result)
+        self.assertIn("## 群聊金句", md)
+        html_doc = summary_to_html(result)
+        self.assertIn("群聊金句", html_doc)
+        self.assertIn("工作协作", html_doc)
+
 
 if __name__ == "__main__":
     unittest.main()

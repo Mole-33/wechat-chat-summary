@@ -37,11 +37,15 @@ from core.secure_settings import SettingsStore
 from core.stats_engine import StatsEngine
 from core.storage import StorageManager
 from core.summarizer import (
+    SUMMARY_TEMPLATES,
     SummaryCancelledError,
     _strip_reasoning_blocks,
+    filter_messages_by_keyword,
+    list_summary_templates,
     summarize_messages,
     summary_to_html,
     summary_to_markdown,
+    summary_to_wechat_text,
 )
 from core.updater import UpdateManager
 from listeners.wechat4_reader import WeChat4Reader
@@ -354,7 +358,10 @@ class GUIStateManager:
         try:
             if self.should_exit:
                 return
-            self.connect(account)
+            try:
+                self.connect(account, auto_start_monitor=False)
+            except TypeError:
+                self.connect(account)
             conn_gen = getattr(self, "_conn_generation", 0)
             available = {
                 item["id"]: {"id": item["id"], "name": item["name"]}
@@ -386,17 +393,73 @@ class GUIStateManager:
             self.startup_state = "error"
             self.startup_message = f"自动开启实时读取失败：{exc}"
 
-    def connect(self, account: str) -> Dict[str, Any]:
+    def _schedule_auto_monitor_after_connect(self, conn_gen: int) -> bool:
+        """Start live monitoring in the background right after connecting when groups are selected."""
+        if getattr(self, "should_exit", False) or getattr(self, "is_monitoring", False):
+            return False
+        reader = getattr(self, "reader", None)
+        if reader is None or not getattr(reader, "connected", False):
+            return False
+        settings = getattr(self, "settings", None)
+        if settings is None or not callable(getattr(settings, "get", None)):
+            return False
+        selected = list(settings.get("selected_groups", []) or [])
+        if not selected:
+            return False
+        available = {
+            item["id"]: {"id": item["id"], "name": item["name"]}
+            for item in getattr(self, "groups", {}).values()
+            if isinstance(item, dict) and item.get("id")
+        }
+        restored = [available[item.get("id")] for item in selected if item.get("id") in available]
+        if not restored:
+            return False
+        if restored != selected and callable(getattr(settings, "set", None)):
+            settings.set("selected_groups", restored)
+        self.startup_state = "starting_monitor"
+        self.startup_message = "已连接微信，正在自动开启实时读取"
+
+        def _worker() -> None:
+            try:
+                if (
+                    getattr(self, "should_exit", False)
+                    or getattr(self, "_conn_generation", 0) != conn_gen
+                    or getattr(self, "is_monitoring", False)
+                    or not getattr(self.reader, "connected", False)
+                ):
+                    return
+                result = self.start_monitoring()
+                if (
+                    not getattr(self, "should_exit", False)
+                    and getattr(self, "_conn_generation", 0) == conn_gen
+                ):
+                    self.startup_state = "monitoring"
+                    self.startup_message = result.get("message", "实时读取已自动开启")
+            except Exception as exc:
+                LOGGER.warning("连接后自动开启实时读取失败：%s", exc)
+                if (
+                    not getattr(self, "should_exit", False)
+                    and getattr(self, "_conn_generation", 0) == conn_gen
+                ):
+                    self.startup_state = "error"
+                    self.startup_message = f"自动开启实时读取失败：{exc}"
+
+        threading.Thread(target=_worker, name="wx-auto-monitor", daemon=True).start()
+        return True
+
+    def connect(self, account: str, *, auto_start_monitor: bool = True) -> Dict[str, Any]:
         if not str(account or "").strip():
             raise ValueError("请选择微信账号")
         self.stop_monitoring()
         lock = getattr(self, "_lock", None)
         if lock is not None:
             with lock:
-                self._conn_generation = getattr(self, "_conn_generation", 0) + 1
+                conn_gen = getattr(self, "_conn_generation", 0) + 1
+                self._conn_generation = conn_gen
                 self._connecting = True
         else:
-            self._conn_generation = getattr(self, "_conn_generation", 0) + 1
+            conn_gen = getattr(self, "_conn_generation", 0) + 1
+            self._conn_generation = conn_gen
             self._connecting = True
         try:
             with self._db_lock:
@@ -430,7 +493,15 @@ class GUIStateManager:
             self.groups = {item["id"]: item for item in groups}
             self._connecting = False
         self.settings.set("selected_account", account)
-        return {"success": True, "account": info, "groups": groups}
+        auto_monitor_started = False
+        if auto_start_monitor:
+            auto_monitor_started = self._schedule_auto_monitor_after_connect(conn_gen)
+        return {
+            "success": True,
+            "account": info,
+            "groups": groups,
+            "auto_monitor_started": auto_monitor_started,
+        }
 
     def disconnect(self) -> None:
         self.stop_monitoring()
@@ -479,6 +550,12 @@ class GUIStateManager:
                     if not self.monitor_failures:
                         self.monitor_error = ""
         self.settings.set("selected_groups", clean)
+        if (
+            clean
+            and not getattr(self, "is_monitoring", False)
+            and getattr(getattr(self, "reader", None), "connected", False)
+        ):
+            self._schedule_auto_monitor_after_connect(getattr(self, "_conn_generation", 0))
 
     def _group(self, group_id: str) -> Dict[str, Any]:
         item = self.groups.get(group_id)
@@ -697,9 +774,95 @@ class GUIStateManager:
             proxy_password=profile.get("proxy_password", ""),
         )
 
+    def get_summary_bookmarks(self) -> Dict[str, str]:
+        """Return the latest recorded summary end timestamp per group (metadata only)."""
+        storage = getattr(self, "storage", None)
+        if storage is None:
+            return {}
+        group_ids: List[str] = []
+        for gid in getattr(self, "groups", {}):
+            if gid:
+                group_ids.append(str(gid))
+        settings = getattr(self, "settings", None)
+        if settings is not None and callable(getattr(settings, "get", None)):
+            for item in settings.get("selected_groups", []) or []:
+                gid = str(item.get("id") or "")
+                if gid:
+                    group_ids.append(gid)
+        bookmarks: Dict[str, str] = {}
+        for gid in dict.fromkeys(group_ids):
+            candidates = [
+                str(storage.get_meta(f"last_manual_summary_end:{gid}", "") or "").strip(),
+                str(storage.get_meta(f"last_summary_success:{gid}", "") or "").strip(),
+            ]
+            valid = [c for c in candidates if c]
+            if valid:
+                bookmarks[gid] = max(valid)
+        return bookmarks
+
+    def search_messages(
+        self,
+        group_ids: List[str],
+        start: datetime,
+        end: datetime,
+        keyword: str,
+        *,
+        limit: int = 200,
+    ) -> Dict[str, Any]:
+        """Search local group messages in memory without persisting message bodies."""
+        clean_keyword = str(keyword or "").replace("\x00", "").strip()
+        if not clean_keyword:
+            raise ValueError("请输入搜索关键词")
+        if end <= start:
+            raise ValueError("结束时间必须晚于开始时间")
+        group_ids = list(dict.fromkeys(str(gid).strip() for gid in (group_ids or []) if str(gid or "").strip()))
+        if not group_ids:
+            raise ValueError("请至少选择一个群聊")
+        if not self.reader.connected:
+            raise RuntimeError("请先连接微信账号")
+        cap = max(1, min(int(limit or 200), 300))
+        matched_rows: List[Dict[str, Any]] = []
+        self_wxid = str(self.account_info.get("wxid") or "").strip()
+        engine = getattr(self, "engine", None)
+        for gid in group_ids:
+            group = self._group(gid)
+            with self._db_lock:
+                if not self.reader.connected:
+                    raise RuntimeError("微信数据库已断开，请重新连接")
+                messages = self.reader.read_range(gid, group["name"], start, end)
+            try:
+                if engine is not None:
+                    messages = [
+                        m for m in messages
+                        if not engine.is_system_message(m.content, m.msg_type)
+                    ]
+                hits = filter_messages_by_keyword(messages, clean_keyword)
+                for msg in hits:
+                    matched_rows.append({
+                        "group_id": gid,
+                        "group": group["name"],
+                        "time": msg.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+                        "timestamp": msg.timestamp.isoformat(timespec="seconds"),
+                        "sender": msg.sender_nickname,
+                        "content": msg.content,
+                        "is_self": bool(self_wxid and msg.sender_id == self_wxid),
+                    })
+            finally:
+                messages.clear()
+        matched_rows.sort(key=lambda item: item.get("timestamp", ""), reverse=True)
+        total_matched = len(matched_rows)
+        return {
+            "success": True,
+            "keyword": clean_keyword,
+            "total_matched": total_matched,
+            "truncated": total_matched > cap,
+            "results": matched_rows[:cap],
+        }
+
     def start_summary_job(
         self, group_ids: List[str], start: datetime, end: datetime,
         provider_id: str, automatic: bool = False,
+        *, template_id: str = "", custom_prompt: str = "", keyword: str = "",
     ) -> str:
         group_ids = list(dict.fromkeys(group_ids))
         if not group_ids:
@@ -710,6 +873,23 @@ class GUIStateManager:
         if self.active_summary_job_id():
             raise ValueError("已有总结任务正在运行，请等待当前任务完成")
         client = self._client(provider_id, require_model=True)
+        settings = getattr(self, "settings", None)
+        raw_tpl = str(
+            template_id
+            or (settings.get("summary_template", "general") if settings and callable(getattr(settings, "get", None)) else "general")
+            or "general"
+        ).strip().lower()
+        effective_template = raw_tpl if raw_tpl in SUMMARY_TEMPLATES else "general"
+        effective_custom_prompt = str(
+            custom_prompt
+            if custom_prompt != ""
+            else (
+                settings.get("custom_prompt", "")
+                if automatic and settings and callable(getattr(settings, "get", None))
+                else ""
+            )
+        ).strip()[:1000]
+        clean_keyword = str(keyword or "").replace("\x00", "").strip()[:120]
         resolved_group_names = []
         for gid in group_ids:
             try:
@@ -726,6 +906,8 @@ class GUIStateManager:
                 "id": job_id, "status": "queued", "progress": 0,
                 "message": "任务已创建，准备读取聊天记录", "results": {}, "errors": {},
                 "group_names": resolved_group_names,
+                "template_id": effective_template,
+                "keyword": clean_keyword,
                 "created_at": datetime.now().isoformat(timespec="seconds"),
                 "automatic": automatic,
             }
@@ -837,14 +1019,21 @@ class GUIStateManager:
                     result = summarize_messages(
                         client, group["name"], start, end, messages, progress,
                         cancel_event=cancel_event,
+                        template_id=effective_template,
+                        custom_prompt=effective_custom_prompt,
+                        keyword=clean_keyword,
                     )
                     with self._summary_job_lock:
                         job["results"][group_id] = {
                             "summary": result,
                             "markdown": summary_to_markdown(result),
+                            "wechat_text": summary_to_wechat_text(result),
                         }
-                    if automatic:
-                        self.storage.set_meta(f"last_summary_success:{group_id}", end.isoformat())
+                    storage = getattr(self, "storage", None)
+                    if storage is not None:
+                        storage.set_meta(f"last_manual_summary_end:{group_id}", end.isoformat())
+                        if automatic:
+                            storage.set_meta(f"last_summary_success:{group_id}", end.isoformat())
                 except SummaryCancelledError:
                     mark_cancelled()
                     return
@@ -1179,6 +1368,11 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/stats/dates":
                 group_id = query.get("group_id", [""])[0]
                 return self._json({"dates": manager.storage.get_available_dates(group_id) if group_id else []})
+            if path == "/api/summary/bookmarks":
+                return self._json({
+                    "bookmarks": manager.get_summary_bookmarks(),
+                    "templates": list_summary_templates(),
+                })
             if path == "/api/summary/jobs":
                 return self._json({"jobs": manager.list_summary_jobs()})
             if path == "/api/summary/job":
@@ -1203,6 +1397,10 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     text = json.dumps(summary_meta, ensure_ascii=False, indent=2) + "\n"
                     ext = "json"
                     mime = "application/json; charset=utf-8"
+                elif fmt == "wechat":
+                    text = result.get("wechat_text") or summary_to_wechat_text(summary_meta)
+                    ext = "txt"
+                    mime = "text/plain; charset=utf-8"
                 elif fmt == "txt":
                     text = _markdown_to_plain_text(result["markdown"])
                     ext = "txt"
@@ -1341,6 +1539,19 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     "path": str(staged),
                     "message": "更新包已验证并下载；退出应用后解压覆盖即可，当前版本可作为回滚副本",
                 })
+            if path == "/api/messages/search":
+                start = _parse_datetime(payload.get("start"), "开始时间")
+                end = _parse_datetime(payload.get("end"), "结束时间")
+                raw_group_ids = payload.get("group_ids")
+                if raw_group_ids is not None and not isinstance(raw_group_ids, list):
+                    raise ValueError("群聊列表格式无效")
+                group_ids = [str(gid).strip() for gid in (raw_group_ids or []) if str(gid or "").strip()]
+                keyword = str(payload.get("keyword") or "")
+                try:
+                    limit = int(payload.get("limit") or 200)
+                except (TypeError, ValueError):
+                    limit = 200
+                return self._json(manager.search_messages(group_ids, start, end, keyword, limit=limit))
             if path == "/api/summary/run":
                 start = _parse_datetime(payload.get("start"), "开始时间")
                 end = _parse_datetime(payload.get("end"), "结束时间")
@@ -1351,14 +1562,31 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("群聊列表格式无效")
                 group_ids = [str(gid).strip() for gid in (raw_group_ids or []) if str(gid or "").strip()]
                 provider_id = str(payload.get("provider_id") or "")
+                template_id = str(payload.get("template_id") or "").strip().lower()
+                custom_prompt = str(payload.get("custom_prompt") or "").strip()[:1000]
+                keyword = str(payload.get("keyword") or "").strip()[:120]
+                kwargs: Dict[str, Any] = {"automatic": False}
+                if template_id:
+                    kwargs["template_id"] = template_id
+                if custom_prompt:
+                    kwargs["custom_prompt"] = custom_prompt
+                if keyword:
+                    kwargs["keyword"] = keyword
                 job_id = manager.start_summary_job(
                     group_ids, start, end,
-                    provider_id, automatic=False,
+                    provider_id, **kwargs,
                 )
+                updates: Dict[str, Any] = {}
                 if provider_id and manager.settings.get("active_provider_id") != provider_id:
                     known = {item.get("id") for item in manager.settings.list_providers()}
                     if provider_id in known:
-                        manager.settings.set("active_provider_id", provider_id)
+                        updates["active_provider_id"] = provider_id
+                if template_id and template_id in SUMMARY_TEMPLATES and manager.settings.get("summary_template") != template_id:
+                    updates["summary_template"] = template_id
+                if "custom_prompt" in payload and manager.settings.get("custom_prompt", "") != custom_prompt:
+                    updates["custom_prompt"] = custom_prompt
+                if updates:
+                    manager.settings.update(updates)
                 return self._json({"success": True, "job_id": job_id})
             if path == "/api/summary/cancel":
                 target_id = str(payload.get("id") or payload.get("job_id") or "")

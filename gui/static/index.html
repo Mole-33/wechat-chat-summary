@@ -120,7 +120,7 @@
           <div class="step-title"><span class="step-chip">3</span><h2>实时读取</h2></div>
           <span id="monitorBadge" class="badge badge-gray">已停止</span>
         </div>
-        <p class="feature-copy">以本地数据库增量轮询替代界面抓取，减少快速连续消息遗漏。</p>
+        <p class="feature-copy">连接并选群后自动开启本地增量读取，减少连续消息遗漏，也可随时手动暂停。</p>
         <button id="btnMonitor" type="button" class="btn btn-primary btn-block">▶ 启动实时读取</button>
         <div class="mini-metrics">
           <div><span>本次捕获</span><strong id="liveCount">0</strong></div>
@@ -180,16 +180,34 @@
 
           <div class="ds-prompt-box">
             <div class="preset-row" aria-label="快捷时间范围">
+              <button type="button" class="preset-chip" data-preset="last1h">近 1 小时</button>
               <button type="button" class="preset-chip preset-active" data-preset="today">今天</button>
               <button type="button" class="preset-chip" data-preset="yesterday">昨天</button>
               <button type="button" class="preset-chip" data-preset="last24h">近 24 小时</button>
+              <button type="button" class="preset-chip" data-preset="thisweek">本周</button>
               <button type="button" class="preset-chip" data-preset="last7d">近 7 天</button>
+              <button type="button" id="btnPresetBookmark" class="preset-chip preset-bookmark" data-preset="since_last" title="从上次总结结束时间继续增量总结">🔖 接上次总结</button>
             </div>
-            <div class="summary-controls">
+            <div class="summary-controls summary-controls-4">
               <label>开始时间<input id="summaryStart" type="datetime-local" class="form-control"></label>
               <label>结束时间<input id="summaryEnd" type="datetime-local" class="form-control"></label>
               <label>AI 平台<select id="summaryProvider" class="form-control"><option value="">请先配置平台</option></select></label>
+              <label>总结模板<select id="summaryTemplate" class="form-control">
+                <option value="general">通用标准</option>
+                <option value="work">工作协作</option>
+                <option value="tech">技术研发</option>
+                <option value="info">资讯情报</option>
+                <option value="study">学习研讨</option>
+                <option value="casual">轻松日常</option>
+              </select></label>
             </div>
+            <details id="summaryExtraDetails" class="summary-extra">
+              <summary>高级选项（关键词聚焦筛选 · 自定义补充提示词）</summary>
+              <div class="summary-extra-grid">
+                <label>关键词聚焦（可选，空格=且，| =或）<input id="summaryKeyword" class="form-control" placeholder="例如：发版 | 上线，留空则总结全部消息" autocomplete="off"></label>
+                <label>自定义补充指令（可选）<input id="summaryCustomPrompt" class="form-control" placeholder="例如：重点列出报价与时间节点，语气更精炼" autocomplete="off"></label>
+              </div>
+            </details>
             <div class="action-row summary-action-row">
               <button id="btnRunSummary" type="button" class="btn btn-deepseek">立即开始总结</button>
               <button id="btnCancelSummary" type="button" class="btn btn-danger-ghost hidden">取消总结</button>
@@ -258,6 +276,19 @@
               <p><strong>小鲸鱼已就绪</strong> · 选择时间范围与 AI 平台，一键潜入群聊提炼核心话题、关键结论与待办事项</p>
             </div>
           </div>
+        </article>
+
+        <article class="panel glass-card search-panel">
+          <div class="panel-header">
+            <div class="section-heading"><h2>本地群聊关键词搜索</h2><p>在已选群聊与当前总结时段内纯内存检索，零正文落盘</p></div>
+            <span id="msgSearchBadge" class="badge badge-gray">待检索</span>
+          </div>
+          <div class="inline-controls">
+            <input id="msgSearchInput" class="form-control" placeholder="输入关键词（空格表示同时包含，| 表示任意包含）" aria-label="搜索历史群聊消息" autocomplete="off">
+            <button id="btnMsgSearch" type="button" class="btn btn-primary">搜索消息</button>
+            <button id="btnMsgSearchSummarize" type="button" class="btn btn-tonal hidden" title="将当前搜索词带入 AI 总结">AI 总结此话题</button>
+          </div>
+          <div id="msgSearchResults" class="search-results hidden"></div>
         </article>
 
         <article class="panel glass-card">
