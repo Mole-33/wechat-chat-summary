@@ -1769,17 +1769,19 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
 
         # 4. Period range stats endpoint aggregates cached multi-day summaries.
         from core.models import ChatMessage
+        from core.stats_engine import StatsEngine
+        stats_engine = StatsEngine()
         self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "研发群", "member_count": 3}
         self.manager.storage.replace_daily_summary(
             "g1@chatroom",
-            self.manager.engine.compute_daily_summary(
+            stats_engine.compute_daily_summary(
                 [ChatMessage(datetime(2026, 9, 15, 11, 0), "研发群", "张三", "周二更新", sender_id="u1")],
                 "研发群", "2026-09-15",
             ),
         )
         self.manager.storage.replace_daily_summary(
             "g1@chatroom",
-            self.manager.engine.compute_daily_summary(
+            stats_engine.compute_daily_summary(
                 [ChatMessage(datetime(2026, 9, 16, 11, 5), "研发群", "张三", "周三上线", sender_id="u1")],
                 "研发群", "2026-09-16",
             ),

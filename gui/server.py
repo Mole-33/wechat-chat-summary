@@ -1897,7 +1897,7 @@ class GUIStateManager:
                             redact_pii=effective_redact,
                             self_names=self_names,
                             custom_templates=custom_tpls,
-                            chunk_cache=self._chunk_checkpoint_cache,
+                            chunk_cache=None if force_refresh else self._chunk_checkpoint_cache,
                             chunk_cache_lock=self._chunk_checkpoint_lock,
                         )
                         fresh_entry = {

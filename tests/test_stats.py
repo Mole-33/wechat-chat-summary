@@ -1046,7 +1046,7 @@ class TestStatsAndPrivacy(unittest.TestCase):
             for i in range(1, 20)
         ]
         checkpoint_cache = {}
-        call_count = {"n": 0}
+        call_count = {"n": 0, "chunk_calls_run2": 0}
 
         class FlakyThenOkClient:
             profile = {"model": "deepseek-chat"}
@@ -1056,6 +1056,8 @@ class TestStatsAndPrivacy(unittest.TestCase):
 
             def chat(self, _sys, user):
                 call_count["n"] += 1
+                if not self.fail_second and "这是第 " in user:
+                    call_count["chunk_calls_run2"] += 1
                 if self.fail_second and "第 2/" in user:
                     raise RuntimeError("模拟第 2 段网络超时")
                 return {
@@ -1075,10 +1077,9 @@ class TestStatsAndPrivacy(unittest.TestCase):
                 max_workers=1,
                 chunk_cache=checkpoint_cache,
             )
-        self.assertGreaterEqual(len(checkpoint_cache), 1)
-        calls_after_fail = call_count["n"]
+        self.assertEqual(len(checkpoint_cache), 1)
 
-        # Run 2 resumes: already-completed chunk(s) hit checkpoint_cache at 0 LLM calls!
+        # Run 2 resumes: chunk 1 hits checkpoint_cache at 0 LLM calls; only chunks 2..N call the LLM!
         res = summarize_messages(
             FlakyThenOkClient(fail_second=False),
             "研发群",
@@ -1089,8 +1090,8 @@ class TestStatsAndPrivacy(unittest.TestCase):
             max_workers=1,
             chunk_cache=checkpoint_cache,
         )
-        self.assertGreaterEqual(res.get("reused_chunks", 0), 1)
-        self.assertLess(call_count["n"] - calls_after_fail, res["chunk_count"] + 1)
+        self.assertEqual(res.get("reused_chunks"), 1)
+        self.assertEqual(call_count["chunk_calls_run2"], res["chunk_count"] - 1)
 
     def test_anonymize_summary_pseudonymizes_members_and_masks_pii(self):
         from core.summarizer import anonymize_summary
