@@ -1,0 +1,185 @@
+"""Tests for multi-platform Webhook push, HMAC signing, URL validation, and DPAPI encryption."""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import hashlib
+import hmac
+import json
+import sys
+import tempfile
+import unittest
+import urllib.parse
+from pathlib import Path
+from unittest import mock
+
+from core.secure_settings import SettingsStore
+from core.webhook import (
+    WebhookError,
+    build_webhook_request,
+    mask_webhook_url,
+    send_webhook,
+    validate_webhook_url,
+)
+
+
+class _DummyHTTPResp:
+    def __init__(self, body: dict, status: int = 200):
+        self._raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self.status = status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self, _limit=-1):
+        return self._raw
+
+
+class TestWebhookClient(unittest.TestCase):
+    def test_validate_and_mask_webhook_url(self):
+        self.assertEqual(
+            validate_webhook_url("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc-123"),
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc-123",
+        )
+        self.assertEqual(
+            validate_webhook_url("http://127.0.0.1:8787/hook"),
+            "http://127.0.0.1:8787/hook",
+        )
+        with self.assertRaisesRegex(WebhookError, "https://"):
+            validate_webhook_url("http://remote.example.com/webhook")
+        with self.assertRaisesRegex(WebhookError, "有效网址"):
+            validate_webhook_url("ftp://example.com/hook")
+
+        preview = mask_webhook_url("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=super-secret-token")
+        self.assertNotIn("super-secret-token", preview)
+        self.assertTrue(preview.startswith("https://qyapi.weixin.qq.com/"))
+
+    def test_platform_payloads_and_hmac_signatures(self):
+        # WeCom markdown payload & byte truncation
+        url, body = build_webhook_request(
+            "wecom",
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k1",
+            "研发群总结",
+            "核心内容" * 1500,
+        )
+        self.assertEqual(body["msgtype"], "markdown")
+        self.assertLessEqual(len(body["markdown"]["content"].encode("utf-8")), 3950)
+        self.assertIn("已截断", body["markdown"]["content"])
+
+        # DingTalk HMAC-SHA256 timestamp + sign query params
+        dt_url, dt_body = build_webhook_request(
+            "dingtalk",
+            "https://oapi.dingtalk.com/robot/send?access_token=tok123",
+            "项目群日报",
+            "## 结论\n- 按时发布",
+            secret="SEC_demo_secret",
+            now_ts=1700000000.0,
+        )
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(dt_url).query)
+        self.assertEqual(qs["timestamp"], ["1700000000000"])
+        expected_dt_sig = base64.b64encode(
+            hmac.new(b"SEC_demo_secret", b"1700000000000\nSEC_demo_secret", hashlib.sha256).digest()
+        ).decode("utf-8")
+        self.assertEqual(qs["sign"], [expected_dt_sig])
+        self.assertEqual(dt_body["msgtype"], "markdown")
+        self.assertEqual(dt_body["markdown"]["title"], "项目群日报")
+
+        # Feishu interactive card + HMAC-SHA256 sign
+        fs_url, fs_body = build_webhook_request(
+            "feishu",
+            "https://open.feishu.cn/open-apis/bot/v2/hook/abc-xyz",
+            "告警提醒",
+            "命中关键词",
+            secret="feishu_secret",
+            event="alert",
+            now_ts=1700000000.0,
+        )
+        self.assertEqual(fs_url, "https://open.feishu.cn/open-apis/bot/v2/hook/abc-xyz")
+        self.assertEqual(fs_body["msg_type"], "interactive")
+        self.assertEqual(fs_body["card"]["header"]["template"], "orange")
+        expected_fs_sig = base64.b64encode(
+            hmac.new(b"1700000000\nfeishu_secret", b"", hashlib.sha256).digest()
+        ).decode("utf-8")
+        self.assertEqual(fs_body["sign"], expected_fs_sig)
+
+        # Generic JSON payload
+        g_url, g_body = build_webhook_request(
+            "generic",
+            "http://127.0.0.1:9000/hook",
+            "通用测试",
+            "# MD",
+            plain_text="PLAIN",
+            group_name="测试群",
+            event="summary",
+        )
+        self.assertEqual(g_url, "http://127.0.0.1:9000/hook")
+        self.assertEqual(g_body["group_name"], "测试群")
+        self.assertEqual(g_body["text"], "PLAIN")
+
+    def test_send_webhook_checks_platform_error_codes(self):
+        fake_opener = mock.MagicMock()
+        fake_opener.open.return_value = _DummyHTTPResp({"errcode": 93000, "errmsg": "invalid webhook url"})
+        with mock.patch("core.webhook._build_opener", return_value=fake_opener):
+            with self.assertRaisesRegex(WebhookError, "93000"):
+                send_webhook(
+                    "wecom",
+                    "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k1",
+                    "测试",
+                    "内容",
+                )
+
+        fake_opener.open.return_value = _DummyHTTPResp({"code": 0, "msg": "success"})
+        with mock.patch("core.webhook._build_opener", return_value=fake_opener):
+            res = send_webhook(
+                "feishu",
+                "https://open.feishu.cn/open-apis/bot/v2/hook/abc",
+                "测试",
+                "内容",
+            )
+            self.assertTrue(res["success"])
+
+    def test_webhook_url_and_secret_are_dpapi_encrypted_not_in_settings_json(self):
+        dpapi_ctx = contextlib.nullcontext() if sys.platform == "win32" else contextlib.ExitStack()
+        with dpapi_ctx as stack, tempfile.TemporaryDirectory() as tmp:
+            if sys.platform != "win32":
+                stack.enter_context(mock.patch("core.secure_settings.protect_bytes", side_effect=lambda b: b"ENC:" + b))
+                stack.enter_context(mock.patch("core.secure_settings.unprotect_bytes", side_effect=lambda b: b[4:]))
+            root = Path(tmp)
+            store = SettingsStore(root / "settings.json", root / "secrets.bin")
+            saved = store.set_webhook(
+                kind="dingtalk",
+                url="https://oapi.dingtalk.com/robot/send?access_token=top-secret-token-999",
+                secret="SEC-ultra-secret-888",
+                auto_schedule=True,
+                notify_watch=True,
+            )
+            self.assertTrue(saved["webhook_url_saved"])
+            self.assertTrue(saved["webhook_secret_saved"])
+
+            settings_raw = (root / "settings.json").read_text(encoding="utf-8")
+            self.assertNotIn("top-secret-token-999", settings_raw)
+            self.assertNotIn("SEC-ultra-secret-888", settings_raw)
+
+            pub = store.public_settings()
+            self.assertNotIn("top-secret-token-999", json.dumps(pub, ensure_ascii=False))
+            self.assertNotIn("SEC-ultra-secret-888", json.dumps(pub, ensure_ascii=False))
+            self.assertTrue(pub["webhook_url_saved"])
+            self.assertTrue(pub["webhook_auto_schedule"])
+
+            reloaded = SettingsStore(root / "settings.json", root / "secrets.bin")
+            cfg = reloaded.webhook_config()
+            self.assertEqual(cfg["kind"], "dingtalk")
+            self.assertEqual(cfg["url"], "https://oapi.dingtalk.com/robot/send?access_token=top-secret-token-999")
+            self.assertEqual(cfg["secret"], "SEC-ultra-secret-888")
+
+            reloaded.set_webhook(clear_url=True, clear_secret=True)
+            self.assertEqual(reloaded.webhook_config()["url"], "")
+            self.assertEqual(reloaded.webhook_config()["secret"], "")
+
+
+if __name__ == "__main__":
+    unittest.main()

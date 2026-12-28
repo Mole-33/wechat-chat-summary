@@ -13,6 +13,8 @@ const state = {
   jobElapsedTimer: null,
   liveVersion: -1,
   liveMessages: [],
+  liveAlertsOnly: false,
+  currentJob: null,
   lastStats: null,
   lastStatsBrief: "",
   statsSeq: 0,
@@ -133,6 +135,9 @@ async function api(path, options = {}) {
     path === "/api/monitor/start" ||
     path === "/api/messages/search" ||
     path === "/api/chat/ask" ||
+    path === "/api/summary/combine" ||
+    path === "/api/summary/push-webhook" ||
+    path === "/api/webhook/test" ||
     path.startsWith("/api/stats/today") ||
     path === "/api/report/excel";
   const effectiveTimeout = typeof timeoutMs === "number" ? timeoutMs : isLongOp ? 180000 : 30000;
@@ -273,11 +278,66 @@ async function loadSettings() {
   if ($("summaryRedactPii")) {
     $("summaryRedactPii").checked = !!state.settings.redact_pii;
   }
+  const watchList = Array.isArray(state.settings.watch_keywords) ? state.settings.watch_keywords : [];
+  if ($("watchKeywordsInput")) $("watchKeywordsInput").value = watchList.join(", ");
+  if ($("watchNotifyDesktop")) $("watchNotifyDesktop").checked = state.settings.watch_notify_desktop !== false;
+  if ($("watchNotifyWebhook")) $("watchNotifyWebhook").checked = !!state.settings.watch_notify_webhook;
+  if ($("watchSummaryLabel")) {
+    $("watchSummaryLabel").textContent = watchList.length
+      ? `🔔 实时关键词提醒（已监控 ${watchList.length} 个词）`
+      : "🔔 实时关键词提醒（未配置）";
+  }
+  if ($("webhookKind")) $("webhookKind").value = state.settings.webhook_kind || "wecom";
+  if ($("webhookUrl")) {
+    $("webhookUrl").value = "";
+    $("webhookUrl").placeholder = state.settings.webhook_url_saved
+      ? `已加密保存（${state.settings.webhook_url_preview || "已配置"}）；留空保持不变`
+      : "填写 https://... 机器人 Webhook 地址";
+  }
+  if ($("webhookSecret")) {
+    $("webhookSecret").value = "";
+    $("webhookSecret").placeholder = state.settings.webhook_secret_saved
+      ? "已加密保存；留空保持不变"
+      : "可选；填写后加密保存";
+  }
+  if ($("webhookAutoSchedule")) $("webhookAutoSchedule").checked = !!state.settings.webhook_auto_schedule;
+  if ($("webhookWatchPush")) $("webhookWatchPush").checked = !!state.settings.watch_notify_webhook;
+  updateGroupTemplateHint();
   if (state.settings.secrets_warning) {
     toast(state.settings.secrets_warning, "error");
   }
   renderProviders();
   refreshGroupSelects();
+}
+
+function templateDisplayName(tplId) {
+  const found = (state.templates || []).find((t) => t.id === tplId);
+  if (found) return found.name;
+  const fallback = {
+    general: "通用标准",
+    work: "工作协作",
+    tech: "技术研发",
+    info: "资讯情报",
+    study: "学习研讨",
+    casual: "轻松日常",
+  };
+  return fallback[tplId] || tplId || "";
+}
+
+function updateGroupTemplateHint() {
+  const hint = $("groupTemplateHint");
+  if (!hint) return;
+  const map = state.settings.group_templates || {};
+  const chosen = statsGroupOptions();
+  const boundPairs = chosen
+    .filter((g) => map[g.id])
+    .map((g) => `${g.name || g.id}→${templateDisplayName(map[g.id])}`);
+  if (boundPairs.length) {
+    const shown = boundPairs.slice(0, 3).join("，") + (boundPairs.length > 3 ? ` 等 ${boundPairs.length} 群` : "");
+    hint.textContent = `已绑定分群模板：${shown}（总结模板选“按分群配置”或定时总结时自动生效）`;
+  } else {
+    hint.textContent = "可为不同群聊绑定专属模板，多群或定时总结选“按分群配置”自动生效";
+  }
 }
 
 async function loadSummaryBookmarks() {
@@ -290,9 +350,11 @@ async function loadSummaryBookmarks() {
       if (sel) {
         const prev = sel.value || state.settings.summary_template || "general";
         sel.innerHTML = "";
+        sel.add(new Option("按分群配置（自动）", "auto"));
         data.templates.forEach((t) => sel.add(new Option(t.name, t.id)));
         if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
       }
+      updateGroupTemplateHint();
     }
     updateBookmarkButtonState();
   } catch (_) {}
@@ -521,6 +583,7 @@ function renderGroups() {
     box.innerHTML = '<div class="empty-state compact">没有匹配的群聊</div>';
   }
   const frag = document.createDocumentFragment();
+  const groupTplMap = state.settings.group_templates || {};
   filtered.forEach((g) => {
     const label = document.createElement("label");
     label.className = "group-option";
@@ -530,12 +593,14 @@ function renderGroups() {
     cb.onchange = () => {
       cb.checked ? state.selected.add(g.id) : state.selected.delete(g.id);
       updateGroupCount();
+      updateGroupTemplateHint();
     };
     const name = document.createElement("span");
     name.textContent = g.name;
-    const count = document.createElement("small");
-    count.textContent = `${g.member_count || 0} 人`;
-    label.append(cb, name, count);
+    const right = document.createElement("small");
+    const boundTpl = groupTplMap[g.id] ? `${templateDisplayName(groupTplMap[g.id])} · ` : "";
+    right.textContent = `${boundTpl}${g.member_count || 0} 人`;
+    label.append(cb, name, right);
     frag.appendChild(label);
   });
   box.appendChild(frag);
@@ -667,25 +732,47 @@ async function toggleMonitor() {
 function renderLiveFeed() {
   const list = state.liveMessages || [];
   const q = ($("liveFilter")?.value || "").trim().toLowerCase();
-  const filtered = q
-    ? list.filter((m) =>
-        `${m.sender || ""} ${m.group || ""} ${m.content || ""}`.toLowerCase().includes(q)
-      )
+  const alertTotal = list.filter((m) => Array.isArray(m.matched_keywords) && m.matched_keywords.length > 0).length;
+  const alertBtn = $("btnLiveAlertsOnly");
+  if (alertBtn) {
+    alertBtn.classList.toggle("is-active", !!state.liveAlertsOnly);
+    alertBtn.setAttribute("aria-pressed", String(!!state.liveAlertsOnly));
+    alertBtn.textContent = alertTotal > 0 ? `🔔 仅看提醒 (${alertTotal})` : "🔔 仅看提醒";
+  }
+  let filtered = state.liveAlertsOnly
+    ? list.filter((m) => Array.isArray(m.matched_keywords) && m.matched_keywords.length > 0)
     : list;
-  $("liveBadge").textContent = q ? `${filtered.length}/${list.length} 条` : `${list.length} 条`;
+  if (q) {
+    filtered = filtered.filter((m) =>
+      `${m.sender || ""} ${m.group || ""} ${m.content || ""}`.toLowerCase().includes(q)
+    );
+  }
+  $("liveBadge").textContent = q || state.liveAlertsOnly ? `${filtered.length}/${list.length} 条` : `${list.length} 条`;
   const box = $("liveFeed");
   box.innerHTML = "";
   if (!filtered.length) {
-    box.innerHTML = `<div class="empty-state compact">${q ? "没有匹配的实时消息" : "暂无新文字消息"}</div>`;
+    const emptyMsg = state.liveAlertsOnly
+      ? "暂无命中监控关键词的实时消息"
+      : q
+      ? "没有匹配的实时消息"
+      : "暂无新文字消息";
+    box.innerHTML = `<div class="empty-state compact">${emptyMsg}</div>`;
     return;
   }
   const frag = document.createDocumentFragment();
   filtered.forEach((m) => {
+    const matchedKws = Array.isArray(m.matched_keywords) ? m.matched_keywords : [];
+    const isAlert = matchedKws.length > 0;
     const el = document.createElement("div");
-    el.className = `live-item${m.is_self ? " is-self" : ""}`;
+    el.className = `live-item${m.is_self ? " is-self" : ""}${isAlert ? " is-alert" : ""}`;
+    const kwBadges = isAlert
+      ? `<div class="alert-kw-row">${matchedKws
+          .map((kw) => `<span class="alert-kw-pill">🔔 ${escapeHtml(kw)}</span>`)
+          .join("")}</div>`
+      : "";
     el.innerHTML = `<header><strong title="点击按此发送人筛选">${escapeHtml(m.sender)} · ${escapeHtml(m.group)}</strong><span class="live-item-right"><button type="button" class="live-copy-btn" title="复制该条消息">复制</button><time>${escapeHtml(
       m.time
-    )}</time></span></header><p>${escapeHtml(m.content)}</p>`;
+    )}</time></span></header>${kwBadges}<p>${escapeHtml(m.content)}</p>`;
     const senderEl = el.querySelector("strong");
     if (senderEl) {
       senderEl.onclick = () => {
@@ -1510,13 +1597,59 @@ function listHtml(items, format) {
 }
 
 function renderSummaryResults(job) {
+  state.currentJob = job;
   const box = $("summaryResults");
   box.innerHTML = "";
-  const entries = Object.entries(job.results || {});
-  if (entries.length > 1) {
+  const rawEntries = Object.entries(job.results || {});
+  const entries = [
+    ...rawEntries.filter(([gid]) => gid === "__combined__"),
+    ...rawEntries.filter(([gid]) => gid !== "__combined__"),
+  ];
+  const groupEntries = rawEntries.filter(([gid]) => gid !== "__combined__");
+  const hasCombined = rawEntries.some(([gid]) => gid === "__combined__");
+  const totalTodos = groupEntries.reduce(
+    (acc, [, item]) => acc + (Array.isArray(item?.summary?.action_items) ? item.summary.action_items.length : 0),
+    0
+  );
+  if (groupEntries.length > 1) {
     const bar = document.createElement("div");
     bar.className = "summary-batch-bar";
-    bar.innerHTML = `<span>本次共生成 <strong>${entries.length}</strong> 个群聊总结</span><div class="summary-tools"><button type="button" class="btn btn-tonal btn-xs copy-all-wechat">复制全部微信纯文本</button><button type="button" class="btn btn-secondary btn-xs copy-all-summary">复制全部 Markdown</button></div>`;
+    const todoBtnHtml =
+      totalTodos > 0
+        ? `<button type="button" class="btn btn-tonal btn-xs copy-all-todos">📋 汇总全部待办 (${totalTodos})</button>`
+        : "";
+    bar.innerHTML = `<span>本次共生成 <strong>${groupEntries.length}</strong> 个群聊总结</span><div class="summary-tools"><button type="button" class="btn btn-deepseek btn-xs combine-summary-btn">${
+      hasCombined ? "🐳 重新生成跨群联合总览" : "🐳 生成跨群联合总览"
+    }</button>${todoBtnHtml}<button type="button" class="btn btn-tonal btn-xs copy-all-wechat">复制全部微信纯文本</button><button type="button" class="btn btn-secondary btn-xs copy-all-summary">复制全部 Markdown</button></div>`;
+    bar.querySelector(".combine-summary-btn").onclick = (ev) => combineSummaryJob(job.id, ev.currentTarget);
+    const allTodosBtn = bar.querySelector(".copy-all-todos");
+    if (allTodosBtn) {
+      allTodosBtn.onclick = async () => {
+        const blocks = [];
+        let pendingCount = 0;
+        box.querySelectorAll(".summary-card:not(.is-combined)").forEach((cardEl) => {
+          const gName = cardEl.dataset.groupName || "群聊";
+          const items = [];
+          cardEl.querySelectorAll(".todo-item").forEach((li) => {
+            const cb = li.querySelector(".todo-check");
+            if (cb && cb.checked) return;
+            const txt = li.dataset.todoPlain || "";
+            if (txt) items.push(`- [ ] ${txt}`);
+          });
+          if (items.length) {
+            pendingCount += items.length;
+            blocks.push(`【${gName}】\n${items.join("\n")}`);
+          }
+        });
+        if (!blocks.length) return toast("所有待办事项均已勾选完成", "success");
+        try {
+          await copyText(`📋 跨群待办事项汇总（剩余 ${pendingCount} 项）\n\n${blocks.join("\n\n")}`);
+          toast(`已复制 ${pendingCount} 条未完成跨群待办`, "success");
+        } catch (err) {
+          toast(err.message || "复制失败", "error");
+        }
+      };
+    }
     bar.querySelector(".copy-all-wechat").onclick = async () => {
       try {
         const combined = entries
@@ -1524,7 +1657,7 @@ function renderSummaryResults(job) {
           .filter(Boolean)
           .join("\n\n────────────\n\n");
         await copyText(combined);
-        toast(`已复制全部 ${entries.length} 个群的微信纯文本总结`, "success");
+        toast(`已复制全部 ${entries.length} 份微信纯文本总结`, "success");
       } catch (err) {
         toast(err.message || "复制失败", "error");
       }
@@ -1536,7 +1669,7 @@ function renderSummaryResults(job) {
           .filter(Boolean)
           .join("\n\n---\n\n");
         await copyText(combined);
-        toast(`已复制全部 ${entries.length} 个群聊 Markdown`, "success");
+        toast(`已复制全部 ${entries.length} 份 Markdown 总结`, "success");
       } catch (err) {
         toast(err.message || "复制失败", "error");
       }
@@ -1545,6 +1678,7 @@ function renderSummaryResults(job) {
   }
   entries.forEach(([gid, item]) => {
     const s = item.summary || {};
+    const isCombined = gid === "__combined__" || !!s.is_combined;
     const usageText =
       s.usage && Number(s.usage.total_tokens) > 0 ? ` · 消耗 ${fmt(s.usage.total_tokens)} Tokens` : "";
     const chunkText = Number(s.chunk_count) > 1 ? ` · 分 ${fmt(s.chunk_count)} 段` : "";
@@ -1555,7 +1689,7 @@ function renderSummaryResults(job) {
     const actionItems = Array.isArray(s.action_items) ? s.action_items : [];
     const highlights = Array.isArray(s.highlights) ? s.highlights : [];
     const copyTodosBtn = actionItems.length
-      ? '<button type="button" class="btn btn-tonal btn-xs copy-todos-btn">复制待办</button>'
+      ? `<button type="button" class="btn btn-tonal btn-xs copy-todos-btn">复制待办 (${actionItems.length})</button>`
       : "";
     const optionalSection = (title, items, format, extraHeader = "") => {
       if (!Array.isArray(items) || !items.length) return "";
@@ -1564,6 +1698,28 @@ function renderSummaryResults(job) {
         : `<h4>${title}</h4>`;
       return `${head}${listHtml(items, format)}`;
     };
+    const actionItemsBlock = actionItems.length
+      ? `<h4 class="section-row"><span>待办事项</span>${copyTodosBtn}</h4><ul class="todo-list">${actionItems
+          .map((x, idx) => {
+            if (x && typeof x === "object") {
+              const plain = `${x.task || ""}（负责人：${x.owner || "未明确"}；截止：${x.deadline || "未明确"}）`;
+              return `<li class="todo-item" data-todo-plain="${escapeHtml(
+                plain
+              )}"><label class="todo-label"><input type="checkbox" class="todo-check" data-idx="${idx}"><span class="todo-text">${escapeHtml(
+                x.task || ""
+              )}<span class="meta-pill">负责人：${escapeHtml(x.owner || "未明确")}</span><span class="meta-pill">截止：${escapeHtml(
+                x.deadline || "未明确"
+              )}</span></span></label>${evidenceHtml(x.evidence)}</li>`;
+            }
+            const plain = String(x || "");
+            return `<li class="todo-item" data-todo-plain="${escapeHtml(
+              plain
+            )}"><label class="todo-label"><input type="checkbox" class="todo-check" data-idx="${idx}"><span class="todo-text">${escapeHtml(
+              plain
+            )}</span></label></li>`;
+          })
+          .join("")}</ul>`
+      : "";
     const highlightsBlock = highlights.length
       ? `<h4>群聊金句</h4><div class="highlights-list">${highlights
           .map((h) => {
@@ -1578,10 +1734,11 @@ function renderSummaryResults(job) {
           .join("")}</div>`
       : "";
     const card = document.createElement("article");
-    card.className = "summary-card";
-    card.innerHTML = `<header><div><h3>${escapeHtml(s.group_name)}${tplBadge}${kwBadge}</h3><p>${escapeHtml(s.start)} 至 ${escapeHtml(
+    card.className = `summary-card${isCombined ? " is-combined" : ""}`;
+    card.dataset.groupName = s.group_name || "群聊";
+    card.innerHTML = `<header><div><h3>${isCombined ? "🐳 " : ""}${escapeHtml(s.group_name)}${tplBadge}${kwBadge}</h3><p>${escapeHtml(s.start)} 至 ${escapeHtml(
       s.end
-    )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button type="button" class="btn btn-tonal btn-xs copy-wechat" title="无星号纯文本排版，适合直接粘贴发到微信群">复制微信纯文本</button><button type="button" class="btn btn-tonal btn-xs copy-poster" title="渲染 2x 高清长图海报并复制到剪贴板，可直接 Ctrl+V 发群">复制长图</button><button type="button" class="btn btn-secondary btn-xs save-poster" title="保存 2x 高清 PNG 长图海报">保存长图</button><button type="button" class="btn btn-secondary btn-xs copy-summary">复制 MD</button><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
+    )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button type="button" class="btn btn-tonal btn-xs copy-wechat" title="无星号纯文本排版，适合直接粘贴发到微信群">复制微信纯文本</button><button type="button" class="btn btn-tonal btn-xs copy-poster" title="渲染 2x 高清长图海报并复制到剪贴板，可直接 Ctrl+V 发群">复制长图</button><button type="button" class="btn btn-secondary btn-xs save-poster" title="保存 2x 高清 PNG 长图海报">保存长图</button><button type="button" class="btn btn-secondary btn-xs push-webhook" title="推送此总结到已配置的企业微信 / 钉钉 / 飞书 Webhook">推送 Webhook</button><button type="button" class="btn btn-secondary btn-xs copy-summary">复制 MD</button><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
     )}&group_id=${encodeURIComponent(gid)}&format=md">MD</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
@@ -1594,15 +1751,7 @@ function renderSummaryResults(job) {
     )}</p><h4>主要话题</h4>${listHtml(
       s.topics,
       (x) => `<strong>${escapeHtml(x.title || "话题")}</strong>：${escapeHtml(x.summary || "")}`
-    )}${optionalSection("关键结论", s.decisions, (x) => escapeHtml(x.text || ""))}${optionalSection(
-      "待办事项",
-      actionItems,
-      (x) =>
-        `${escapeHtml(x.task || "")}<span class="meta-pill">负责人：${escapeHtml(x.owner || "未明确")}</span><span class="meta-pill">截止：${escapeHtml(
-          x.deadline || "未明确"
-        )}</span>`,
-      copyTodosBtn
-    )}${highlightsBlock}${optionalSection(
+    )}${optionalSection("关键结论", s.decisions, (x) => escapeHtml(x.text || ""))}${actionItemsBlock}${highlightsBlock}${optionalSection(
       "重要链接/文件",
       s.links_files,
       (x) =>
@@ -1624,6 +1773,7 @@ function renderSummaryResults(job) {
     };
     card.querySelector(".copy-poster").onclick = () => copySummaryPosterPng(s);
     card.querySelector(".save-poster").onclick = () => downloadSummaryPosterPng(s);
+    card.querySelector(".push-webhook").onclick = (ev) => pushSummaryToWebhook(job.id, gid, ev.currentTarget);
     card.querySelector(".copy-summary").onclick = async () => {
       try {
         await copyText(item.markdown || "");
@@ -1642,19 +1792,30 @@ function renderSummaryResults(job) {
       };
     }
     const todosBtn = card.querySelector(".copy-todos-btn");
+    const updateTodoBtnLabel = () => {
+      if (!todosBtn) return;
+      const allItems = [...card.querySelectorAll(".todo-item")];
+      const remaining = allItems.filter((li) => !li.querySelector(".todo-check")?.checked).length;
+      todosBtn.textContent =
+        remaining === allItems.length
+          ? `复制待办 (${remaining})`
+          : `复制未完成待办 (${remaining}/${allItems.length})`;
+    };
+    card.querySelectorAll(".todo-check").forEach((cb) => {
+      cb.onchange = () => {
+        cb.closest(".todo-item")?.classList.toggle("is-done", cb.checked);
+        updateTodoBtnLabel();
+      };
+    });
     if (todosBtn) {
       todosBtn.onclick = async () => {
-        const checklist = actionItems
-          .map((x) => {
-            if (x && typeof x === "object") {
-              return `- [ ] ${x.task || ""}（负责人：${x.owner || "未明确"}；截止：${x.deadline || "未明确"}）`;
-            }
-            return `- [ ] ${String(x || "")}`;
-          })
-          .join("\n");
+        const unchecked = [...card.querySelectorAll(".todo-item")]
+          .filter((li) => !li.querySelector(".todo-check")?.checked)
+          .map((li) => `- [ ] ${li.dataset.todoPlain || ""}`);
+        if (!unchecked.length) return toast("当前群的待办事项已全部勾选完成", "success");
         try {
-          await copyText(`【${s.group_name || "群聊"}】待办事项\n${checklist}`);
-          toast(`已复制 ${actionItems.length} 条待办清单`, "success");
+          await copyText(`【${s.group_name || "群聊"}】待办事项\n${unchecked.join("\n")}`);
+          toast(`已复制 ${unchecked.length} 条未完成待办`, "success");
         } catch (err) {
           toast(err.message || "复制失败", "error");
         }
@@ -2118,6 +2279,177 @@ async function searchLocalMessages() {
   }
 }
 
+async function combineSummaryJob(jobId, btn) {
+  if (!jobId) return;
+  const providerId = $("summaryProvider")?.value || "";
+  const customPrompt = ($("summaryCustomPrompt")?.value || "").trim();
+  const original = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "正在综合提炼跨群总览…";
+  }
+  try {
+    const res = await api("/api/summary/combine", {
+      method: "POST",
+      body: JSON.stringify({ id: jobId, provider_id: providerId, custom_prompt: customPrompt }),
+    });
+    if (state.currentJob && state.currentJob.id === jobId) {
+      state.currentJob.results = { ...(state.currentJob.results || {}), __combined__: res.result };
+      renderSummaryResults(state.currentJob);
+    }
+    toast("跨群联合总览已生成并置顶", "success");
+  } catch (e) {
+    toast(e.message, "error");
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = original;
+    }
+  }
+}
+
+async function pushSummaryToWebhook(jobId, groupId, btn) {
+  if (!state.settings.webhook_url_saved) {
+    toast("请先在设置中配置并保存 Webhook 地址", "error");
+    $("settingsDialog")?.showModal();
+    $("webhookUrl")?.focus();
+    return;
+  }
+  const original = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "推送中…";
+  }
+  try {
+    const res = await api("/api/summary/push-webhook", {
+      method: "POST",
+      body: JSON.stringify({ id: jobId, group_id: groupId }),
+    });
+    toast(res.message || "已推送到 Webhook", "success");
+  } catch (e) {
+    toast(e.message, "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = original;
+    }
+  }
+}
+
+async function saveWebhook() {
+  const btn = $("btnSaveWebhook");
+  if (btn) btn.disabled = true;
+  try {
+    await api("/api/webhook/save", {
+      method: "POST",
+      body: JSON.stringify({
+        kind: $("webhookKind")?.value || "wecom",
+        url: ($("webhookUrl")?.value || "").trim() || undefined,
+        secret: ($("webhookSecret")?.value || "").trim() || undefined,
+        auto_schedule: !!$("webhookAutoSchedule")?.checked,
+        notify_watch: !!$("webhookWatchPush")?.checked,
+      }),
+    });
+    await loadSettings();
+    toast("Webhook 设置已加密保存", "success");
+  } catch (e) {
+    toast(e.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function testWebhook() {
+  const btn = $("btnTestWebhook");
+  const original = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "发送中…";
+  }
+  try {
+    const res = await api("/api/webhook/test", {
+      method: "POST",
+      body: JSON.stringify({
+        kind: $("webhookKind")?.value || "wecom",
+        url: ($("webhookUrl")?.value || "").trim() || undefined,
+        secret: ($("webhookSecret")?.value || "").trim() || undefined,
+        auto_schedule: !!$("webhookAutoSchedule")?.checked,
+        notify_watch: !!$("webhookWatchPush")?.checked,
+      }),
+    });
+    await loadSettings();
+    toast(res.message || "测试推送成功", "success");
+  } catch (e) {
+    toast(e.message, "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = original;
+    }
+  }
+}
+
+async function clearWebhook() {
+  if (!confirm("确定清空已保存的 Webhook 地址与密钥吗？")) return;
+  try {
+    await api("/api/webhook/save", {
+      method: "POST",
+      body: JSON.stringify({
+        kind: $("webhookKind")?.value || "wecom",
+        clear_url: true,
+        clear_secret: true,
+        auto_schedule: false,
+        notify_watch: false,
+      }),
+    });
+    await loadSettings();
+    toast("已清空 Webhook 配置", "success");
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+async function saveWatchKeywords() {
+  const btn = $("btnSaveWatchKeywords");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("/api/settings/watch-keywords", {
+      method: "POST",
+      body: JSON.stringify({
+        keywords: $("watchKeywordsInput")?.value || "",
+        notify_desktop: !!$("watchNotifyDesktop")?.checked,
+        notify_webhook: !!$("watchNotifyWebhook")?.checked,
+      }),
+    });
+    await loadSettings();
+    const count = (res.watch_keywords || []).length;
+    toast(count ? `已开启 ${count} 个关键词实时提醒` : "已清空关键词监控", "success");
+  } catch (e) {
+    toast(e.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function bindGroupTemplate() {
+  const tpl = $("summaryTemplate")?.value || "general";
+  if (tpl === "auto") return toast("请先在左侧选择一个具体模板（如工作协作、技术研发），再绑定到群聊", "error");
+  const groups = statsGroupOptions();
+  if (!groups.length) return toast("请先选择至少一个群聊", "error");
+  const mapping = {};
+  groups.forEach((g) => (mapping[g.id] = tpl));
+  try {
+    await api("/api/settings/group-templates", {
+      method: "POST",
+      body: JSON.stringify({ group_templates: mapping }),
+    });
+    await loadSettings();
+    renderGroups();
+    toast(`已为 ${groups.length} 个群绑定默认模板「${templateDisplayName(tpl)}」`, "success");
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
 async function saveSchedule() {
   const btn = $("btnSaveSchedule");
   if (btn) btn.disabled = true;
@@ -2181,7 +2513,6 @@ function bind() {
       if (e.key === "Escape" && $("statsSearch").value) {
         $("statsSearch").value = "";
         renderLeaderboardRows();
-  renderHotWords(s.hot_words || []);
       }
     });
   }
@@ -2195,7 +2526,6 @@ function bind() {
         state.statsSortDir = key === "first_time" ? "asc" : "desc";
       }
       renderLeaderboardRows();
-  renderHotWords(s.hot_words || []);
     };
     th.onclick = toggleSort;
     th.addEventListener("keydown", (e) => {
@@ -2265,6 +2595,25 @@ function bind() {
     };
   });
   $("btnSaveSchedule").onclick = saveSchedule;
+  if ($("btnLiveAlertsOnly")) {
+    $("btnLiveAlertsOnly").onclick = () => {
+      state.liveAlertsOnly = !state.liveAlertsOnly;
+      renderLiveFeed();
+    };
+  }
+  if ($("btnSaveWatchKeywords")) $("btnSaveWatchKeywords").onclick = saveWatchKeywords;
+  if ($("watchKeywordsInput")) {
+    $("watchKeywordsInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        saveWatchKeywords();
+      }
+    });
+  }
+  if ($("btnBindGroupTemplate")) $("btnBindGroupTemplate").onclick = bindGroupTemplate;
+  if ($("btnSaveWebhook")) $("btnSaveWebhook").onclick = saveWebhook;
+  if ($("btnTestWebhook")) $("btnTestWebhook").onclick = testWebhook;
+  if ($("btnClearWebhook")) $("btnClearWebhook").onclick = clearWebhook;
   document.addEventListener("click", (event) => {
     if (!$("groupSelect").contains(event.target)) toggleGroupDropdown(false);
   });

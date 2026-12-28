@@ -193,7 +193,8 @@
               <label>结束时间<input id="summaryEnd" type="datetime-local" class="form-control"></label>
               <label>AI 平台<select id="summaryProvider" class="form-control"><option value="">请先配置平台</option></select></label>
               <label>总结模板<select id="summaryTemplate" class="form-control">
-                <option value="general">通用标准</option>
+                <option value="auto">按分群配置（自动）</option>
+                <option value="general" selected>通用标准</option>
                 <option value="work">工作协作</option>
                 <option value="tech">技术研发</option>
                 <option value="info">资讯情报</option>
@@ -202,12 +203,16 @@
               </select></label>
             </div>
             <details id="summaryExtraDetails" class="summary-extra">
-              <summary>高级选项（关键词聚焦 · 最近 N 条 · 自定义提示词 · 隐私脱敏）</summary>
+              <summary>高级选项（关键词聚焦 · 最近 N 条 · 分群模板绑定 · 自定义提示词 · 隐私脱敏）</summary>
               <div class="summary-extra-grid">
                 <label>关键词聚焦（可选，空格=且，| =或）<input id="summaryKeyword" class="form-control" placeholder="例如：发版 | 上线，留空则总结全部消息" autocomplete="off"></label>
                 <label>自定义补充指令（可选）<input id="summaryCustomPrompt" class="form-control" placeholder="例如：重点列出报价与时间节点，语气更精炼" autocomplete="off"></label>
                 <label>仅总结最近 N 条（可选，留空不限）<input id="summaryRecentLimit" type="number" min="10" max="50000" step="50" class="form-control" placeholder="例如：200 或 500"></label>
                 <label class="extra-checkbox-label"><input id="summaryRedactPii" type="checkbox"><span>发送云端前自动脱敏（手机号 / 邮箱 / 证件号）</span></label>
+              </div>
+              <div class="group-tpl-row">
+                <button id="btnBindGroupTemplate" type="button" class="btn btn-tonal btn-xs">将当前模板设为已选群默认</button>
+                <span id="groupTemplateHint" class="form-help">可为不同群聊绑定专属模板，多群或定时总结选“按分群配置”自动生效</span>
               </div>
             </details>
             <div class="action-row summary-action-row">
@@ -364,9 +369,23 @@
         <article class="panel glass-card live-panel">
           <div class="panel-header">
             <div class="section-heading"><h2>实时文字消息</h2></div>
-            <span id="liveBadge" class="badge badge-cyan">0 条</span>
+            <div class="inline-controls compact">
+              <button id="btnLiveAlertsOnly" type="button" class="btn btn-secondary btn-xs btn-alert-filter" aria-pressed="false" title="仅显示命中监控关键词的提醒消息">🔔 仅看提醒</button>
+              <span id="liveBadge" class="badge badge-cyan">0 条</span>
+            </div>
           </div>
           <input id="liveFilter" class="form-control live-filter" placeholder="按关键词、发言人或群名筛选（按 / 聚焦）" aria-label="筛选实时消息" autocomplete="off">
+          <details id="watchConfigDetails" class="watch-config">
+            <summary id="watchSummaryLabel">🔔 实时关键词提醒（未配置）</summary>
+            <div class="watch-body">
+              <input id="watchKeywordsInput" class="form-control" placeholder="逗号分隔，例如：紧急, 报错, 发版, 报价" aria-label="监控关键词" autocomplete="off">
+              <div class="watch-options">
+                <label><input id="watchNotifyDesktop" type="checkbox" checked> 桌面弹窗提醒</label>
+                <label><input id="watchNotifyWebhook" type="checkbox"> 同步推 Webhook</label>
+                <button id="btnSaveWatchKeywords" type="button" class="btn btn-tonal btn-xs">保存监控词</button>
+              </div>
+            </div>
+          </details>
           <div id="liveFeed" class="live-feed"><div class="empty-state compact">启动实时读取后显示</div></div>
         </article>
 
@@ -432,7 +451,26 @@
             <button id="btnSaveProxy" type="button" class="btn btn-secondary">保存代理</button>
             <button id="btnClearProxyPassword" type="button" class="btn btn-danger-ghost">清空密码</button>
           </div>
-          <div class="security-note">API Key 与代理密码仅加密存储在本机，不会返回到浏览器页面，也不会写入日志。</div>
+          <hr class="settings-divider">
+          <h3>Webhook 推送（企业微信 / 钉钉 / 飞书）</h3>
+          <label>推送平台<select id="webhookKind" class="form-control">
+            <option value="wecom">企业微信机器人</option>
+            <option value="dingtalk">钉钉群机器人</option>
+            <option value="feishu">飞书群机器人</option>
+            <option value="generic">通用 JSON Webhook</option>
+          </select></label>
+          <label>Webhook 地址（DPAPI 加密保存）<input id="webhookUrl" type="password" class="form-control" placeholder="填写 https://... 机器人 Webhook 地址" autocomplete="new-password" spellcheck="false"></label>
+          <label>加签密钥 Secret（钉钉 / 飞书可选）<input id="webhookSecret" type="password" class="form-control" placeholder="可选；填写后加密保存" autocomplete="new-password" spellcheck="false"></label>
+          <div class="checkbox-row compact-checks">
+            <label><input id="webhookAutoSchedule" type="checkbox"> 每日定时总结完成后自动推送</label>
+            <label><input id="webhookWatchPush" type="checkbox"> 实时关键词命中时自动推送</label>
+          </div>
+          <div class="action-row">
+            <button id="btnSaveWebhook" type="button" class="btn btn-primary">保存 Webhook</button>
+            <button id="btnTestWebhook" type="button" class="btn btn-secondary">测试推送</button>
+            <button id="btnClearWebhook" type="button" class="btn btn-danger-ghost">清空</button>
+          </div>
+          <div class="security-note">API Key、代理密码与 Webhook 地址/密钥均通过 Windows DPAPI 加密存储在本机，不会返回页面或写入日志。</div>
           <div class="action-row">
             <button id="btnOpenLogs" type="button" class="btn btn-secondary btn-xs">打开诊断日志目录</button>
           </div>

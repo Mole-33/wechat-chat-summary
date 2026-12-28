@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from config import DEFAULT_CONFIG, PROVIDER_DEFAULTS, SECRETS_PATH, SETTINGS_PATH
+from core.webhook import WEBHOOK_KINDS, mask_webhook_url, validate_webhook_url
 
 
 LOGGER = logging.getLogger("wechat_ai_summary")
@@ -220,6 +221,24 @@ class SettingsStore:
                 ]
             if not isinstance(self._settings.get("first_backfill"), dict):
                 self._settings["first_backfill"] = {}
+            if not isinstance(self._settings.get("group_templates"), dict):
+                self._settings["group_templates"] = {}
+            else:
+                self._settings["group_templates"] = {
+                    str(k): str(v).strip().lower()
+                    for k, v in self._settings["group_templates"].items()
+                    if str(k).strip() and str(v).strip()
+                }
+            if not isinstance(self._settings.get("watch_keywords"), list):
+                self._settings["watch_keywords"] = []
+            else:
+                self._settings["watch_keywords"] = [
+                    str(item).strip()
+                    for item in self._settings["watch_keywords"]
+                    if isinstance(item, str) and item.strip()
+                ][:30]
+            if str(self._settings.get("webhook_kind") or "wecom").strip().lower() not in WEBHOOK_KINDS:
+                self._settings["webhook_kind"] = "wecom"
 
             self._secrets = {}
             self._secrets_load_failed = False
@@ -362,12 +381,81 @@ class SettingsStore:
 
     get_proxy_config = proxy_config
 
+    def webhook_config(self) -> Dict[str, Any]:
+        """Thread-safe snapshot of webhook settings including DPAPI-decrypted URL and secret."""
+        with self._lock:
+            kind = str(self._settings.get("webhook_kind") or "wecom").strip().lower()
+            if kind not in WEBHOOK_KINDS:
+                kind = "wecom"
+            return {
+                "kind": kind,
+                "url": str(self._secrets.get("webhook_url") or ""),
+                "secret": str(self._secrets.get("webhook_secret") or ""),
+                "auto_schedule": bool(self._settings.get("webhook_auto_schedule", False)),
+                "notify_watch": bool(self._settings.get("watch_notify_webhook", False)),
+            }
+
+    def set_webhook(
+        self,
+        kind: str = "wecom",
+        url: Optional[str] = None,
+        secret: Optional[str] = None,
+        *,
+        auto_schedule: Optional[bool] = None,
+        notify_watch: Optional[bool] = None,
+        clear_url: bool = False,
+        clear_secret: bool = False,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            norm_kind = str(kind or self._settings.get("webhook_kind") or "wecom").strip().lower()
+            if norm_kind not in WEBHOOK_KINDS:
+                raise ValueError("不支持的 Webhook 平台类型")
+            self._settings["webhook_kind"] = norm_kind
+            if auto_schedule is not None:
+                self._settings["webhook_auto_schedule"] = bool(auto_schedule)
+            if notify_watch is not None:
+                self._settings["watch_notify_webhook"] = bool(notify_watch)
+
+            secret_changed = False
+            if clear_url:
+                if self._secrets.pop("webhook_url", None) is not None:
+                    secret_changed = True
+                if self._secrets.pop("webhook_secret", None) is not None:
+                    secret_changed = True
+            elif url is not None and str(url).strip():
+                validated = validate_webhook_url(str(url).strip())
+                self._secrets["webhook_url"] = validated
+                secret_changed = True
+
+            if clear_secret or secret == "":
+                if self._secrets.pop("webhook_secret", None) is not None:
+                    secret_changed = True
+            elif secret is not None and str(secret).strip():
+                self._secrets["webhook_secret"] = str(secret).strip()
+                secret_changed = True
+
+            self._save_settings()
+            if secret_changed:
+                self._save_secrets(force=True)
+            return {
+                "webhook_kind": norm_kind,
+                "webhook_url_saved": bool(self._secrets.get("webhook_url")),
+                "webhook_url_preview": mask_webhook_url(self._secrets.get("webhook_url", "")),
+                "webhook_secret_saved": bool(self._secrets.get("webhook_secret")),
+                "webhook_auto_schedule": bool(self._settings.get("webhook_auto_schedule", False)),
+                "watch_notify_webhook": bool(self._settings.get("watch_notify_webhook", False)),
+            }
+
     def public_settings(self) -> Dict[str, Any]:
         with self._lock:
+            webhook_url = str(self._secrets.get("webhook_url") or "")
             return {
                 **{k: v for k, v in self._settings.items() if k != "providers"},
                 "providers": self.list_providers(),
                 "proxy_password_saved": bool(self._secrets.get("proxy_password")),
+                "webhook_url_saved": bool(webhook_url),
+                "webhook_url_preview": mask_webhook_url(webhook_url),
+                "webhook_secret_saved": bool(self._secrets.get("webhook_secret")),
                 "secrets_warning": self.secrets_warning,
             }
 

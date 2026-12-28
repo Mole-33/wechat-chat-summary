@@ -1220,6 +1220,163 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         for needle in ("renderSummaryPosterCanvas", "copySummaryPosterPng", "askGroupChat", "loadStatsTrend"):
             self.assertIn(needle, js_text)
 
+    def test_v15_watch_keywords_webhook_combine_and_per_group_templates(self):
+        from core.models import ChatMessage
+        from core.stats_engine import StatsEngine
+
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+
+        # 1. Watch keywords API + live alert tagging + desktop cooldown.
+        st_w, _, body_w = self._raw_request(
+            "POST",
+            "/api/settings/watch-keywords",
+            body=json.dumps({
+                "keywords": "紧急, 报错，发版",
+                "notify_desktop": True,
+                "notify_webhook": False,
+                "cooldown_seconds": 60,
+            }).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_w, 200)
+        self.assertEqual(json.loads(body_w)["watch_keywords"], ["紧急", "报错", "发版"])
+
+        self.manager.account_info = {"wxid": "wxid_me"}
+        self.manager.monitor_watermarks = {"g1@chatroom": 1}
+        self.manager.live_messages = []
+        self.manager._watch_last_notified = {}
+        ev = threading.Event()
+        with patch("gui.server.notify") as mocked_notify:
+            self.manager._accept_monitor_batch(
+                "g1@chatroom",
+                "研发群",
+                {
+                    "messages": [
+                        SimpleNamespace(
+                            timestamp=datetime(2026, 9, 17, 10, 0),
+                            sender_nickname="张三",
+                            sender_id="wxid_other",
+                            content="线上接口报错，紧急处理！",
+                        ),
+                        SimpleNamespace(
+                            timestamp=datetime(2026, 9, 17, 10, 1),
+                            sender_nickname="李四",
+                            sender_id="wxid_other2",
+                            content="同上报错复现了",
+                        ),
+                        SimpleNamespace(
+                            timestamp=datetime(2026, 9, 17, 10, 2),
+                            sender_nickname="我自己",
+                            sender_id="wxid_me",
+                            content="收到，马上发版修复",
+                        ),
+                    ],
+                    "latest_seq": 4,
+                },
+                ev,
+            )
+            # First message triggers desktop toast; second hits cooldown for "报错"; self message never self-alerts.
+            self.assertEqual(mocked_notify.call_count, 1)
+        by_sender = {m["sender"]: m for m in self.manager.live_messages}
+        self.assertEqual(by_sender["张三"]["matched_keywords"], ["紧急", "报错"])
+        self.assertEqual(by_sender["李四"]["matched_keywords"], ["报错"])
+
+        # 2. Per-group template mapping API & resolution in start_summary_job(template_id="auto").
+        st_gt, _, body_gt = self._raw_request(
+            "POST",
+            "/api/settings/group-templates",
+            body=json.dumps({"group_templates": {"g1@chatroom": "tech", "g2@chatroom": "work"}}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_gt, 200)
+        self.assertEqual(json.loads(body_gt)["group_templates"]["g1@chatroom"], "tech")
+
+        self.manager.groups = {
+            "g1@chatroom": {"id": "g1@chatroom", "name": "研发群"},
+            "g2@chatroom": {"id": "g2@chatroom", "name": "运营群"},
+        }
+        self.manager.engine = StatsEngine(filter_system_messages=True)
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda gid, gname, _s, _e, progress=None: [
+                ChatMessage(datetime(2026, 9, 17, 11, 0), gname, "张三", f"{gname} 讨论进展", sender_id="u1")
+            ],
+        )
+        seen_sys_prompts = []
+
+        class StubClient:
+            profile = {}
+
+            def chat(self, system, _user):
+                seen_sys_prompts.append(system)
+                return {
+                    "content": json.dumps({"core_summary": "完成总结", "topics": [], "action_items": []}, ensure_ascii=False),
+                    "usage": {"total_tokens": 40},
+                }
+
+        self.manager._client = lambda _pid, require_model=False: StubClient()
+        with patch("gui.server.threading.Thread") as thread_cls, patch("gui.server.notify"):
+            job_id = self.manager.start_summary_job(
+                ["g1@chatroom", "g2@chatroom"],
+                datetime(2026, 9, 17, 9, 0),
+                datetime(2026, 9, 17, 18, 0),
+                "p1",
+                template_id="auto",
+            )
+            thread_cls.call_args.kwargs["target"]()
+
+        self.assertIn("技术研发", seen_sys_prompts[0])
+        self.assertIn("工作协作", seen_sys_prompts[1])
+        self.assertEqual(self.manager.summary_jobs[job_id]["results"]["g1@chatroom"]["summary"]["template_id"], "tech")
+        self.assertEqual(self.manager.summary_jobs[job_id]["results"]["g2@chatroom"]["summary"]["template_id"], "work")
+
+        # 3. Cross-group combine endpoint attaches __combined__ result.
+        st_c, _, body_c = self._raw_request(
+            "POST",
+            "/api/summary/combine",
+            body=json.dumps({"id": job_id, "provider_id": "p1"}).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_c, 200)
+        comb = json.loads(body_c)
+        self.assertEqual(comb["group_id"], "__combined__")
+        self.assertTrue(comb["result"]["summary"]["is_combined"])
+        self.assertIn("__combined__", self.manager.summary_jobs[job_id]["results"])
+
+        # 4. Webhook save + summary push endpoint.
+        st_wh, _, body_wh = self._raw_request(
+            "POST",
+            "/api/webhook/save",
+            body=json.dumps({
+                "kind": "wecom",
+                "url": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=secret-demo",
+                "auto_schedule": True,
+            }).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_wh, 200)
+        self.assertTrue(json.loads(body_wh)["webhook_url_saved"])
+        with patch("gui.server.send_webhook", return_value={"success": True, "message": "已推送到企业微信机器人"}) as mocked_push:
+            st_p, _, body_p = self._raw_request(
+                "POST",
+                "/api/summary/push-webhook",
+                body=json.dumps({"id": job_id, "group_id": "__combined__"}).encode("utf-8"),
+                headers=auth,
+            )
+            self.assertEqual(st_p, 200)
+            self.assertTrue(json.loads(body_p)["success"])
+            mocked_push.assert_called_once()
+
+        # 5. Static UI hooks present.
+        _, _, html_bytes = self._raw_request("GET", "/")
+        html_text = html_bytes.decode("utf-8")
+        for needle in ('id="btnLiveAlertsOnly"', 'id="watchKeywordsInput"', 'id="webhookKind"', 'id="btnSaveWebhook"', 'id="btnBindGroupTemplate"'):
+            self.assertIn(needle, html_text)
+        _, _, js_bytes = self._raw_request("GET", "/app.js")
+        js_text = js_bytes.decode("utf-8")
+        for needle in ("combineSummaryJob", "pushSummaryToWebhook", "saveWatchKeywords", "bindGroupTemplate"):
+            self.assertIn(needle, js_text)
+
 
 if __name__ == "__main__":
     unittest.main()
