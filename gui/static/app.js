@@ -9,6 +9,8 @@ const state = {
   lastJobId: "",
   jobPollFailures: 0,
   jobPollTimer: null,
+  jobStartedAt: 0,
+  jobElapsedTimer: null,
   liveVersion: -1,
   liveMessages: [],
   lastStats: null,
@@ -21,6 +23,29 @@ const state = {
   timers: [],
 };
 
+function stopElapsedTicker() {
+  if (state.jobElapsedTimer) {
+    clearInterval(state.jobElapsedTimer);
+    state.jobElapsedTimer = null;
+  }
+  state.jobStartedAt = 0;
+  if ($("progressElapsed")) $("progressElapsed").textContent = "";
+}
+
+function startElapsedTicker(createdAt = "") {
+  stopElapsedTicker();
+  const parsed = createdAt ? Date.parse(createdAt) : NaN;
+  state.jobStartedAt = Number.isFinite(parsed) ? parsed : Date.now();
+  const update = () => {
+    const el = $("progressElapsed");
+    if (!el || !state.jobStartedAt) return;
+    const sec = Math.max(0, Math.floor((Date.now() - state.jobStartedAt) / 1000));
+    el.textContent = sec >= 60 ? `已用 ${Math.floor(sec / 60)}m ${sec % 60}s` : `已用 ${sec}s`;
+  };
+  update();
+  state.jobElapsedTimer = setInterval(update, 1000);
+}
+
 function clearBackgroundTimers() {
   state.timers.forEach((id) => clearInterval(id));
   state.timers = [];
@@ -28,6 +53,40 @@ function clearBackgroundTimers() {
     clearTimeout(state.jobPollTimer);
     state.jobPollTimer = null;
   }
+  stopElapsedTicker();
+}
+
+function applyTheme(theme) {
+  if (theme === "light") {
+    document.documentElement.dataset.theme = "light";
+  } else {
+    delete document.documentElement.dataset.theme;
+  }
+  try {
+    localStorage.setItem("ds_theme", theme === "light" ? "light" : "dark");
+  } catch (_) {}
+}
+
+function initTheme() {
+  try {
+    const saved = localStorage.getItem("ds_theme");
+    if (saved === "light") applyTheme("light");
+  } catch (_) {}
+}
+
+function renderSafeValue(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  if (/^https?:\/\/\S+$/i.test(raw)) {
+    try {
+      const u = new URL(raw);
+      if (u.protocol === "http:" || u.protocol === "https:") {
+        const safeHref = escapeHtml(u.href);
+        return `<a class="summary-link" href="${safeHref}" target="_blank" rel="noopener noreferrer">${escapeHtml(raw)}</a>`;
+      }
+    } catch (_) {}
+  }
+  return escapeHtml(raw);
 }
 const providerDefaults = {
   openai: ["OpenAI", "https://api.openai.com/v1"],
@@ -515,6 +574,7 @@ async function loadAvailableStatsDates(groupId) {
   if (!groupId) return;
   try {
     const data = await api(`/api/stats/dates?group_id=${encodeURIComponent(groupId)}`);
+    if ($("statsGroup").value !== groupId) return;
     (data.dates || []).slice(0, 60).forEach((d) => {
       const opt = document.createElement("option");
       opt.value = d;
@@ -555,7 +615,8 @@ function renderLeaderboardRows() {
     const tr = document.createElement("tr");
     tr.title = `平均 ${m.avg_words ?? 0} 字/条 · 末条 ${m.last_time || "--"}`;
     const selfTag = m.is_self ? '<span class="self-tag">我</span>' : "";
-    tr.innerHTML = `<td><span class="rank ${rank <= 3 ? "top" : ""}">${rank}</span></td><td><strong>${escapeHtml(
+    const rankClass = rank >= 1 && rank <= 3 ? `rank top rank-${rank}` : "rank";
+    tr.innerHTML = `<td><span class="${rankClass}">${rank}</span></td><td><strong>${escapeHtml(
       m.nickname
     )}</strong>${selfTag}</td><td>${fmt(m.count)}</td><td><div class="ratio-wrap"><span class="ratio-line"><i style="width:${ratio}%"></i></span>${ratio}%</div></td><td>${fmt(
       m.words
@@ -591,12 +652,12 @@ function renderStats(s) {
   values.forEach((v, h) => {
     const count = Number(v) || 0;
     const w = document.createElement("div");
-    w.className = "hour-bar-wrap";
+    w.className = `hour-bar-wrap${s.peak_hour === h && count > 0 ? " is-peak" : ""}`;
     w.dataset.hour = String(h).padStart(2, "0");
-    w.title = `${h}:00–${h + 1}:00 · ${count} 条`;
+    w.title = `${String(h).padStart(2, "0")}:00–${String(h + 1).padStart(2, "0")}:00 · ${count} 条`;
     const b = document.createElement("i");
     b.className = "hour-bar";
-    b.style.height = `${Math.max((count / max) * 100, count ? 4 : 1)}%`;
+    b.style.height = `${Math.max((count / max) * 100, count ? 5 : 2)}%`;
     w.appendChild(b);
     chart.appendChild(w);
   });
@@ -797,12 +858,20 @@ async function saveProxy() {
 
 function setSummaryRunningUI(running) {
   $("btnRunSummary").disabled = running;
+  if ($("summaryPanel")) $("summaryPanel").classList.toggle("is-running", running);
   const cancelBtn = $("btnCancelSummary");
   if (cancelBtn) {
     cancelBtn.classList.toggle("hidden", !running);
     cancelBtn.disabled = false;
     cancelBtn.textContent = "取消总结";
   }
+  if (!running) stopElapsedTicker();
+}
+
+function setActivePreset(preset) {
+  document.querySelectorAll("[data-preset]").forEach((btn) => {
+    btn.classList.toggle("preset-active", !!preset && btn.dataset.preset === preset);
+  });
 }
 
 function applySummaryPreset(preset) {
@@ -824,6 +893,7 @@ function applySummaryPreset(preset) {
   }
   $("summaryStart").value = inputTime(start);
   $("summaryEnd").value = inputTime(end);
+  setActivePreset(preset);
 }
 
 async function cancelSummary() {
@@ -916,6 +986,7 @@ async function runSummary() {
     });
     state.jobId = data.job_id;
     state.jobPollFailures = 0;
+    startElapsedTicker();
     btn.textContent = "总结进行中";
     pollJob();
   } catch (e) {
@@ -1000,6 +1071,9 @@ async function pollJob() {
     const job = await api(`/api/summary/job?id=${encodeURIComponent(jobId)}`);
     if (state.jobId !== jobId) return;
     state.jobPollFailures = 0;
+    if (!state.jobStartedAt && ["queued", "running", "cancelling"].includes(job.status)) {
+      startElapsedTicker(job.created_at);
+    }
     $("progressText").textContent = job.message;
     $("progressPercent").textContent = `${job.progress}%`;
     $("progressBar").style.width = `${job.progress}%`;
@@ -1082,11 +1156,11 @@ function renderSummaryResults(job) {
     card.className = "summary-card";
     card.innerHTML = `<header><div><h3>${escapeHtml(s.group_name)}</h3><p>${escapeHtml(s.start)} 至 ${escapeHtml(
       s.end
-    )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button class="btn btn-secondary copy-summary">复制</button><a class="btn btn-secondary" href="/api/summary/download?id=${encodeURIComponent(
+    )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button type="button" class="btn btn-tonal btn-xs copy-summary">复制</button><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
-    )}&group_id=${encodeURIComponent(gid)}&format=md">Markdown</a><a class="btn btn-secondary" href="/api/summary/download?id=${encodeURIComponent(
+    )}&group_id=${encodeURIComponent(gid)}&format=md">Markdown</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
-    )}&group_id=${encodeURIComponent(gid)}&format=txt">文本</a></div></header><div class="summary-content"><h4>核心摘要</h4><p>${escapeHtml(
+    )}&group_id=${encodeURIComponent(gid)}&format=txt">文本</a></div></header><div class="summary-content"><h4>核心摘要</h4><p class="summary-hero">${escapeHtml(
       s.core_summary || "暂无"
     )}</p><h4>主要话题</h4>${listHtml(
       s.topics,
@@ -1094,18 +1168,18 @@ function renderSummaryResults(job) {
     )}<h4>关键结论</h4>${listHtml(s.decisions, (x) => escapeHtml(x.text || ""))}<h4>待办事项</h4>${listHtml(
       s.action_items,
       (x) =>
-        `${escapeHtml(x.task || "")}（负责人：${escapeHtml(x.owner || "未明确")}；截止：${escapeHtml(
+        `${escapeHtml(x.task || "")}<span class="meta-pill">负责人：${escapeHtml(x.owner || "未明确")}</span><span class="meta-pill">截止：${escapeHtml(
           x.deadline || "未明确"
-        )}）`
+        )}</span>`
     )}<h4>重要链接/文件</h4>${listHtml(
       s.links_files,
       (x) =>
-        `${escapeHtml(x.type || "内容")}：${escapeHtml(x.value || "")}（${escapeHtml(x.sender || "")} ${escapeHtml(
+        `${escapeHtml(x.type || "内容")}：${renderSafeValue(x.value || "")}（${escapeHtml(x.sender || "")} ${escapeHtml(
           x.time || ""
         )}）`
     )}<h4>未解决问题</h4>${listHtml(s.open_questions, (x) => escapeHtml(x.question || ""))}<h4>活跃成员</h4>${listHtml(
       s.active_members,
-      (x) => `${escapeHtml(x.name || "")}：${escapeHtml(x.contribution || "")}`
+      (x) => `<strong>${escapeHtml(x.name || "")}</strong>：${escapeHtml(x.contribution || "")}`
     )}</div>`;
     card.querySelector(".copy-summary").onclick = async () => {
       try {
@@ -1187,8 +1261,15 @@ function bind() {
       body: JSON.stringify({ provider_id: providerId }),
     }).catch(() => {});
   };
+  if ($("btnTheme")) $("btnTheme").onclick = () => {
+    const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+    applyTheme(next);
+  };
   document.querySelectorAll("[data-preset]").forEach((btn) => {
     btn.onclick = () => applySummaryPreset(btn.dataset.preset);
+  });
+  ["summaryStart", "summaryEnd"].forEach((id) => {
+    if ($(id)) $(id).addEventListener("input", () => setActivePreset(""));
   });
   $("btnRunSummary").onclick = runSummary;
   if ($("btnCancelSummary")) $("btnCancelSummary").onclick = cancelSummary;
@@ -1201,6 +1282,18 @@ function bind() {
     if (event.key==="Escape" && !$("groupDropdown").classList.contains("hidden")) {
       toggleGroupDropdown(false);
       $("groupToggle").focus();
+      return;
+    }
+    if (
+      event.key === "/" &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName || "") &&
+      !$("settingsDialog")?.open
+    ) {
+      event.preventDefault();
+      if ($("liveFilter")) $("liveFilter").focus();
     }
   });
   document.addEventListener("visibilitychange", () => {
@@ -1297,6 +1390,7 @@ function bind() {
   if ($("btnOpenLogs")) $("btnOpenLogs").onclick = () =>
     api("/api/logs/open-folder", { method: "POST", body: "{}" }).catch((e) => toast(e.message, "error"));
   $("btnExit").onclick = async () => {
+    if (state.jobId && !confirm("当前有 AI 总结任务正在运行，确定要退出应用吗？")) return;
     try {
       await api("/api/shutdown", { method: "POST", body: "{}" });
     } catch (_) {}
@@ -1309,6 +1403,7 @@ function bind() {
 }
 
 async function init() {
+  initTheme();
   bind();
   const now = new Date();
   const start = new Date(now);

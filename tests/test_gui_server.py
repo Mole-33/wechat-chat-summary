@@ -829,6 +829,17 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
             dup = create_gui_server(self.port, session_token=self.token, state_manager=self.manager)
             dup.server_close()
 
+    def test_static_assets_support_etag_304_not_modified(self):
+        status, headers, body = self._raw_request("GET", "/style.css")
+        self.assertEqual(status, 200)
+        etag = headers.get("ETag", "")
+        self.assertTrue(etag)
+        self.assertTrue(len(body) > 0)
+
+        status2, _, body2 = self._raw_request("GET", "/style.css", headers={"If-None-Match": etag})
+        self.assertEqual(status2, 304)
+        self.assertEqual(body2, b"")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1160,8 +1160,17 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
 
             file_path = (STATIC_DIR / ("index.html" if path in ("", "/") else path.lstrip("/"))).resolve()
             if file_path.exists() and file_path.is_file() and STATIC_DIR in file_path.parents:
-                content = file_path.read_bytes()
+                stat = file_path.stat()
+                etag = f'W/"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
                 mime = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
+                if self.headers.get("If-None-Match") == etag:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "no-cache")
+                    self._send_security_headers(is_html=(mime == "text/html"))
+                    self.end_headers()
+                    return
+                content = file_path.read_bytes()
                 content_type = (
                     f"{mime}; charset=utf-8"
                     if mime.startswith("text/") or mime in {
@@ -1173,6 +1182,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(content)))
+                self.send_header("ETag", etag)
                 self.send_header("Cache-Control", "no-cache")
                 self._send_security_headers(is_html=(mime == "text/html"))
                 self.end_headers()
