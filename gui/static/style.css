@@ -890,6 +890,7 @@ select.form-control{cursor:pointer}
 .paste-controls{display:flex;flex-direction:column;gap:10px}
 .paste-textarea{min-height:112px;resize:vertical;line-height:1.6;font-family:inherit}
 .interaction-chip{border-style:dashed}
+.summary-jump-bar{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
 .error-note{
   margin-top:10px;
   border:1px solid color-mix(in srgb,var(--red) 38%,transparent);

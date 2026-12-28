@@ -1505,6 +1505,79 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         for needle in ("summarizePastedText", "saveSummaryToVault", "renderInteractions", "newspaper"):
             self.assertIn(needle, js_text)
 
+    def test_v17_icon_generator_settings_export_import_and_tray_module(self):
+        import struct
+        import tempfile
+        from pathlib import Path
+        from tools.generate_icon import write_ico, write_version_info
+
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+
+        # 1. Pure-stdlib Q-Whale ICO & version-info generator produce valid artifacts.
+        with tempfile.TemporaryDirectory() as tmp:
+            ico_path = Path(tmp) / "whale.ico"
+            ver_path = Path(tmp) / "ver.txt"
+            write_ico(ico_path, sizes=(64, 32, 16))
+            write_version_info(ver_path, "1.7")
+            raw_ico = ico_path.read_bytes()
+            reserved, ico_type, count = struct.unpack_from("<HHH", raw_ico, 0)
+            self.assertEqual((reserved, ico_type, count), (0, 1, 3))
+            self.assertIn(b"\x89PNG\r\n\x1a\n", raw_ico)
+            self.assertIn("FileVersion", ver_path.read_text(encoding="utf-8"))
+
+        # 2. Settings export never leaks secrets; import restores non-secret settings cleanly.
+        self.manager.settings.upsert_provider({
+            "kind": "deepseek",
+            "name": "DeepSeek 测试",
+            "model": "deepseek-chat",
+            "api_key": "sk-never-export-this-secret",
+        })
+        self.manager.settings.update({
+            "summary_template": "tech",
+            "watch_keywords": ["紧急", "发版"],
+            "poster_theme": "terminal",
+        })
+        st_ex, _, body_ex = self._raw_request("GET", "/api/settings/export", headers=auth)
+        self.assertEqual(st_ex, 200)
+        ex_text = body_ex.decode("utf-8")
+        self.assertNotIn("sk-never-export-this-secret", ex_text)
+        ex_data = json.loads(ex_text)
+        self.assertEqual(ex_data["settings"]["summary_template"], "tech")
+        self.assertEqual(ex_data["settings"]["watch_keywords"], ["紧急", "发版"])
+        self.assertEqual(ex_data["settings"]["poster_theme"], "terminal")
+
+        # Mutate settings then import backup back.
+        self.manager.settings.update({"summary_template": "general", "watch_keywords": [], "poster_theme": "deepseek"})
+        st_im, _, body_im = self._raw_request(
+            "POST",
+            "/api/settings/import",
+            body=json.dumps(ex_data, ensure_ascii=False).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_im, 200)
+        self.assertTrue(json.loads(body_im)["success"])
+        self.assertEqual(self.manager.settings.get("summary_template"), "tech")
+        self.assertEqual(self.manager.settings.get("watch_keywords"), ["紧急", "发版"])
+        self.assertEqual(self.manager.settings.get("poster_theme"), "terminal")
+
+        # 3. Autostart status exposed in /api/settings and tray module imports cleanly.
+        import core.tray as tray_mod
+
+        self.assertTrue(hasattr(tray_mod, "WindowsTrayIcon"))
+        st_set, _, body_set = self._raw_request("GET", "/api/settings", headers=auth)
+        self.assertEqual(st_set, 200)
+        self.assertIn("autostart", json.loads(body_set))
+
+        # 4. Static UI hooks for v1.7 present.
+        _, _, html_bytes = self._raw_request("GET", "/")
+        html_text = html_bytes.decode("utf-8")
+        for needle in ('rel="icon"', 'id="autostartEnabled"', 'id="btnExportSettings"', 'id="btnImportSettings"'):
+            self.assertIn(needle, html_text)
+        _, _, js_bytes = self._raw_request("GET", "/app.js")
+        js_text = js_bytes.decode("utf-8")
+        for needle in ("toggleAutostart", "importSettingsFile", "summary-jump-bar", "toggle-all-cards"):
+            self.assertIn(needle, js_text)
+
 
 if __name__ == "__main__":
     unittest.main()

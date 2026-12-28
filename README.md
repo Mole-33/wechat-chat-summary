@@ -15,7 +15,7 @@
 - 支持多个平台配置、模型列表获取、手动模型名、删除配置、自动记住当前平台，以及带鉴权的 HTTP/HTTPS 代理（支持单独清空代理密码）。
 - 支持应用运行期间的每日增量总结（含 15 分钟休眠唤醒补触发窗口）、**实时关键词监控提醒**（高亮标签、「仅看提醒」筛选、按群冷却防刷屏桌面通知）与**多平台 Webhook 推送**（企业微信 / 钉钉加签 / 飞书卡片加签 / 通用 JSON，支持手动推送、定时自动推送与关键词命中自动推送）。
 - 支持一键复制/保存 **4 套主题 2x 高清总结海报长图 PNG**（深海鲸鱼 / 早报纸媒 / 极简白卡 / 极客终端，可直接 Ctrl+V 发群）、一键复制**微信纯文本日报**（无 Markdown 噪声、自动省略空小节）、**Obsidian / 本地笔记库一键归档**（带 YAML Frontmatter 与 Tasks 复选框，亦可选定时自动归档）、Markdown / Obsidian / 可打印 HTML / JSON / 纯文本下载，以及带 Ed25519 签名、仓库绑定与 SHA-256 校验的更新检查。
-- 看板采用 DeepSeek 风格与 Q 版大鲸鱼视觉，支持深色/浅色双主题切换、可排序发言排行榜、日期快捷步进、多群总结批量复制与一键复制待办清单。
+- 看板采用 DeepSeek 风格与 Q 版大鲸鱼视觉，支持深色/浅色双主题切换、原生 Windows 系统托盘（关闭标签页后可双击托盘随时重开看板或右键安全退出）、可选 Windows 当前用户开机自启动、非敏感配置备份导入导出、可排序发言排行榜、日期快捷步进、多群总结快捷导航与批量复制、一键复制待办清单。
 
 ## 隐私与安全设计
 
@@ -55,7 +55,7 @@ py -3.12 -m venv .venv
 powershell -ExecutionPolicy Bypass -File .\tools\build_portable.ps1
 ```
 
-产物位于 `dist/WeChatAISummary/` 和 `dist/WeChatAISummary-v<版本>-windows-x64.zip`（脚本末尾会自动输出压缩包的 SHA-256 校验值，并在打包前自动清理日志与隐私文件）。
+产物位于 `dist/WeChatAISummary-v<版本>-windows-x64.exe`（单文件免解压绿色版 EXE，内置 Q 版大鲸鱼图标与版本信息）以及 `dist/WeChatAISummary/` 和 `dist/WeChatAISummary-v<版本>-windows-x64.zip`（目录解压秒开便携版 ZIP；脚本末尾会自动输出两者的 SHA-256 校验值，并在打包前自动清理日志与隐私文件）。
 
 ## 签名更新
 
