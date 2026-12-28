@@ -1585,6 +1585,7 @@ async function runSummary() {
   $("progressText").textContent = "正在创建总结任务";
   $("progressPercent").textContent = "0%";
   $("progressBar").style.width = "0%";
+  updateProgressStages("reading_db", "queued");
   setSummaryStatusBadge("queued", "准备中");
   $("summaryResults").innerHTML = '<div class="empty-state whale-empty"><p><strong>鲸鱼娘正在潜海提炼</strong> · 正在读取聊天记录并调用 AI 生成结构化总结…</p></div>';
   try {
@@ -1657,6 +1658,30 @@ async function loadSummaryHistory(selectedId = "") {
   } catch (_) {}
 }
 
+const SUMMARY_STAGE_ORDER = ["reading_db", "summarizing", "merging", "exporting"];
+
+function updateProgressStages(stage, status) {
+  const wrap = $("progressStages");
+  if (!wrap) return;
+  const st = String(status || "");
+  const effectiveStage =
+    st === "completed"
+      ? "completed"
+      : SUMMARY_STAGE_ORDER.includes(stage)
+      ? stage
+      : st === "queued"
+      ? "reading_db"
+      : "";
+  const activeIdx = effectiveStage === "completed" ? SUMMARY_STAGE_ORDER.length : SUMMARY_STAGE_ORDER.indexOf(effectiveStage);
+  wrap.querySelectorAll(".stage-step").forEach((el) => {
+    const idx = SUMMARY_STAGE_ORDER.indexOf(el.dataset.stage || "");
+    const done = idx >= 0 && idx < activeIdx;
+    const active = effectiveStage !== "completed" && idx === activeIdx && !["failed", "cancelled"].includes(st);
+    el.classList.toggle("is-done", done);
+    el.classList.toggle("is-active", active);
+  });
+}
+
 async function viewSummaryHistoryJob(jobId) {
   if (!jobId) return;
   if (state.jobId && jobId !== state.jobId) {
@@ -1672,6 +1697,7 @@ async function viewSummaryHistoryJob(jobId) {
     $("progressText").textContent = job.message || "";
     $("progressPercent").textContent = `${job.progress || 0}%`;
     $("progressBar").style.width = `${job.progress || 0}%`;
+    updateProgressStages(job.stage, job.status);
     const labels = {
       queued: "准备中",
       running: "总结中",
@@ -1704,6 +1730,7 @@ async function pollJob() {
     $("progressText").textContent = job.message;
     $("progressPercent").textContent = `${job.progress}%`;
     $("progressBar").style.width = `${job.progress}%`;
+    updateProgressStages(job.stage, job.status);
     const labels = {
       queued: "准备中",
       running: "总结中",
@@ -1942,8 +1969,14 @@ function renderSummaryResults(job) {
       ? `<span class="meta-pill dedup-pill" title="已复用先前已完成的分段缓存">⚡ 断点复用 ${fmt(s.reused_chunks)} 段</span>`
       : "";
     const partialFailList = Array.isArray(s.partial_failures) ? s.partial_failures : [];
+    const canResumePartial =
+      partialFailList.length > 0 && job.id && gid !== "__combined__" && gid !== "__paste__";
     const partialBadge = partialFailList.length
-      ? `<span class="meta-pill" title="部分分段接口异常已降级跳过，再次点击总结可断点补全">⚠️ 降级跳过 ${partialFailList.length} 段</span>`
+      ? `<span class="meta-pill" title="部分分段接口异常已降级跳过，其余已完成分段已缓存">⚠️ 降级跳过 ${partialFailList.length} 段</span>${
+          canResumePartial
+            ? `<button type="button" class="btn btn-tonal btn-xs resume-partial-group" title="复用已完成分段缓存，仅补跑失败分段">⚡ 一键断点补全</button>`
+            : ""
+        }`
       : "";
     const tplBadge = s.template_name ? `<span class="meta-pill">${escapeHtml(s.template_name)}</span>` : "";
     const kwBadge = s.keyword ? `<span class="meta-pill">关键词：${escapeHtml(s.keyword)}</span>` : "";
@@ -2054,6 +2087,10 @@ function renderSummaryResults(job) {
       } else {
         askAboutBtn.onclick = () => seedFollowupAskFromSummary(s);
       }
+    }
+    const resumePartialBtn = card.querySelector(".resume-partial-group");
+    if (resumePartialBtn) {
+      resumePartialBtn.onclick = () => retrySummaryGroup(job.id, gid, resumePartialBtn);
     }
     card.querySelector(".copy-wechat").onclick = async () => {
       try {

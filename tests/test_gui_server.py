@@ -2306,6 +2306,74 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertIn('url("whale-girl-banner.jpg")', css_text)
         self.assertIn(".btn.hero-btn", css_text)
 
+    def test_v19_lazy_manager_props_stage_progress_and_partial_resume_ui(self):
+        from core.models import ChatMessage
+
+        # 1. GUIStateManager lazily initializes reporter & updater on first access.
+        self.assertIsNone(getattr(self.manager, "_updater", None))
+        _ = self.manager.reporter
+        self.assertIsNotNone(self.manager._reporter)
+
+        # 2. Summary job exposes explicit stage progression and partial-failure resume via retry_summary_group.
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "研发群", "member_count": 3}
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 9, i), "研发群", "张三", f"第 {i} 段讨论 " * 60, sender_id="u1")
+            for i in range(1, 10)
+        ]
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda _gid, _gname, _s, _e, progress=None: (
+                progress(100, "读取完成") if progress else None,
+                list(msgs),
+            )[1],
+            self_display_names=lambda _gid: [],
+        )
+        fail_chunk2 = {"enabled": True}
+
+        class ResumeClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat", "chunk_token_limit": 1000, "max_concurrency": 1}
+
+            def chat(self, _s, user):
+                if fail_chunk2["enabled"] and "第 2/" in user:
+                    raise RuntimeError("模拟第 2 段上游超时")
+                return {
+                    "content": json.dumps({"core_summary": "整理完成", "topics": []}, ensure_ascii=False),
+                    "usage": {"total_tokens": 20},
+                }
+
+        with patch.object(self.manager, "_client", return_value=ResumeClient()):
+            jid = self.manager.start_summary_job(
+                ["g1@chatroom"], datetime(2026, 9, 17, 0, 0), datetime(2026, 9, 17, 23, 59), "p1", force_refresh=True,
+            )
+            for _ in range(100):
+                job = self.manager.get_summary_job(jid)
+                if job and job.get("status") in {"completed", "failed"}:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(job["status"], "completed")
+            self.assertEqual(job.get("stage"), "completed")
+            self.assertEqual(len(job["results"]["g1@chatroom"]["summary"].get("partial_failures") or []), 1)
+
+            # One-click resume reuses cached succeeded chunks and completes without partial_failures!
+            fail_chunk2["enabled"] = False
+            resumed = self.manager.retry_summary_group(jid, "g1@chatroom")
+            self.assertEqual(resumed["job"]["message"], "断点补全完成")
+            resumed_summary = resumed["job"]["results"]["g1@chatroom"]["summary"]
+            self.assertFalse(resumed_summary.get("partial_failures"))
+            self.assertGreaterEqual(int(resumed_summary.get("reused_chunks") or 0), 1)
+
+        # 3. Frontend contains 4-stage progress bar & one-click partial resume button hooks.
+        _, _, html_b = self._raw_request("GET", "/")
+        html_t = html_b.decode("utf-8")
+        self.assertIn('id="progressStages"', html_t)
+        self.assertIn('data-stage="reading_db"', html_t)
+        self.assertIn('data-stage="merging"', html_t)
+        _, _, js_b = self._raw_request("GET", "/app.js")
+        js_t = js_b.decode("utf-8")
+        self.assertIn("updateProgressStages", js_t)
+        self.assertIn("resume-partial-group", js_t)
+        self.assertIn("一键断点补全", js_t)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,12 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+import re
 from typing import List, Optional
-
-import openpyxl
-from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
 
 from config import REPORTS_DIR
 from core.models import ChatMessage, GroupDailySummary
@@ -19,11 +15,13 @@ MAX_COL_WIDTH = 60
 MIN_COL_WIDTH = 12
 MAX_EXCEL_CELL_CHARS = 32_767
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+# Equivalent to openpyxl.cell.cell.ILLEGAL_CHARACTERS_RE without importing openpyxl on startup.
+_ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
 def _sanitize_excel_text(value: object, *, allow_dash_placeholder: bool = False) -> str:
     """Remove illegal XML control characters, neutralize Excel formulas, and enforce cell char limit."""
-    text = ILLEGAL_CHARACTERS_RE.sub("", "" if value is None else str(value))
+    text = _ILLEGAL_XML_CHARS_RE.sub("", "" if value is None else str(value))
     if allow_dash_placeholder and text == "-":
         return text
     if text and text[0] in _FORMULA_PREFIXES:
@@ -141,7 +139,11 @@ class ReportGenerator:
         messages: Optional[List[ChatMessage]] = None,
         output_path: Optional[Path] = None,
     ) -> Path:
-        """导出专业格式的 Excel 工作簿，含公式注入防护、非法字符清洗与列宽上限"""
+        """导出专业格式的 Excel 工作簿，含公式注入防护、非法字符清洗与列宽上限（按需延迟加载 openpyxl）"""
+        import openpyxl
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+        from openpyxl.utils import get_column_letter
+
         auto_named = output_path is None
         if output_path is None:
             safe_group = "".join(c for c in summary.group_name if c.isalnum() or c in ("_", "-")).strip("_-")

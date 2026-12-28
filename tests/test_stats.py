@@ -1390,6 +1390,29 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertEqual(cleaned["active_members"][0]["name"], "张三")
         self.assertIn("推进测试", cleaned["active_members"][0]["contribution"])
 
+    def test_v19_reporter_lazy_imports_openpyxl_for_fast_cold_start(self):
+        import importlib
+        import sys
+        from unittest.mock import patch
+
+        saved_reporter = sys.modules.pop("core.reporter", None)
+        saved_openpyxl = sys.modules.pop("openpyxl", None)
+        try:
+            # Importing core.reporter and formatting text briefs must NOT import openpyxl.
+            with patch.dict(sys.modules, {"openpyxl": None}):
+                mod = importlib.import_module("core.reporter")
+                self.assertEqual(mod._sanitize_excel_text("=1+1\x00"), "'=1+1")
+                summary = self.engine.compute_daily_summary(self.messages(), "研发群", "2026-09-17")
+                brief = mod.ReportGenerator(Path(self.tmp.name)).generate_text_brief(summary)
+                self.assertIn("研发群", brief)
+        finally:
+            if saved_openpyxl is not None:
+                sys.modules["openpyxl"] = saved_openpyxl
+            else:
+                sys.modules.pop("openpyxl", None)
+            if saved_reporter is not None:
+                sys.modules["core.reporter"] = saved_reporter
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -222,6 +222,12 @@
               <span class="progress-right"><em id="progressElapsed" class="progress-elapsed"></em><strong id="progressPercent">0%</strong></span>
             </div>
             <div class="progress-track"><i id="progressBar"></i></div>
+            <div id="progressStages" class="progress-stages" aria-label="总结阶段进度">
+              <span class="stage-step" data-stage="reading_db"><i>1</i>读取数据库</span>
+              <span class="stage-step" data-stage="summarizing"><i>2</i>分段总结</span>
+              <span class="stage-step" data-stage="merging"><i>3</i>合并生成</span>
+              <span class="stage-step" data-stage="exporting"><i>4</i>完成/推送</span>
+            </div>
           </div>
           <div id="summaryResults" class="summary-results">
             <div class="empty-state whale-empty">

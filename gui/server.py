@@ -35,9 +35,7 @@ except ImportError:  # pragma: no cover
         pass
 from core.ai_client import APIClientCancelledError, APIClientError, CompatibleAIClient
 from core.autostart import autostart_status, set_autostart
-from core.mcp_server import handle_mcp_payload, handle_mcp_request
 from core.notifications import notify
-from core.reporter import ReportGenerator
 from core.secure_settings import SettingsStore
 from core.stats_engine import StatsEngine, extract_hot_words, extract_interactions
 from core.storage import StorageManager
@@ -61,7 +59,6 @@ from core.summarizer import (
     summary_to_obsidian_markdown,
     summary_to_wechat_text,
 )
-from core.updater import UpdateManager
 from core.webhook import WEBHOOK_KINDS, WebhookError, send_webhook
 from listeners.wechat4_reader import WeChat4Reader
 
@@ -290,7 +287,7 @@ class GUIStateManager:
         ensure_app_dirs()
         self.settings = SettingsStore()
         self.storage = StorageManager()
-        self.reporter = ReportGenerator()
+        self._reporter = None
         self.engine = StatsEngine(filter_system_messages=True)
         self.reader = WeChat4Reader()
         self.account_info: Dict[str, Any] = {}
@@ -319,10 +316,36 @@ class GUIStateManager:
         self._summary_cancel_events: Dict[str, threading.Event] = {}
         self._summary_job_lock = threading.RLock()
         self._current_summary_job_id = ""
-        self.updater = UpdateManager(proxy_provider=self.settings.proxy_config)
+        self._updater = None
         self._scheduler_thread: Optional[threading.Thread] = None
         if start_scheduler:
             self.ensure_scheduler_started()
+
+    @property
+    def reporter(self):
+        rep = getattr(self, "_reporter", None)
+        if rep is None:
+            from core.reporter import ReportGenerator
+            rep = ReportGenerator()
+            self._reporter = rep
+        return rep
+
+    @reporter.setter
+    def reporter(self, value) -> None:
+        self._reporter = value
+
+    @property
+    def updater(self):
+        upd = getattr(self, "_updater", None)
+        if upd is None:
+            from core.updater import UpdateManager
+            upd = UpdateManager(proxy_provider=self.settings.proxy_config)
+            self._updater = upd
+        return upd
+
+    @updater.setter
+    def updater(self, value) -> None:
+        self._updater = value
 
     def ensure_scheduler_started(self) -> None:
         with self._lock:
@@ -1004,6 +1027,7 @@ class GUIStateManager:
             if not self.reader.connected:
                 raise RuntimeError("微信数据库已断开，请重新连接")
             messages = self.reader.read_range(gid, group["name"], start_dt, end_dt)
+            self_names = self._self_names_for_group(gid)
         try:
             engine = getattr(self, "engine", None)
             if engine is not None:
@@ -1021,7 +1045,7 @@ class GUIStateManager:
                 keyword=str(job.get("keyword") or ""),
                 recent_limit=job.get("recent_limit"),
                 redact_pii=bool(job.get("redact_pii", False)),
-                self_names=self._self_names_for_group(gid),
+                self_names=self_names,
                 custom_templates=custom_tpls,
                 chunk_cache=self._chunk_checkpoint_cache,
                 chunk_cache_lock=self._chunk_checkpoint_lock,
@@ -1037,11 +1061,17 @@ class GUIStateManager:
         with self._summary_job_lock:
             live_job = self.summary_jobs.get(job_id)
             if live_job is not None:
+                prev_partial = bool(
+                    ((live_job.get("results") or {}).get(gid) or {})
+                    .get("summary", {})
+                    .get("partial_failures")
+                )
                 live_job.setdefault("results", {})[gid] = entry
                 if isinstance(live_job.get("errors"), dict):
                     live_job["errors"].pop(gid, None)
                 live_job["status"] = "completed"
-                live_job["message"] = "单群重试完成"
+                live_job["stage"] = "completed"
+                live_job["message"] = "断点补全完成" if prev_partial else "单群重试完成"
                 updated_snapshot = copy.deepcopy(live_job)
             else:
                 updated_snapshot = copy.deepcopy(job)
@@ -1743,7 +1773,7 @@ class GUIStateManager:
                 raise ValueError("已有总结任务正在运行，请等待当前任务完成")
             self._prune_summary_jobs()
             self.summary_jobs[job_id] = {
-                "id": job_id, "status": "queued", "progress": 0,
+                "id": job_id, "status": "queued", "stage": "queued", "progress": 0,
                 "message": "任务已创建，准备读取聊天记录", "results": {}, "errors": {},
                 "group_names": resolved_group_names,
                 "provider_id": provider_id,
@@ -1768,6 +1798,7 @@ class GUIStateManager:
                 job = self.summary_jobs[job_id]
                 result_count = len(job.get("results") or {})
                 job["status"] = "cancelled"
+                job["stage"] = "cancelled"
                 job["progress"] = 100
                 job["message"] = (
                     f"总结任务已取消（已完成 {result_count} 个群）"
@@ -1783,6 +1814,7 @@ class GUIStateManager:
                 return
             with self._summary_job_lock:
                 job["status"] = "running"
+                job["stage"] = "reading_db"
             provider_kind = getattr(client, "profile", {}).get("kind")
             if provider_kind in {"siliconflow", "minimax"}:
                 provider_name = "MiniMax" if provider_kind == "minimax" else "硅基流动"
@@ -1810,6 +1842,7 @@ class GUIStateManager:
                             for group_id in group_ids:
                                 job["errors"][group_id] = str(exc)
                             job["status"] = "failed"
+                            job["stage"] = "failed"
                             job["progress"] = 100
                             job["message"] = "AI 平台连接检查失败，尚未读取微信消息"
                             job["finished_at"] = datetime.now().isoformat(timespec="seconds")
@@ -1819,7 +1852,7 @@ class GUIStateManager:
             group_total = len(group_ids)
             group_progress_map: Dict[str, float] = {gid: 0.0 for gid in group_ids}
 
-            def update_overall_progress(gid: str, frac: float, text: str) -> None:
+            def update_overall_progress(gid: str, frac: float, text: str, *, stage: Optional[str] = None) -> None:
                 clamped = max(0.0, min(1.0, float(frac)))
                 with self._summary_job_lock:
                     if job.get("status") == "cancelling":
@@ -1829,6 +1862,8 @@ class GUIStateManager:
                     pct = round(sum(group_progress_map.values()) / max(group_total, 1) * 100)
                     job["progress"] = max(job["progress"], pct)
                     job["message"] = text
+                    if stage:
+                        job["stage"] = stage
 
             def process_one_group(group_number: int, group_id: str) -> None:
                 nonlocal completed_count
@@ -1839,6 +1874,7 @@ class GUIStateManager:
                     group = self._group(group_id)
                     update_overall_progress(
                         group_id, 0.02, f"正在读取【{group['name']}】聊天记录（{group_number}/{group_total} 群）",
+                        stage="reading_db",
                     )
 
                     def read_progress(percent, text):
@@ -1848,6 +1884,7 @@ class GUIStateManager:
                             group_id,
                             max(0.0, min(percent / 100.0, 1.0)) * 0.25,
                             f"【{group['name']}】{text}（{group_number}/{group_total} 群）",
+                            stage="reading_db",
                         )
 
                     with self._db_lock:
@@ -1868,14 +1905,17 @@ class GUIStateManager:
                         return
                     update_overall_progress(
                         group_id, 0.25, f"【{group['name']}】已读取 {len(messages)} 条，准备调用 AI（{group_number}/{group_total} 群）",
+                        stage="summarizing",
                     )
 
                     def progress(call_index, total_calls, text):
                         call_ratio = max(0.0, min(call_index / max(total_calls, 1), 1.0))
+                        next_stage = "merging" if "合并" in str(text or "") else "summarizing"
                         update_overall_progress(
                             group_id,
                             0.25 + call_ratio * 0.70,
                             f"【{group['name']}】{text}（{group_number}/{group_total} 群）",
+                            stage=next_stage,
                         )
 
                     per_group_tpl = effective_template
@@ -1994,6 +2034,7 @@ class GUIStateManager:
                 has_results = bool(job["results"])
                 result_count = len(job["results"])
                 error_count = len(job["errors"])
+                job["stage"] = "exporting" if (automatic and has_results) else ("completed" if has_results else "failed")
                 job["status"] = "completed" if has_results else "failed"
                 job["message"] = "总结完成" if has_results else "总结失败"
                 job["finished_at"] = datetime.now().isoformat(timespec="seconds")
@@ -2036,6 +2077,9 @@ class GUIStateManager:
                         self.save_summary_to_vault(job_id, done_gid)
                     except Exception as exc:
                         LOGGER.warning("定时总结自动归档笔记库失败（已忽略）：%s", exc)
+            if automatic and has_results:
+                with self._summary_job_lock:
+                    job["stage"] = "completed"
 
         def worker():
             try:
@@ -2046,6 +2090,7 @@ class GUIStateManager:
                     job = self.summary_jobs[job_id]
                     job["errors"]["_global"] = str(exc)
                     job["status"] = "failed"
+                    job["stage"] = "failed"
                     job["progress"] = 100
                     job["message"] = "总结任务意外失败"
                     job["finished_at"] = datetime.now().isoformat(timespec="seconds")
@@ -2715,6 +2760,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 mcp_cfg = self._check_mcp_auth(manager, req_id=req_id)
                 if mcp_cfg is None:
                     return
+                from core.mcp_server import handle_mcp_payload
                 rpc_resp = handle_mcp_payload(manager, raw_payload, redact_pii=bool(mcp_cfg.get("redact_pii", True)))
                 if rpc_resp is None:
                     self.send_response(202)
