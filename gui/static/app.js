@@ -185,10 +185,9 @@ function inputTime(value) {
   return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}T${z(d.getHours())}:${z(d.getMinutes())}`;
 }
 
+const _HTML_ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 function escapeHtml(value) {
-  const d = document.createElement("div");
-  d.textContent = value == null ? "" : String(value);
-  return d.innerHTML;
+  return value == null ? "" : String(value).replace(/[&<>"']/g, (ch) => _HTML_ESC[ch]);
 }
 
 async function copyText(text) {
@@ -393,6 +392,7 @@ function renderGroups() {
   if (!filtered.length) {
     box.innerHTML = '<div class="empty-state compact">没有匹配的群聊</div>';
   }
+  const frag = document.createDocumentFragment();
   filtered.forEach((g) => {
     const label = document.createElement("label");
     label.className = "group-option";
@@ -408,8 +408,9 @@ function renderGroups() {
     const count = document.createElement("small");
     count.textContent = `${g.member_count || 0} 人`;
     label.append(cb, name, count);
-    box.appendChild(label);
+    frag.appendChild(label);
   });
+  box.appendChild(frag);
   updateGroupCount();
   refreshGroupSelects();
 }
@@ -657,6 +658,7 @@ function renderLeaderboardRows() {
     return (a.rank || 0) - (b.rank || 0);
   });
   updateSortHeaders();
+  const frag = document.createDocumentFragment();
   filtered.forEach((m) => {
     const rank = Number(m.rank) || 0;
     const ratio = Math.max(0, Math.min(Number(m.ratio) || 0, 100));
@@ -669,8 +671,9 @@ function renderLeaderboardRows() {
     )}</strong>${selfTag}</td><td>${fmt(m.count)}</td><td><div class="ratio-wrap"><span class="ratio-line"><i style="width:${ratio}%"></i></span>${ratio}%</div></td><td>${fmt(
       m.words
     )}</td><td>${escapeHtml(m.first_time || "--")}</td>`;
-    body.appendChild(tr);
+    frag.appendChild(tr);
   });
+  body.appendChild(frag);
   if (!body.children.length) {
     body.innerHTML = `<tr><td colspan="6" class="empty-cell">${
       q && rows.length ? "没有匹配的群员" : "该日期没有文字消息"
@@ -872,7 +875,9 @@ async function fetchModels() {
 
 async function testProvider() {
   const btn = $("btnTestProvider");
+  const original = btn.textContent;
   btn.disabled = true;
+  btn.textContent = "测试中…";
   try {
     const id = await saveProvider(true);
     const data = await api("/api/providers/test", { method: "POST", body: JSON.stringify({ id }) });
@@ -881,6 +886,7 @@ async function testProvider() {
     toast(e.message, "error");
   } finally {
     btn.disabled = false;
+    btn.textContent = original;
   }
 }
 
@@ -906,9 +912,25 @@ async function saveProxy() {
   }
 }
 
+function setSummaryStatusBadge(status, text) {
+  const el = $("summaryStatus");
+  if (!el) return;
+  const clsMap = {
+    queued: "badge-cyan",
+    running: "badge-cyan",
+    cancelling: "badge-cyan",
+    completed: "badge-green",
+    failed: "badge-red",
+    cancelled: "badge-gray",
+  };
+  el.className = `badge ${clsMap[status] || "badge-gray"}`;
+  el.textContent = text;
+}
+
 function setSummaryRunningUI(running) {
   $("btnRunSummary").disabled = running;
   if ($("summaryPanel")) $("summaryPanel").classList.toggle("is-running", running);
+  if ($("jobProgress")) $("jobProgress").classList.toggle("is-active", running);
   const cancelBtn = $("btnCancelSummary");
   if (cancelBtn) {
     cancelBtn.classList.toggle("hidden", !running);
@@ -990,7 +1012,7 @@ function resumeActiveJob(jobId) {
   setSummaryRunningUI(true);
   $("btnRunSummary").textContent = "总结进行中";
   $("jobProgress").classList.remove("hidden");
-  $("summaryStatus").textContent = "正在恢复";
+  setSummaryStatusBadge("running", "正在恢复");
   $("progressText").textContent = "正在恢复总结进度";
   pollJob();
 }
@@ -1027,7 +1049,7 @@ async function runSummary() {
   $("progressText").textContent = "正在创建总结任务";
   $("progressPercent").textContent = "0%";
   $("progressBar").style.width = "0%";
-  $("summaryStatus").textContent = "准备中";
+  setSummaryStatusBadge("queued", "准备中");
   $("summaryResults").innerHTML = '<div class="empty-state whale-empty"><p><strong>小鲸鱼正在潜海提炼</strong> · 正在读取聊天记录并调用 AI 生成结构化总结…</p></div>';
   try {
     const data = await api("/api/summary/run", {
@@ -1040,7 +1062,7 @@ async function runSummary() {
     btn.textContent = "总结进行中";
     pollJob();
   } catch (e) {
-    $("summaryStatus").textContent = "启动失败";
+    setSummaryStatusBadge("failed", "启动失败");
     $("progressText").textContent = e.message;
     setSummaryRunningUI(false);
     btn.textContent = "立即开始总结";
@@ -1092,6 +1114,7 @@ async function viewSummaryHistoryJob(jobId) {
     const job = await api(`/api/summary/job?id=${encodeURIComponent(jobId)}`);
     state.lastJobId = jobId;
     $("jobProgress").classList.remove("hidden");
+    $("jobProgress").classList.toggle("is-active", ["queued", "running", "cancelling"].includes(job.status));
     $("progressText").textContent = job.message || "";
     $("progressPercent").textContent = `${job.progress || 0}%`;
     $("progressBar").style.width = `${job.progress || 0}%`;
@@ -1103,7 +1126,7 @@ async function viewSummaryHistoryJob(jobId) {
       failed: "失败",
       cancelled: "已取消",
     };
-    $("summaryStatus").textContent = labels[job.status] || "处理中";
+    setSummaryStatusBadge(job.status, labels[job.status] || "处理中");
     if (job.status === "cancelled" && !Object.keys(job.results || {}).length) {
       $("summaryResults").innerHTML = '<div class="empty-state"><span>⏹</span><p>总结任务已取消</p></div>';
     } else {
@@ -1135,7 +1158,7 @@ async function pollJob() {
       failed: "失败",
       cancelled: "已取消",
     };
-    $("summaryStatus").textContent = labels[job.status] || "处理中";
+    setSummaryStatusBadge(job.status, labels[job.status] || "处理中");
     if (["completed", "failed", "cancelled"].includes(job.status)) {
       if (job.status === "cancelled" && !Object.keys(job.results || {}).length) {
         $("summaryResults").innerHTML = '<div class="empty-state"><span>⏹</span><p>总结任务已取消</p></div>';
@@ -1159,7 +1182,7 @@ async function pollJob() {
       return;
     }
     state.jobId = "";
-    $("summaryStatus").textContent = "查询失败";
+    setSummaryStatusBadge("failed", "查询失败");
     toast(e.message, "error");
     setSummaryRunningUI(false);
     $("btnRunSummary").textContent = "重新开始总结";

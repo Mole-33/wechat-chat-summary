@@ -646,7 +646,10 @@ def summary_to_html(summary: Dict) -> str:
     ]
     usage = summary.get("usage")
     if isinstance(usage, dict) and int(usage.get("total_tokens") or 0) > 0:
-        meta_parts.append(f"消耗 {int(usage['total_tokens']):,} Tokens")
+        prompt_t = int(usage.get("prompt_tokens") or 0)
+        comp_t = int(usage.get("completion_tokens") or 0)
+        detail = f"（输入 {prompt_t:,} / 输出 {comp_t:,}）" if (prompt_t or comp_t) else ""
+        meta_parts.append(f"消耗 {int(usage['total_tokens']):,} Tokens{detail}")
     elapsed = summary.get("elapsed_seconds")
     if isinstance(elapsed, (int, float)) and elapsed > 0:
         meta_parts.append(f"耗时 {elapsed}s")
@@ -708,7 +711,7 @@ def summary_to_html(summary: Dict) -> str:
   header{{border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:20px}}
   h1{{margin:0;font-size:22px;color:var(--blue)}}
   .meta{{margin:6px 0 0;font-size:12px;color:var(--muted)}}
-  .hero{{padding:14px 18px;background:#f4f7fe;border:1px solid var(--line);border-left:4px solid var(--blue);border-radius:12px;margin:12px 0 22px}}
+  .hero{{padding:14px 18px;background:#f4f7fe;border:1px solid var(--line);border-left:4px solid var(--blue);border-radius:12px;margin:12px 0 22px;white-space:pre-wrap}}
   h2{{margin:20px 0 8px;font-size:15px;color:var(--blue)}}
   ul{{margin:6px 0;padding-left:20px}}
   li{{margin:8px 0}}

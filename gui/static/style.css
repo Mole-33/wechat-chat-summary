@@ -444,9 +444,9 @@ select.form-control{cursor:pointer}
   border-radius:999px;
   background:var(--ds-flow);
   background-size:200% 100%;
-  animation:dsWaveFlow 2s linear infinite;
   transition:width .28s ease;
 }
+.progress-box.is-active .progress-track i{animation:dsWaveFlow 2s linear infinite}
 @keyframes dsWaveFlow{
   0%{background-position:0% 50%}
   100%{background-position:200% 50%}
@@ -481,6 +481,7 @@ select.form-control{cursor:pointer}
   border-left:3.5px solid var(--ds-blue);
   color:var(--text);
   line-height:1.7;
+  white-space:pre-wrap;
 }
 .summary-content h4{
   margin:18px 0 8px;
@@ -755,4 +756,8 @@ select.form-control{cursor:pointer}
   .panel-header .inline-controls .form-control{flex:1 1 140px}
   .action-row .btn{flex:1}
   .settings-dialog{width:calc(100% - 12px)}
+}
+@media(prefers-reduced-motion:reduce){
+  .q-whale-logo,.whale-bob,.hero-q-whale,.hero-q-whale .whale-drop,.hero-q-whale .bubble-a,.hero-q-whale .bubble-b,.hero-q-whale .bubble-c,.progress-box.is-active .progress-track i{animation:none!important}
+  *{scroll-behavior:auto!important;transition-duration:.01ms!important}
 }
