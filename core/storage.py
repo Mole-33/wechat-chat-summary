@@ -4,22 +4,44 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
+import os
+import random
+import shutil
 import sqlite3
+import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from config import DB_PATH
 from core.models import GroupDailySummary, MemberDailyStat
 
 
-SCHEMA_VERSION = 2
+LOGGER = logging.getLogger("wechat_ai_summary")
+SCHEMA_VERSION = 3
 BUSY_TIMEOUT_MS = 5000
+_WRITE_MAX_RETRIES = 4
+
+
+def _is_busy_error(exc: sqlite3.DatabaseError) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def _is_corruption_error(exc: sqlite3.DatabaseError) -> bool:
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in ("malformed", "not a database", "file is encrypted", "corrupt", "disk image")
+    )
 
 
 class StorageManager:
     def __init__(self, db_path: Optional[Path] = None):
         self.db_path = Path(db_path or DB_PATH)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.recovered_from_corruption = False
+        self.corrupt_backup_path: Optional[Path] = None
         self.init_db()
 
     @contextlib.contextmanager
@@ -54,25 +76,93 @@ class StorageManager:
 
     @contextlib.contextmanager
     def _write_transaction(self):
-        """Acquire a write lock upfront with BEGIN IMMEDIATE to avoid WAL upgrade SQLITE_BUSY."""
+        """Acquire a write lock upfront with BEGIN IMMEDIATE and bounded transient busy retries."""
         conn = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
         conn.row_factory = sqlite3.Row
+        began = False
         try:
             conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
             conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("BEGIN IMMEDIATE")
+            for attempt in range(_WRITE_MAX_RETRIES):
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    began = True
+                    break
+                except sqlite3.OperationalError as exc:
+                    if not _is_busy_error(exc) or attempt + 1 >= _WRITE_MAX_RETRIES:
+                        raise
+                    time.sleep(0.05 * (2 ** attempt) * random.uniform(0.8, 1.2))
             yield conn
             conn.execute("COMMIT")
+            began = False
         except Exception:
-            try:
-                conn.execute("ROLLBACK")
-            except sqlite3.DatabaseError:
-                pass
+            if began:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.DatabaseError:
+                    pass
             raise
         finally:
             conn.close()
 
+    def _quarantine_corrupted_db(self) -> Optional[Path]:
+        """Move a malformed SQLite database aside and clear orphan WAL/SHM sidecars for clean rebuild."""
+        backup: Optional[Path] = None
+        stamp = int(time.time())
+        if self.db_path.exists():
+            backup = self.db_path.with_name(f"{self.db_path.name}.corrupt.{stamp}.bak")
+            try:
+                os.replace(self.db_path, backup)
+            except OSError:
+                try:
+                    shutil.copy2(self.db_path, backup)
+                    self.db_path.unlink(missing_ok=True)
+                except OSError:
+                    backup = None
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{self.db_path}{suffix}")
+            try:
+                sidecar.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self.recovered_from_corruption = True
+        self.corrupt_backup_path = backup
+        LOGGER.warning("检测到统计数据库损坏，已自动隔离备份（%s）并重建空库", backup or "无备份")
+        return backup
+
+    def check_integrity(self) -> bool:
+        """Run a lightweight SQLite quick_check; returns False if the database is malformed."""
+        if not self.db_path.exists() or self.db_path.stat().st_size == 0:
+            return True
+        try:
+            with self._get_connection() as conn:
+                row = conn.execute("PRAGMA quick_check(1)").fetchone()
+                return bool(row and str(row[0]).strip().lower() == "ok")
+        except sqlite3.DatabaseError:
+            return False
+
+    def checkpoint_wal(self, mode: str = "PASSIVE") -> bool:
+        """Best-effort WAL checkpoint so shutdown leaves a compact, clean database file."""
+        clean_mode = mode if mode in {"PASSIVE", "FULL", "RESTART", "TRUNCATE"} else "PASSIVE"
+        try:
+            with self._get_connection() as conn:
+                conn.execute(f"PRAGMA wal_checkpoint({clean_mode})")
+            return True
+        except sqlite3.DatabaseError:
+            return False
+
     def init_db(self) -> None:
+        if self.db_path.exists() and self.db_path.stat().st_size > 0 and not self.check_integrity():
+            self._quarantine_corrupted_db()
+        try:
+            self._init_schema()
+        except sqlite3.DatabaseError as exc:
+            if not _is_corruption_error(exc):
+                raise
+            self._quarantine_corrupted_db()
+            self._init_schema()
+
+    def _init_schema(self) -> None:
         with self._get_connection() as conn:
             try:
                 conn.execute("PRAGMA journal_mode = WAL")
@@ -112,12 +202,21 @@ class StorageManager:
                     message_count INTEGER NOT NULL,
                     PRIMARY KEY (group_id, date_str, hour_no)
                 );
+                CREATE TABLE IF NOT EXISTS daily_topic_index (
+                    group_id TEXT NOT NULL,
+                    date_str TEXT NOT NULL,
+                    term TEXT NOT NULL,
+                    hit_count INTEGER NOT NULL,
+                    PRIMARY KEY (group_id, date_str, term)
+                );
                 CREATE TABLE IF NOT EXISTS app_meta (
                     meta_key TEXT PRIMARY KEY,
                     meta_value TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_daily_group_stats_group_date
                     ON daily_group_stats(group_id, date_str DESC);
+                CREATE INDEX IF NOT EXISTS idx_daily_topic_term_date
+                    ON daily_topic_index(term, date_str DESC);
                 """
             )
             columns = {
@@ -252,12 +351,88 @@ class StorageManager:
             hourly_distribution=hourly,
         )
 
+    def replace_daily_topics(
+        self, group_id: str, date_str: str, hot_words: List[Dict[str, Any]],
+    ) -> None:
+        """Persist aggregate hot-word frequency index (zero message bodies) for offline topic recall."""
+        if not group_id or not date_str:
+            return
+        rows = []
+        seen = set()
+        for item in (hot_words or [])[:24]:
+            if not isinstance(item, dict):
+                continue
+            term = str(item.get("word") or item.get("term") or "").strip()[:32]
+            try:
+                cnt = int(item.get("count") or item.get("hit_count") or 0)
+            except (TypeError, ValueError):
+                cnt = 0
+            if not term or cnt <= 0 or term.casefold() in seen:
+                continue
+            seen.add(term.casefold())
+            rows.append((group_id, date_str, term, cnt))
+        with self._write_transaction() as conn:
+            conn.execute(
+                "DELETE FROM daily_topic_index WHERE group_id=? AND date_str=?",
+                (group_id, date_str),
+            )
+            if rows:
+                conn.executemany(
+                    "INSERT INTO daily_topic_index(group_id, date_str, term, hit_count) VALUES(?,?,?,?)",
+                    rows,
+                )
+
+    def search_topic_history(
+        self, query: str = "", *, group_id: str = "", limit: int = 30,
+    ) -> List[Dict[str, Any]]:
+        """Query cached aggregate hot-word history by topic/group without touching message bodies."""
+        clean_q = str(query or "").strip()
+        cap = max(1, min(int(limit or 30), 100))
+        clauses: List[str] = []
+        params: List[Any] = []
+        if clean_q:
+            escaped = clean_q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            clauses.append("t.term LIKE ? ESCAPE '\\'")
+            params.append(f"%{escaped}%")
+        if group_id:
+            clauses.append("t.group_id = ?")
+            params.append(str(group_id).strip())
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = f"""
+            SELECT t.group_id,
+                   COALESCE(g.group_name, t.group_id) AS group_name,
+                   t.date_str,
+                   t.term,
+                   t.hit_count,
+                   COALESCE(g.total_messages, 0) AS total_messages
+            FROM daily_topic_index t
+            LEFT JOIN daily_group_stats g
+              ON g.group_id = t.group_id AND g.date_str = t.date_str
+            {where_sql}
+            ORDER BY t.date_str DESC, t.hit_count DESC
+            LIMIT ?
+        """
+        params.append(cap)
+        with self._read_snapshot() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        return [
+            {
+                "group_id": str(r["group_id"]),
+                "group_name": str(r["group_name"]),
+                "date": str(r["date_str"]),
+                "term": str(r["term"]),
+                "hit_count": int(r["hit_count"] or 0),
+                "total_messages": int(r["total_messages"] or 0),
+            }
+            for r in rows
+        ]
+
     def get_group_trend(self, group_id: str, days: int = 14) -> List[Dict]:
         """Return recent cached daily aggregate counts for multi-day trend display."""
         if not group_id:
             return []
         cap = max(1, min(int(days or 14), 60))
-        with self._get_connection() as conn:
+        with self._read_snapshot() as conn:
             rows = conn.execute(
                 """SELECT date_str, total_messages, total_members, total_words
                 FROM daily_group_stats
@@ -364,7 +539,7 @@ class StorageManager:
 
     def get_all_groups(self) -> List[Dict[str, str]]:
         """Return one entry per group_id using the most recent group_name."""
-        with self._get_connection() as conn:
+        with self._read_snapshot() as conn:
             rows = conn.execute(
                 """SELECT group_id, group_name, date_str AS last_date
                 FROM (
@@ -381,7 +556,7 @@ class StorageManager:
         return [dict(row) for row in rows]
 
     def get_available_dates(self, group_id: str) -> List[str]:
-        with self._get_connection() as conn:
+        with self._read_snapshot() as conn:
             rows = conn.execute(
                 "SELECT date_str FROM daily_group_stats WHERE group_id=? ORDER BY date_str DESC",
                 (group_id,),
@@ -398,7 +573,7 @@ class StorageManager:
             )
 
     def get_meta(self, key: str, default=None):
-        with self._get_connection() as conn:
+        with self._read_snapshot() as conn:
             row = conn.execute("SELECT meta_value FROM app_meta WHERE meta_key=?", (key,)).fetchone()
         if not row:
             return default

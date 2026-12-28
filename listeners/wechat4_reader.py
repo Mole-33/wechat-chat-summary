@@ -31,6 +31,7 @@ from vendor.wechat4_db import (
 LOGGER = logging.getLogger("wechat_ai_summary")
 LARGE_DB_THRESHOLD_BYTES = 64 * 1024 * 1024
 PROCESS_CHECK_TTL_SECONDS = 2.5
+_MAX_MESSAGE_CHARS = 32_768
 _RICH_TEXT_TYPE_MAP = {
     "文本": "text",
     "引用回复": "quote",
@@ -89,6 +90,28 @@ class _StampInfo:
             )
         except ValueError:
             return None
+
+
+def _safe_int(raw_value: object, default: int = 0) -> int:
+    try:
+        return int(raw_value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _sanitize_message_content(raw_value: object) -> str:
+    """Decode bytes/str safely, strip NUL bytes, and bound abnormally huge single-message blobs."""
+    if raw_value is None:
+        return ""
+    if isinstance(raw_value, (bytes, bytearray)):
+        text = bytes(raw_value).decode("utf-8", errors="replace")
+    else:
+        text = str(raw_value)
+    if "\x00" in text:
+        text = text.replace("\x00", "")
+    if len(text) > _MAX_MESSAGE_CHARS:
+        text = text[: _MAX_MESSAGE_CHARS - 20].rstrip() + "…（单条过长已截断）"
+    return text
 
 
 def _safe_timestamp(raw_value: object) -> datetime:
@@ -923,13 +946,14 @@ class WeChat4Reader:
         elif "\x00" in sender or "  " in sender:
             sender = self._clean_name(sender) or "未知成员"
         raw_type = str(row.get("type") or "other")
+        msg_id = _safe_int(row.get("sort_seq"), 0) or _safe_int(row.get("local_id"), 0)
         return ChatMessage(
-            id=int(row.get("sort_seq") or row.get("local_id") or 0),
+            id=msg_id,
             timestamp=_safe_timestamp(row.get("create_time")),
             group_name=group_name,
             sender_nickname=sender,
             sender_id=sender_id,
-            content=str(row.get("content") or ""),
+            content=_sanitize_message_content(row.get("content")),
             msg_type=_RICH_TEXT_TYPE_MAP.get(raw_type, raw_type),
         )
 

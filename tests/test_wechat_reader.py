@@ -1518,6 +1518,33 @@ class RangeQueryTests(unittest.TestCase):
         })
         self.assertEqual(dm_msg.sender_nickname, "老朋友A")
 
+    def test_convert_hardens_malformed_ids_bytes_nulls_and_oversized_messages(self):
+        class MinimalDB:
+            wxid = "wxid_self"
+            def get_group_members(self, _g):
+                return []
+            def get_nickname(self, _u):
+                return ""
+            def get_self_info(self):
+                return {"username": "wxid_self", "nick_name": "我"}
+
+        reader = WeChat4Reader()
+        reader.db = MinimalDB()
+        huge_bytes = ("超长日志内容\x00" * 10000).encode("utf-8")
+        msg = reader._convert("room@chatroom", "研发群", {
+            "local_id": "bad-id",
+            "sort_seq": "corrupt-seq",
+            "type": "文本",
+            "sender_id": 0,
+            "sender_username": "wxid_u1",
+            "create_time": "invalid-ts",
+            "content": huge_bytes,
+        })
+        self.assertEqual(msg.id, 0)
+        self.assertNotIn("\x00", msg.content)
+        self.assertLessEqual(len(msg.content), 32_768)
+        self.assertTrue(msg.content.endswith("…（单条过长已截断）"))
+
 
 if __name__ == "__main__":
     unittest.main()

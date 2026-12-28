@@ -1297,6 +1297,8 @@ class GUIStateManager:
                     ]
                     hot_words = extract_hot_words(valid_msgs, top_n=12)
                     interactions = extract_interactions(valid_msgs, top_n=8)
+                    if hot_words and hasattr(self.storage, "replace_daily_topics"):
+                        self.storage.replace_daily_topics(group_id, day, hot_words)
                 finally:
                     messages.clear()
         if summary is None:
@@ -2030,6 +2032,9 @@ class GUIStateManager:
             self.summary_jobs.clear()
             self._current_summary_job_id = ""
         self.disconnect()
+        storage = getattr(self, "storage", None)
+        if storage is not None and callable(getattr(storage, "checkpoint_wal", None)):
+            storage.checkpoint_wal("PASSIVE")
         with self._lock:
             self.live_messages.clear()
             self.live_version = getattr(self, "live_version", 0) + 1

@@ -979,6 +979,65 @@ class TestStatsAndPrivacy(unittest.TestCase):
         )
         self.assertEqual(out["model"], "deepseek-chat")
 
+    def test_storage_corrupt_db_self_healing_topic_index_and_log_redaction(self):
+        import logging
+        import gui_app
+
+        # 1. Corrupt SQLite DB file is automatically quarantined and rebuilt cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_db = Path(tmp) / "corrupt.db"
+            bad_db.write_bytes(b"THIS IS NOT A VALID SQLITE DATABASE FILE" * 64)
+            wal_sidecar = Path(f"{bad_db}-wal")
+            wal_sidecar.write_bytes(b"stale-wal")
+
+            rebuilt = StorageManager(bad_db)
+            self.assertTrue(rebuilt.recovered_from_corruption)
+            self.assertIsNotNone(rebuilt.corrupt_backup_path)
+            self.assertTrue(rebuilt.corrupt_backup_path.exists())
+            self.assertFalse(wal_sidecar.exists())
+            self.assertTrue(rebuilt.check_integrity())
+
+            # 2. Aggregate topic index stores zero message bodies and supports offline topic recall.
+            summary = self.engine.compute_daily_summary(self.messages(), "研发群", "2026-09-17")
+            rebuilt.replace_daily_summary("g1@chatroom", summary)
+            rebuilt.replace_daily_topics("g1@chatroom", "2026-09-17", [
+                {"word": "发版", "count": 9},
+                {"word": "压测", "count": 4},
+            ])
+            hits = rebuilt.search_topic_history("发版")
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["group_name"], "研发群")
+            self.assertEqual(hits[0]["hit_count"], 9)
+            self.assertTrue(rebuilt.checkpoint_wal("PASSIVE"))
+
+            conn = sqlite3.connect(bad_db)
+            try:
+                schema = " ".join(row[0] for row in conn.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL"))
+                self.assertNotIn("content", schema.lower())
+                self.assertNotIn("message_body", schema.lower())
+            finally:
+                conn.close()
+
+        # 3. Log secret redacting filter scrubs API keys, Bearer/query tokens, and proxy passwords.
+        flt = gui_app._SecretRedactingFilter()
+        rec = logging.LogRecord(
+            name="wechat_ai_summary",
+            level=logging.WARNING,
+            pathname=__file__,
+            lineno=1,
+            msg="auth failed key=sk-proj-1234567890abcdef token=abc123456 Bearer supersecret999 http://bob:p4ssw0rd@127.0.0.1:7890/?key=xyz999",
+            args=(),
+            exc_info=None,
+        )
+        self.assertTrue(flt.filter(rec))
+        rendered = rec.getMessage()
+        self.assertNotIn("sk-proj-1234567890abcdef", rendered)
+        self.assertNotIn("supersecret999", rendered)
+        self.assertNotIn("p4ssw0rd", rendered)
+        self.assertNotIn("xyz999", rendered)
+        self.assertIn("[REDACTED_KEY]", rendered)
+        self.assertIn("[REDACTED_TOKEN]", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()
