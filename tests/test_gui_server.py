@@ -600,6 +600,8 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.manager.monitor_retry_after = {}
         self.manager.monitor_error = ""
         self.manager.is_monitoring = False
+        self.manager._stop_monitor = threading.Event()
+        self.manager._monitor_thread = None
         self.manager.should_exit = False
         self.manager.startup_state = "idle"
         self.manager.startup_message = ""
@@ -1315,7 +1317,7 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
                 }
 
         self.manager._client = lambda _pid, require_model=False: StubClient()
-        with patch("gui.server.threading.Thread") as thread_cls, patch("gui.server.notify"):
+        with patch("gui.server.threading.Thread") as thread_cls:
             job_id = self.manager.start_summary_job(
                 ["g1@chatroom", "g2@chatroom"],
                 datetime(2026, 9, 17, 9, 0),
@@ -1323,10 +1325,12 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
                 "p1",
                 template_id="auto",
             )
-            thread_cls.call_args.kwargs["target"]()
+            worker_fn = thread_cls.call_args.kwargs["target"]
+        with patch("gui.server.notify"):
+            worker_fn()
 
-        self.assertIn("技术研发", seen_sys_prompts[0])
-        self.assertIn("工作协作", seen_sys_prompts[1])
+        self.assertTrue(any("技术研发" in p for p in seen_sys_prompts))
+        self.assertTrue(any("工作协作" in p for p in seen_sys_prompts))
         self.assertEqual(self.manager.summary_jobs[job_id]["results"]["g1@chatroom"]["summary"]["template_id"], "tech")
         self.assertEqual(self.manager.summary_jobs[job_id]["results"]["g2@chatroom"]["summary"]["template_id"], "work")
 

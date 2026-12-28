@@ -792,7 +792,9 @@ class GUIStateManager:
 
     def stop_monitoring(self) -> Dict[str, Any]:
         with self._lock:
-            self._stop_monitor.set()
+            stop_ev = getattr(self, "_stop_monitor", None)
+            if stop_ev is not None:
+                stop_ev.set()
             self.is_monitoring = False
         return {"success": True, "message": "实时读取已停止"}
 
@@ -1838,8 +1840,8 @@ class GUIStateManager:
                 key_digest = hashlib.sha256(str(getattr(client, "api_key", "") or "").encode("utf-8")).hexdigest()[:12]
                 preflight_key = f"{provider_id}:{provider_kind}:{getattr(client, 'profile', {}).get('base_url', '')}:{key_digest}"
                 with self._summary_job_lock:
-                    last_ok_ts = float(self._preflight_ok_cache.get(preflight_key, 0.0))
-                need_preflight = (time.monotonic() - last_ok_ts) > 600.0
+                    last_ok_ts = self._preflight_ok_cache.get(preflight_key)
+                need_preflight = (last_ok_ts is None) or ((time.monotonic() - float(last_ok_ts)) > 600.0)
                 if need_preflight:
                     with self._summary_job_lock:
                         job["progress"] = 1
