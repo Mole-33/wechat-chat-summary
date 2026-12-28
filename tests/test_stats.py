@@ -1065,7 +1065,7 @@ class TestStatsAndPrivacy(unittest.TestCase):
                     "usage": {"total_tokens": 50},
                 }
 
-        # Run 1 fails on chunk 2, but chunk 1 is preserved in checkpoint_cache!
+        # Run 1 fails on chunk 2 (strict mode), preserving chunk 1 in checkpoint_cache!
         with self.assertRaisesRegex(RuntimeError, "模拟第 2 段"):
             summarize_messages(
                 FlakyThenOkClient(fail_second=True),
@@ -1076,6 +1076,7 @@ class TestStatsAndPrivacy(unittest.TestCase):
                 chunk_token_limit=1000,
                 max_workers=1,
                 chunk_cache=checkpoint_cache,
+                tolerate_partial_failures=False,
             )
         self.assertEqual(len(checkpoint_cache), 1)
 
@@ -1240,6 +1241,73 @@ class TestStatsAndPrivacy(unittest.TestCase):
             out_xlsx = ReportGenerator(root).export_to_excel(summary, many_msgs, output_path=root / "fast.xlsx")
             self.assertTrue(out_xlsx.exists())
             self.assertGreater(out_xlsx.stat().st_size, 1000)
+
+    def test_v19_partial_chunk_graceful_degradation_and_midflight_cancel_stops_tokens(self):
+        import json
+        import threading
+        from core.summarizer import SummaryCancelledError
+
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 9, i % 60), "研发群", "张三", f"第 {i} 段讨论记录 " * 60, sender_id="u1")
+            for i in range(1, 10)
+        ]
+
+        # 1. Single persistent chunk failure on >=3 chunks degrades gracefully instead of failing the whole group.
+        class OneBadChunkClient:
+            profile = {"model": "deepseek-chat"}
+
+            def chat(self, _s, user):
+                if "第 2/" in user:
+                    raise RuntimeError("第 2 段内容触发上游临时错误")
+                return {
+                    "content": json.dumps({"core_summary": "成功分段整理完毕", "topics": []}, ensure_ascii=False),
+                    "usage": {"total_tokens": 20},
+                }
+
+        cache = {}
+        degraded = summarize_messages(
+            OneBadChunkClient(),
+            "研发群",
+            datetime(2026, 9, 17, 9, 0),
+            datetime(2026, 9, 17, 10, 0),
+            msgs,
+            chunk_token_limit=1000,
+            max_workers=2,
+            chunk_cache=cache,
+            tolerate_partial_failures=True,
+        )
+        self.assertEqual(len(degraded.get("partial_failures") or []), 1)
+        self.assertEqual(degraded["partial_failures"][0]["chunk"], 2)
+        self.assertIn("已降级跳过", degraded["core_summary"])
+        self.assertGreaterEqual(len(cache), degraded["chunk_count"] - 1)
+
+        # 2. Mid-flight cancel stops subsequent chunks immediately without wasting Tokens.
+        cancel_ev = threading.Event()
+        calls_seen = {"n": 0}
+
+        class CancelAfterFirstClient:
+            profile = {"model": "deepseek-chat"}
+
+            def chat(self, _s, _u):
+                calls_seen["n"] += 1
+                cancel_ev.set()
+                return {
+                    "content": json.dumps({"core_summary": "第一段", "topics": []}, ensure_ascii=False),
+                    "usage": {"total_tokens": 10},
+                }
+
+        with self.assertRaises(SummaryCancelledError):
+            summarize_messages(
+                CancelAfterFirstClient(),
+                "研发群",
+                datetime(2026, 9, 17, 9, 0),
+                datetime(2026, 9, 17, 10, 0),
+                msgs,
+                chunk_token_limit=1000,
+                max_workers=1,
+                cancel_event=cancel_ev,
+            )
+        self.assertEqual(calls_seen["n"], 1)
 
 
 if __name__ == "__main__":

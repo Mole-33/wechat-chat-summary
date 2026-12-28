@@ -9,6 +9,7 @@ import os
 import random
 import shutil
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -40,6 +41,7 @@ class StorageManager:
     def __init__(self, db_path: Optional[Path] = None):
         self.db_path = Path(db_path or DB_PATH)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._write_lock = threading.RLock()
         self.recovered_from_corruption = False
         self.corrupt_backup_path: Optional[Path] = None
         self.init_db()
@@ -76,34 +78,35 @@ class StorageManager:
 
     @contextlib.contextmanager
     def _write_transaction(self):
-        """Acquire a write lock upfront with BEGIN IMMEDIATE and bounded transient busy retries."""
-        conn = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        began = False
-        try:
-            conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
-            conn.execute("PRAGMA foreign_keys = ON")
-            for attempt in range(_WRITE_MAX_RETRIES):
-                try:
-                    conn.execute("BEGIN IMMEDIATE")
-                    began = True
-                    break
-                except sqlite3.OperationalError as exc:
-                    if not _is_busy_error(exc) or attempt + 1 >= _WRITE_MAX_RETRIES:
-                        raise
-                    time.sleep(0.05 * (2 ** attempt) * random.uniform(0.8, 1.2))
-            yield conn
-            conn.execute("COMMIT")
+        """Serialize intra-process writes with RLock + BEGIN IMMEDIATE + transient busy retry."""
+        with self._write_lock:
+            conn = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
+            conn.row_factory = sqlite3.Row
             began = False
-        except Exception:
-            if began:
-                try:
-                    conn.execute("ROLLBACK")
-                except sqlite3.DatabaseError:
-                    pass
-            raise
-        finally:
-            conn.close()
+            try:
+                conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+                conn.execute("PRAGMA foreign_keys = ON")
+                for attempt in range(_WRITE_MAX_RETRIES):
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        began = True
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if not _is_busy_error(exc) or attempt + 1 >= _WRITE_MAX_RETRIES:
+                            raise
+                        time.sleep(0.05 * (2 ** attempt) * random.uniform(0.8, 1.2))
+                yield conn
+                conn.execute("COMMIT")
+                began = False
+            except Exception:
+                if began:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except sqlite3.DatabaseError:
+                        pass
+                raise
+            finally:
+                conn.close()
 
     def _quarantine_corrupted_db(self) -> Optional[Path]:
         """Move a malformed SQLite database aside and clear orphan WAL/SHM sidecars for clean rebuild."""

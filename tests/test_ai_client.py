@@ -539,6 +539,49 @@ class TestCompatibleAIClient(unittest.TestCase):
         self.assertIn("temperature", seen_bodies[1])
         self.assertNotIn("temperature", seen_bodies[2])
 
+    def test_adaptive_concurrency_gate_aimd_backoff_recovery_and_cancel(self):
+        import threading
+        from core.ai_client import APIClientCancelledError, _AdaptiveConcurrencyGate
+
+        gate = _AdaptiveConcurrencyGate(max_limit=6)
+        self.assertEqual(gate.snapshot()["current_limit"], 6)
+
+        # HTTP 429 halves concurrency (6 -> 3 -> 1) and enforces cooldown.
+        self.assertEqual(gate.on_rate_limited(0.5), 3)
+        self.assertEqual(gate.on_rate_limited(0.5), 1)
+        self.assertEqual(gate.snapshot()["rate_limit_hits"], 2)
+
+        # Waiting worker wakes immediately on cancel_event instead of blocking through cooldown.
+        ev = threading.Event()
+        ev.set()
+        with self.assertRaises(APIClientCancelledError):
+            gate.acquire(cancel_event=ev)
+
+        # 3 consecutive successes additively restore concurrency (1 -> 2).
+        gate.on_success()
+        gate.on_success()
+        self.assertEqual(gate.snapshot()["current_limit"], 1)
+        gate.on_success()
+        self.assertEqual(gate.snapshot()["current_limit"], 2)
+
+        # CompatibleAIClient retries HTTP 429 with Retry-After and throttles its gate.
+        client = CompatibleAIClient({
+            "kind": "openai", "base_url": "https://api.example/v1", "api_key": "sk-test", "model": "gpt-4o",
+        })
+        hdrs = Message()
+        hdrs["Retry-After"] = "0.2"
+        err_429 = urllib.error.HTTPError("https://api.example/v1/chat/completions", 429, "Too Many Requests", hdrs, None)
+        with patch.object(
+            client.opener,
+            "open",
+            side_effect=[err_429, _Response({"choices": [{"message": {"content": "ok"}}], "usage": {"total_tokens": 5}})],
+        ), patch("core.ai_client.time.sleep"):
+            client._concurrency_gate._cooldown_until = 0.0
+            res = client.chat("sys", "usr")
+        self.assertEqual(res["content"], "ok")
+        self.assertEqual(client._concurrency_gate.snapshot()["rate_limit_hits"], 1)
+        self.assertLess(client._concurrency_gate.snapshot()["current_limit"], client._concurrency_gate.max_limit)
+
 
 if __name__ == "__main__":
     unittest.main()

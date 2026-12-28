@@ -2204,6 +2204,76 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertEqual(meta.get("schedule_retry_day"), "2026-09-17")
         self.assertEqual(meta.get("schedule_last_fired_day"), "")
 
+    def test_v19_multigroup_cancel_stops_queued_groups_and_preflight_invalidates_on_key_change(self):
+        from core.models import ChatMessage
+
+        # 1. Preflight cache key incorporates api_key digest so changing API key forces fresh preflight.
+        preflight_calls = {"n": 0}
+
+        class KeyAwareClient:
+            def __init__(self, key):
+                self.api_key = key
+                self.profile = {"kind": "siliconflow", "base_url": "https://api.siliconflow.cn/v1", "model": "Qwen/Test"}
+
+            def list_models(self):
+                preflight_calls["n"] += 1
+                return ["Qwen/Test"]
+
+            def chat(self, _s, _u):
+                return {"content": json.dumps({"core_summary": "ok"}, ensure_ascii=False), "usage": {"total_tokens": 5}}
+
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "群1", "member_count": 3}
+        self.manager.groups["g2@chatroom"] = {"id": "g2@chatroom", "name": "群2", "member_count": 3}
+        self.manager.groups["g3@chatroom"] = {"id": "g3@chatroom", "name": "群3", "member_count": 3}
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda gid, gname, _s, _e, progress=None: [
+                ChatMessage(datetime(2026, 9, 17, 10, 0), gname, "张三", f"{gname} 消息", sender_id="u1")
+            ],
+            self_display_names=lambda _gid: [],
+        )
+        for key_val in ("sk-key-one", "sk-key-two"):
+            with patch.object(self.manager, "_client", return_value=KeyAwareClient(key_val)):
+                jid = self.manager.start_summary_job(
+                    ["g1@chatroom"], datetime(2026, 9, 17, 0, 0), datetime(2026, 9, 17, 23, 59), "p1", force_refresh=True,
+                )
+                for _ in range(80):
+                    j = self.manager.get_summary_job(jid)
+                    if j and j.get("status") in {"completed", "failed"}:
+                        break
+                    time.sleep(0.02)
+        self.assertEqual(preflight_calls["n"], 2)
+
+        # 2. Cancelling a multi-group job mid-flight cancels unstarted queued groups cleanly.
+        started_groups = []
+        cancel_triggered = threading.Event()
+
+        class SlowCancelClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat"}
+
+            def chat(self, _s, user):
+                started_groups.append(user[:20])
+                cancel_triggered.wait(timeout=1.5)
+                return {"content": json.dumps({"core_summary": "done"}, ensure_ascii=False), "usage": {"total_tokens": 5}}
+
+        with patch.object(self.manager, "_client", return_value=SlowCancelClient()):
+            jid_c = self.manager.start_summary_job(
+                ["g1@chatroom", "g2@chatroom", "g3@chatroom"],
+                datetime(2026, 9, 17, 0, 0),
+                datetime(2026, 9, 17, 23, 59),
+                "p1",
+                force_refresh=True,
+            )
+            time.sleep(0.08)
+            self.manager.cancel_summary_job(jid_c)
+            cancel_triggered.set()
+            for _ in range(80):
+                jc = self.manager.get_summary_job(jid_c)
+                if jc and jc.get("status") in {"cancelled", "completed", "failed"}:
+                    break
+                time.sleep(0.02)
+        self.assertEqual(jc["status"], "cancelled")
+
 
 if __name__ == "__main__":
     unittest.main()

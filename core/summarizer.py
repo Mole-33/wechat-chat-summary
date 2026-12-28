@@ -709,22 +709,30 @@ def _run_parallel_indexed(
     items: List[Any],
     max_workers: int,
     cancel_event: Optional[threading.Event],
-) -> List[Dict]:
-    """Run indexed worker tasks concurrently with responsive cancel and sibling abort."""
+    *,
+    tolerate_partial_failures: bool = False,
+    max_failed_chunks: int = 0,
+) -> Tuple[List[Dict], List[Dict[str, Any]]]:
+    """Run indexed worker tasks concurrently with responsive cancel and optional partial-chunk tolerance."""
     results: List[Optional[Dict]] = [None] * len(items)
+    failures: List[Dict[str, Any]] = []
+    first_error: Optional[BaseException] = None
     worker_cancel = threading.Event()
     if cancel_event is not None and cancel_event.is_set():
         worker_cancel.set()
         raise SummaryCancelledError("总结任务已取消")
 
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
-    pending = {executor.submit(fn, item, worker_cancel) for item in items}
+    future_to_idx: Dict[concurrent.futures.Future, int] = {
+        executor.submit(fn, item, worker_cancel): idx for idx, item in enumerate(items, 1)
+    }
+    pending = set(future_to_idx.keys())
     try:
         while pending:
             if cancel_event is not None and cancel_event.is_set():
                 worker_cancel.set()
                 raise SummaryCancelledError("总结任务已取消")
-            wait_timeout = 0.2 if cancel_event is not None else None
+            wait_timeout = 0.15 if cancel_event is not None else None
             done, pending = concurrent.futures.wait(
                 pending,
                 timeout=wait_timeout,
@@ -734,15 +742,35 @@ def _run_parallel_indexed(
                 if cancel_event is not None and cancel_event.is_set():
                     worker_cancel.set()
                     raise SummaryCancelledError("总结任务已取消")
-                slot, value = future.result()
-                results[slot] = value
+                chunk_no = future_to_idx.get(future, 0)
+                try:
+                    slot, value = future.result()
+                    results[slot] = value
+                except SummaryCancelledError:
+                    worker_cancel.set()
+                    raise
+                except Exception as exc:
+                    if not tolerate_partial_failures:
+                        worker_cancel.set()
+                        raise
+                    failures.append({"chunk": chunk_no, "error": str(exc)[:200]})
+                    if first_error is None:
+                        first_error = exc
+                    if len(failures) > max_failed_chunks:
+                        worker_cancel.set()
+                        raise first_error
     except BaseException:
         worker_cancel.set()
+        for f in pending:
+            f.cancel()
         executor.shutdown(wait=False, cancel_futures=True)
         raise
     else:
         executor.shutdown(wait=True)
-    return [item for item in results if item is not None]
+    succeeded = [item for item in results if item is not None]
+    if not succeeded and first_error is not None:
+        raise first_error
+    return succeeded, failures
 
 
 def _extract_direct_self_mentions(
@@ -1098,6 +1126,7 @@ def summarize_messages(
     custom_templates: Optional[Iterable[Dict[str, Any]]] = None,
     chunk_cache: Optional[Dict[str, Dict]] = None,
     chunk_cache_lock: Optional[threading.Lock] = None,
+    tolerate_partial_failures: bool = True,
 ) -> Dict:
     non_empty = [m for m in (messages or []) if (m.content or "").replace("\x00", "").strip()]
     clean_keyword = str(keyword or "").replace("\x00", "").strip()
@@ -1227,19 +1256,56 @@ def summarize_messages(
             emit_progress(completed_calls, total_calls, f"已完成第 {index}/{total_chunks} 段")
         return index - 1, parsed
 
+    partial_failures: List[Dict[str, Any]] = []
+    allow_partial = bool(tolerate_partial_failures) and total_chunks >= 3
+    max_allowed_chunk_failures = max(1, total_chunks // 4) if allow_partial else 0
+
+    def summarize_chunk_with_local_retry(
+        index: int, chunk: str, active_cancel: Optional[threading.Event] = None,
+    ) -> Tuple[int, Dict]:
+        try:
+            return summarize_chunk(index, chunk, active_cancel)
+        except SummaryCancelledError:
+            raise
+        except Exception:
+            if not allow_partial:
+                raise
+            if active_cancel is not None and active_cancel.is_set():
+                raise SummaryCancelledError("总结任务已取消")
+            if cancel_event is not None and cancel_event.is_set():
+                raise SummaryCancelledError("总结任务已取消")
+            return summarize_chunk(index, chunk, active_cancel)
+
     if total_chunks == 1 or workers == 1:
         partials: List[Optional[Dict]] = [None] * total_chunks
+        first_err: Optional[Exception] = None
         for index, chunk in enumerate(chunks, 1):
-            slot, parsed = summarize_chunk(index, chunk, cancel_event)
-            partials[slot] = parsed
+            check_cancelled()
+            try:
+                slot, parsed = summarize_chunk_with_local_retry(index, chunk, cancel_event)
+                partials[slot] = parsed
+            except SummaryCancelledError:
+                raise
+            except Exception as exc:
+                if not allow_partial:
+                    raise
+                partial_failures.append({"chunk": index, "error": str(exc)[:200]})
+                if first_err is None:
+                    first_err = exc
+                if len(partial_failures) > max_allowed_chunk_failures:
+                    raise first_err
         current_level: List[Dict] = [item for item in partials if item is not None]
+        if not current_level and first_err is not None:
+            raise first_err
     else:
         pool_size = min(workers, total_chunks)
-        current_level = _run_parallel_indexed(
-            lambda item, ev: summarize_chunk(item[0], item[1], ev),
+        current_level, partial_failures = _run_parallel_indexed(
+            lambda item, ev: summarize_chunk_with_local_retry(item[0], item[1], ev),
             list(enumerate(chunks, 1)),
             pool_size,
             cancel_event,
+            tolerate_partial_failures=allow_partial,
+            max_failed_chunks=max_allowed_chunk_failures,
         )
 
     # Hierarchical reduce: keep every merge payload within effective_merge_limit.
@@ -1302,7 +1368,7 @@ def summarize_messages(
             current_level = [item for item in next_level if item is not None]
         else:
             pool_size = min(workers, mergeable_count)
-            current_level = _run_parallel_indexed(
+            current_level, _ = _run_parallel_indexed(
                 lambda item, ev: merge_batch(item[0], item[1], ev),
                 list(enumerate(batches)),
                 pool_size,
@@ -1348,6 +1414,18 @@ def summarize_messages(
         result["model"] = model_name
     if reused_chunks > 0:
         result["reused_chunks"] = reused_chunks
+    if partial_failures:
+        result["partial_failures"] = sorted(partial_failures, key=lambda x: x.get("chunk", 0))
+        note = (
+            f"⚠️ 注：共 {total_chunks} 段中有 {len(partial_failures)} 段因接口异常已降级跳过"
+            "（已保留其余分段缓存），以下基于成功分段整理。\n"
+        )
+        result["core_summary"] = note + str(result.get("core_summary") or "")
+    gate = getattr(client, "_concurrency_gate", None)
+    if gate is not None and callable(getattr(gate, "snapshot", None)):
+        snap = gate.snapshot()
+        if int(snap.get("rate_limit_hits") or 0) > 0:
+            result["rate_limit_hits"] = int(snap["rate_limit_hits"])
     if clean_keyword:
         result["keyword"] = clean_keyword
     if redact_pii:

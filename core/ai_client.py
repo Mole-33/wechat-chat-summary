@@ -29,9 +29,11 @@ class APIClientCancelledError(APIClientError):
 
 
 TRANSIENT_HTTP_CODES = {429, 502, 503, 504}
+RATE_LIMIT_HTTP_CODES = {429, 503}
 REDIRECT_HTTP_CODES = {301, 302, 303, 307, 308}
 MAX_RETRY_AFTER_SECONDS = 30.0
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+DEFAULT_CLIENT_MAX_INFLIGHT = 6
 _REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5", "deepseek-reasoner")
 _TRANSIENT_STREAM_ERRORS = (
     http.client.RemoteDisconnected,
@@ -184,6 +186,69 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
+class _AdaptiveConcurrencyGate:
+    """Thread-safe AIMD concurrency & global cooldown controller preventing 429/503 avalanches."""
+
+    def __init__(self, max_limit: int = DEFAULT_CLIENT_MAX_INFLIGHT):
+        self.max_limit = max(1, min(int(max_limit or DEFAULT_CLIENT_MAX_INFLIGHT), 12))
+        self.current_limit = self.max_limit
+        self._inflight = 0
+        self._cooldown_until = 0.0
+        self._consecutive_ok = 0
+        self.rate_limit_hits = 0
+        self._cond = threading.Condition(threading.Lock())
+
+    def acquire(self, cancel_event: Optional[threading.Event] = None) -> None:
+        with self._cond:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise APIClientCancelledError("请求已取消")
+                now = time.monotonic()
+                cooldown_left = self._cooldown_until - now
+                if cooldown_left > 0:
+                    wait_sec = min(cooldown_left, 0.2 if cancel_event is not None else cooldown_left)
+                    self._cond.wait(timeout=wait_sec)
+                    continue
+                if self._inflight < self.current_limit:
+                    self._inflight += 1
+                    return
+                self._cond.wait(timeout=0.2 if cancel_event is not None else 1.0)
+
+    def release(self) -> None:
+        with self._cond:
+            self._inflight = max(0, self._inflight - 1)
+            self._cond.notify_all()
+
+    def on_rate_limited(self, cooldown_seconds: float) -> int:
+        """Multiplicatively halve concurrency and set a shared cooldown window."""
+        clamped = max(0.2, min(float(cooldown_seconds or 1.0), MAX_RETRY_AFTER_SECONDS))
+        with self._cond:
+            self.rate_limit_hits += 1
+            self._consecutive_ok = 0
+            self.current_limit = max(1, self.current_limit // 2)
+            self._cooldown_until = max(self._cooldown_until, time.monotonic() + clamped)
+            self._cond.notify_all()
+            return self.current_limit
+
+    def on_success(self) -> None:
+        """Additively recover concurrency after 3 consecutive clean completions."""
+        with self._cond:
+            self._consecutive_ok += 1
+            if self._consecutive_ok >= 3 and self.current_limit < self.max_limit:
+                self.current_limit += 1
+                self._consecutive_ok = 0
+                self._cond.notify_all()
+
+    def snapshot(self) -> Dict[str, int]:
+        with self._cond:
+            return {
+                "max_limit": self.max_limit,
+                "current_limit": self.current_limit,
+                "inflight": self._inflight,
+                "rate_limit_hits": self.rate_limit_hits,
+            }
+
+
 class CompatibleAIClient:
     def __init__(self, profile: Dict, proxy_url: str = "", proxy_username: str = "", proxy_password: str = ""):
         self.profile = dict(profile)
@@ -191,6 +256,12 @@ class CompatibleAIClient:
         self.timeout = int(profile.get("timeout_seconds") or 180)
         self.proxy_url = str(proxy_url or "").strip()
         self._proxy_auth_url = _build_proxy_url(self.proxy_url, proxy_username, proxy_password)
+        raw_conc = profile.get("max_concurrency")
+        try:
+            gate_cap = max(DEFAULT_CLIENT_MAX_INFLIGHT, int(raw_conc) * 2) if raw_conc not in (None, "") else DEFAULT_CLIENT_MAX_INFLIGHT
+        except (TypeError, ValueError):
+            gate_cap = DEFAULT_CLIENT_MAX_INFLIGHT
+        self._concurrency_gate = _AdaptiveConcurrencyGate(max_limit=min(gate_cap, 10))
         handlers: List[urllib.request.BaseHandler] = [_NoRedirectHandler()]
         if self.profile.get("bypass_system_proxy"):
             handlers.append(urllib.request.ProxyHandler({}))
@@ -236,7 +307,11 @@ class CompatibleAIClient:
         for attempt in range(attempts):
             if cancel_event is not None and cancel_event.is_set():
                 raise APIClientCancelledError("请求已取消")
+            gate = getattr(self, "_concurrency_gate", None)
+            if gate is not None:
+                gate.acquire(cancel_event=cancel_event)
             request = urllib.request.Request(url, data=body, method=method, headers=headers)
+            retry_sleep: Optional[float] = None
             try:
                 with self.opener.open(request, timeout=request_timeout) as response:
                     try:
@@ -248,7 +323,10 @@ class CompatibleAIClient:
                     raw = raw_bytes.decode("utf-8", errors="replace")
                 if cancel_event is not None and cancel_event.is_set():
                     raise APIClientCancelledError("请求已取消")
-                return json.loads(raw)
+                parsed_resp = json.loads(raw)
+                if gate is not None:
+                    gate.on_success()
+                return parsed_resp
             except APIClientError:
                 raise
             except urllib.error.HTTPError as exc:
@@ -262,24 +340,38 @@ class CompatibleAIClient:
                         delay = retry_after
                     else:
                         delay = 0.75 * (2 ** attempt) * random.uniform(0.85, 1.15)
-                    self._sleep_backoff(delay, cancel_event)
-                    continue
-                self._raise_http_error(exc)
+                    if gate is not None and (exc.code == 429 or (exc.code == 503 and retry_after is not None)):
+                        gate.on_rate_limited(delay)
+                        retry_sleep = 0.0  # Gate cooldown handles shared wait without double-sleeping.
+                    else:
+                        retry_sleep = delay
+                else:
+                    if gate is not None and exc.code in RATE_LIMIT_HTTP_CODES:
+                        retry_after = _parse_retry_after((exc.headers or {}).get("Retry-After") or "")
+                        gate.on_rate_limited(retry_after if retry_after is not None else 1.5)
+                    self._raise_http_error(exc)
             except _TRANSIENT_STREAM_ERRORS as exc:
                 if attempt + 1 < attempts:
-                    self._sleep_backoff(0.75 * (2 ** attempt), cancel_event)
-                    continue
-                self._raise_network_error(exc, request_timeout)
+                    retry_sleep = 0.75 * (2 ** attempt)
+                else:
+                    self._raise_network_error(exc, request_timeout)
             except (urllib.error.URLError, socket.timeout, TimeoutError) as exc:
                 reason = getattr(exc, "reason", None)
                 if isinstance(reason, _TRANSIENT_STREAM_ERRORS) and attempt + 1 < attempts:
-                    self._sleep_backoff(0.75 * (2 ** attempt), cancel_event)
-                    continue
-                self._raise_network_error(exc, request_timeout)
+                    retry_sleep = 0.75 * (2 ** attempt)
+                else:
+                    self._raise_network_error(exc, request_timeout)
             except (http.client.HTTPException, OSError) as exc:
                 self._raise_network_error(exc, request_timeout)
             except json.JSONDecodeError:
                 raise APIClientError("平台返回了无法解析的响应") from None
+            finally:
+                if gate is not None:
+                    gate.release()
+            if retry_sleep is not None:
+                if retry_sleep > 0:
+                    self._sleep_backoff(retry_sleep, cancel_event)
+                continue
         raise APIClientError("AI 平台请求失败")
 
     def _raise_http_error(self, exc: urllib.error.HTTPError) -> None:
@@ -369,7 +461,7 @@ class CompatibleAIClient:
         temperature: float | None = None,
         json_mode: bool = False,
         timeout: int | None = None,
-        max_attempts: int = 3,
+        max_attempts: int = 4,
         cancel_event: Optional[threading.Event] = None,
     ) -> Dict:
         model = str(self.profile.get("model") or "").strip()

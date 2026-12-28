@@ -1785,7 +1785,8 @@ class GUIStateManager:
             provider_kind = getattr(client, "profile", {}).get("kind")
             if provider_kind in {"siliconflow", "minimax"}:
                 provider_name = "MiniMax" if provider_kind == "minimax" else "硅基流动"
-                preflight_key = f"{provider_id}:{provider_kind}:{getattr(client, 'profile', {}).get('base_url', '')}"
+                key_digest = hashlib.sha256(str(getattr(client, "api_key", "") or "").encode("utf-8")).hexdigest()[:12]
+                preflight_key = f"{provider_id}:{provider_kind}:{getattr(client, 'profile', {}).get('base_url', '')}:{key_digest}"
                 with self._summary_job_lock:
                     last_ok_ts = float(self._preflight_ok_cache.get(preflight_key, 0.0))
                 need_preflight = (time.monotonic() - last_ok_ts) > 600.0
@@ -1854,6 +1855,7 @@ class GUIStateManager:
                         messages = self.reader.read_range(
                             group_id, group["name"], start, end, progress=read_progress,
                         )
+                        self_names = self._self_names_for_group(group_id)
                     engine = getattr(self, "engine", None)
                     if engine is not None:
                         messages = [
@@ -1880,7 +1882,6 @@ class GUIStateManager:
                         bound = str(group_templates.get(group_id) or "").strip().lower()
                         if bound in valid_tpl_ids:
                             per_group_tpl = bound
-                    self_names = self._self_names_for_group(group_id)
                     model_name = str((getattr(client, "profile", {}) or {}).get("model") or "").strip()
                     dedup_key = compute_summary_fingerprint(
                         group_id,
@@ -1928,10 +1929,11 @@ class GUIStateManager:
                         }
                         with self._summary_job_lock:
                             job["results"][group_id] = fresh_entry
-                            self._summary_dedup_cache[dedup_key] = copy.deepcopy(fresh_entry)
-                            while len(self._summary_dedup_cache) > 64:
-                                oldest_fp = next(iter(self._summary_dedup_cache))
-                                self._summary_dedup_cache.pop(oldest_fp, None)
+                            if not result.get("partial_failures"):
+                                self._summary_dedup_cache[dedup_key] = copy.deepcopy(fresh_entry)
+                                while len(self._summary_dedup_cache) > 64:
+                                    oldest_fp = next(iter(self._summary_dedup_cache))
+                                    self._summary_dedup_cache.pop(oldest_fp, None)
                     storage = getattr(self, "storage", None)
                     if storage is not None:
                         storage.set_meta(f"last_manual_summary_end:{group_id}", end.isoformat())
@@ -1962,11 +1964,29 @@ class GUIStateManager:
                         mark_cancelled()
                         return
             else:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=group_workers) as pool:
-                    futures = [pool.submit(process_one_group, idx, gid) for idx, gid in enumerate(group_ids, 1)]
-                    for fut in concurrent.futures.as_completed(futures):
-                        fut.result()
-                if is_cancelled():
+                pool = concurrent.futures.ThreadPoolExecutor(max_workers=group_workers)
+                pending = {pool.submit(process_one_group, idx, gid) for idx, gid in enumerate(group_ids, 1)}
+                cancelled_midway = False
+                try:
+                    while pending:
+                        if is_cancelled():
+                            cancelled_midway = True
+                            break
+                        done, pending = concurrent.futures.wait(
+                            pending,
+                            timeout=0.15,
+                            return_when=concurrent.futures.FIRST_COMPLETED,
+                        )
+                        for fut in done:
+                            fut.result()
+                finally:
+                    if cancelled_midway or is_cancelled():
+                        for fut in pending:
+                            fut.cancel()
+                        pool.shutdown(wait=False, cancel_futures=True)
+                    else:
+                        pool.shutdown(wait=True)
+                if cancelled_midway or is_cancelled():
                     mark_cancelled()
                     return
             with self._summary_job_lock:
@@ -2160,6 +2180,7 @@ class GUIStateManager:
             self._summary_cancel_events.clear()
             self.summary_jobs.clear()
             self._summary_dedup_cache.clear()
+            self._preflight_ok_cache.clear()
             self._current_summary_job_id = ""
         with self._chunk_checkpoint_lock:
             self._chunk_checkpoint_cache.clear()
@@ -2781,9 +2802,15 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 provider = manager.settings.upsert_provider(payload)
                 if not manager.settings.get("active_provider_id"):
                     manager.settings.set("active_provider_id", provider["id"])
+                manager._ensure_summary_job_state()
+                with manager._summary_job_lock:
+                    manager._preflight_ok_cache.clear()
                 return self._json({"success": True, "provider": provider})
             if path == "/api/providers/delete":
                 manager.settings.delete_provider(str(payload.get("id") or ""))
+                manager._ensure_summary_job_state()
+                with manager._summary_job_lock:
+                    manager._preflight_ok_cache.clear()
                 return self._json({"success": True})
             if path == "/api/providers/models":
                 models = manager._client(str(payload.get("id") or "")).list_models()
