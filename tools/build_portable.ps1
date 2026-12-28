@@ -1,11 +1,16 @@
-﻿$ErrorActionPreference = "Stop"
-$ProjectRoot = Split-Path -Parent $PSScriptRoot
-$Python = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
-$Name = "WeChatAISummary"
+﻿param(
+    [string]$Python = ""
+)
 
-if (-not (Test-Path -LiteralPath $Python)) {
-    throw "未找到 .venv，请先安装 requirements-dev.txt"
+$ErrorActionPreference = "Stop"
+$ProjectRoot = Split-Path -Parent $PSScriptRoot
+if (-not $Python) {
+    $Python = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
+    if (-not (Test-Path -LiteralPath $Python)) {
+        throw "未找到 .venv，请先安装 requirements-dev.txt"
+    }
 }
+$Name = "WeChatAISummary"
 
 Push-Location $ProjectRoot
 try {

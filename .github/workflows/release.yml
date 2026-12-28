@@ -1,0 +1,179 @@
+name: Build & Publish Windows Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Windows x64 Portable Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Verify syntax and run unit tests
+        shell: pwsh
+        env:
+          WECHAT_AI_SUMMARY_HOME: ${{ runner.temp }}\wechat-ai-summary-release-test
+          WECHAT_AI_SUMMARY_NO_BROWSER: "1"
+        run: |
+          $pyFiles = Get-ChildItem -Recurse -Filter *.py | Where-Object { $_.FullName -notmatch '\\\.venv\\' } | Select-Object -ExpandProperty FullName
+          python -m py_compile $pyFiles
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check gui/static/app.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pytest -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows x64 portable package
+        shell: pwsh
+        run: |
+          $version = (python -c "import config; print(config.APP_VERSION)").Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $version) { throw "Failed to read APP_VERSION" }
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "v$version" }
+          .\tools\build_portable.ps1 -Python python
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zipPath = "dist\WeChatAISummary-v$version-windows-x64.zip"
+          if (-not (Test-Path -LiteralPath $zipPath)) { throw "Missing artifact: $zipPath" }
+          $sha256 = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "VERSION=$version" >> $env:GITHUB_OUTPUT
+          "TAG=$tag" >> $env:GITHUB_OUTPUT
+          "ZIP_PATH=$zipPath" >> $env:GITHUB_OUTPUT
+          "ZIP_NAME=$(Split-Path -Leaf $zipPath)" >> $env:GITHUB_OUTPUT
+          "ZIP_SHA256=$sha256" >> $env:GITHUB_OUTPUT
+        id: build
+
+      - name: Build signed update-manifest.json (when signing key secret is configured)
+        id: manifest
+        shell: pwsh
+        env:
+          UPDATE_SIGNING_PRIVATE_KEY: ${{ secrets.UPDATE_SIGNING_PRIVATE_KEY }}
+          TAG: ${{ steps.build.outputs.TAG }}
+          VERSION: ${{ steps.build.outputs.VERSION }}
+          ZIP_PATH: ${{ steps.build.outputs.ZIP_PATH }}
+          ZIP_NAME: ${{ steps.build.outputs.ZIP_NAME }}
+          REPO: ${{ github.repository }}
+        run: |
+          if (-not $env:UPDATE_SIGNING_PRIVATE_KEY) {
+            Write-Host "UPDATE_SIGNING_PRIVATE_KEY secret not set; skipping update-manifest.json signing."
+            "HAS_MANIFEST=false" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          $keyPath = Join-Path $env:RUNNER_TEMP "update-signing-key.pem"
+          try {
+            [IO.File]::WriteAllText($keyPath, $env:UPDATE_SIGNING_PRIVATE_KEY, [Text.UTF8Encoding]::new($false))
+            $url = "https://github.com/$env:REPO/releases/download/$env:TAG/$env:ZIP_NAME"
+            python tools/build_update_manifest.py `
+              --asset "$env:ZIP_PATH" `
+              --url "$url" `
+              --version "$env:VERSION" `
+              --adapter-version "wechat4-1.2.2.3" `
+              --private-key "$keyPath" `
+              --repository "$env:REPO" `
+              --output "dist\update-manifest.json"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            "HAS_MANIFEST=true" >> $env:GITHUB_OUTPUT
+          } finally {
+            if (Test-Path -LiteralPath $keyPath) { Remove-Item -LiteralPath $keyPath -Force }
+          }
+
+      - name: Generate Release Notes
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.build.outputs.VERSION }}
+          ZIP_NAME: ${{ steps.build.outputs.ZIP_NAME }}
+          ZIP_SHA256: ${{ steps.build.outputs.ZIP_SHA256 }}
+          HAS_MANIFEST: ${{ steps.manifest.outputs.HAS_MANIFEST }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          $section = ""
+          if (Test-Path -LiteralPath "Changelog.txt") {
+            $content = Get-Content -LiteralPath "Changelog.txt" -Raw -Encoding UTF8
+            $escaped = [regex]::Escape("v$env:VERSION")
+            $m = [regex]::Match($content, "(?ms)^$escaped[^\r\n]*\r?\n(.*?)(?=^v\d+\.|\z)")
+            if ($m.Success) {
+              $section = $m.Groups[1].Value.Trim()
+            }
+          }
+          $lines = @(
+            "## v$env:VERSION 更新内容",
+            ""
+          )
+          if ($section) {
+            $lines += $section
+            $lines += ""
+          }
+          $lines += @(
+            "### 下载",
+            "- Windows x64 便携版：``$env:ZIP_NAME``",
+            "- ZIP SHA-256：``$env:ZIP_SHA256``",
+            "- 构建提交：``$($env:SHORT_SHA.Substring(0, 7))``"
+          )
+          if ($env:HAS_MANIFEST -eq "true") {
+            $lines += "- 签名更新清单：``update-manifest.json``"
+          }
+          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          [IO.File]::WriteAllText($notesPath, ($lines -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
+
+      - name: Create or Update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.build.outputs.TAG }}
+          VERSION: ${{ steps.build.outputs.VERSION }}
+          ZIP_PATH: ${{ steps.build.outputs.ZIP_PATH }}
+          HAS_MANIFEST: ${{ steps.manifest.outputs.HAS_MANIFEST }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $title = "微信群聊 AI 总结助手 v$env:VERSION"
+          $assets = @($env:ZIP_PATH)
+          if ($env:HAS_MANIFEST -eq "true" -and (Test-Path -LiteralPath "dist\update-manifest.json")) {
+            $assets += "dist\update-manifest.json"
+          }
+
+          $releaseExists = $false
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          gh release view "$env:TAG" -R "$env:REPO" *> $null
+          if ($LASTEXITCODE -eq 0) { $releaseExists = $true }
+          $ErrorActionPreference = $prevEap
+
+          if ($releaseExists) {
+            if ("${{ github.ref_type }}" -ne "tag") {
+              $ErrorActionPreference = "Continue"
+              gh api -X PATCH "repos/$env:REPO/git/refs/tags/$env:TAG" -f sha="$env:COMMIT_SHA" -F force=true *> $null
+              $ErrorActionPreference = $prevEap
+            }
+            gh release upload "$env:TAG" @assets -R "$env:REPO" --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit "$env:TAG" -R "$env:REPO" --title "$title" --notes-file "$notesPath" --latest
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            gh release create "$env:TAG" @assets -R "$env:REPO" --target "$env:COMMIT_SHA" --title "$title" --notes-file "$notesPath" --latest
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
