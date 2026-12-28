@@ -273,7 +273,7 @@
           </div>
           <div class="table-container">
             <table class="leaderboard-table">
-              <thead><tr><th>排名</th><th>群员昵称</th><th>条数</th><th>占比</th><th>累计字数</th><th>首发时间</th></tr></thead>
+              <thead><tr><th>排名</th><th>群员昵称</th><th class="th-sort sort-active" data-sort="count" title="点击按发言条数排序">条数 <span class="sort-mark">↓</span></th><th>占比</th><th class="th-sort" data-sort="words" title="点击按累计字数排序">累计字数 <span class="sort-mark">↕</span></th><th class="th-sort" data-sort="first_time" title="点击按首发时间排序">首发时间 <span class="sort-mark">↕</span></th></tr></thead>
               <tbody id="leaderboardBody"><tr><td colspan="6" class="empty-cell">暂无统计数据</td></tr></tbody>
             </table>
           </div>
@@ -339,7 +339,7 @@
             <div class="checkbox-row">
               <label><input id="providerJsonMode" type="checkbox"> 强制 JSON 模式</label>
               <label><input id="providerAllowEmptyKey" type="checkbox"> 允许免 API Key</label>
-              <label><input id="providerBypassProxy" type="checkbox"> 绕过系统代理</label>
+              <label><input id="providerBypassProxy" type="checkbox"> 直连（绕过系统与应用代理）</label>
             </div>
           </details>
           <div class="action-row">

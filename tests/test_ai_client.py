@@ -457,6 +457,28 @@ class TestCompatibleAIClient(unittest.TestCase):
             self.assertNotIn("allow_empty_api_key", saved)
             self.assertTrue(saved.get("bypass_system_proxy"))
 
+    def test_bypass_system_proxy_overrides_configured_global_proxy(self):
+        import urllib.request
+
+        client = CompatibleAIClient(
+            {
+                "kind": "custom",
+                "base_url": "http://127.0.0.1:11434/v1",
+                "model": "qwen2.5",
+                "bypass_system_proxy": True,
+            },
+            proxy_url="http://127.0.0.1:7890",
+        )
+        proxy_handlers = [h for h in client.opener.handlers if isinstance(h, urllib.request.ProxyHandler)]
+        self.assertTrue(proxy_handlers)
+        self.assertFalse(any("127.0.0.1:7890" in str(getattr(h, "proxies", {})) for h in proxy_handlers))
+        self.assertTrue(any(getattr(h, "proxies", None) == {} for h in proxy_handlers))
+
+        error = urllib.error.URLError(ConnectionRefusedError(10061, "refused"))
+        with patch.object(client.opener, "open", side_effect=error):
+            with self.assertRaisesRegex(APIClientError, "目标服务器拒绝连接"):
+                client.chat("system", "user", timeout=15, max_attempts=1)
+
 
 if __name__ == "__main__":
     unittest.main()

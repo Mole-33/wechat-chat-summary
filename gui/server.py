@@ -40,6 +40,7 @@ from core.summarizer import (
     SummaryCancelledError,
     _strip_reasoning_blocks,
     summarize_messages,
+    summary_to_html,
     summary_to_markdown,
 )
 from core.updater import UpdateManager
@@ -1132,28 +1133,42 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/summary/download":
                 job_id = query.get("id", [""])[0]
                 group_id = query.get("group_id", [""])[0]
-                fmt = query.get("format", ["md"])[0]
+                fmt = str(query.get("format", ["md"])[0] or "md").strip().lower()
                 result = manager.get_summary_result(job_id, group_id)
                 if not result:
                     raise ValueError("未找到可导出的总结")
-                text = result["markdown"]
-                if fmt == "txt":
-                    text = _markdown_to_plain_text(text)
-                body = text.encode("utf-8")
                 summary_meta = result.get("summary") or {}
+                if fmt == "html":
+                    text = summary_to_html(summary_meta)
+                    ext = "html"
+                    mime = "text/html; charset=utf-8"
+                elif fmt == "json":
+                    text = json.dumps(summary_meta, ensure_ascii=False, indent=2) + "\n"
+                    ext = "json"
+                    mime = "application/json; charset=utf-8"
+                elif fmt == "txt":
+                    text = _markdown_to_plain_text(result["markdown"])
+                    ext = "txt"
+                    mime = "text/plain; charset=utf-8"
+                else:
+                    text = result["markdown"]
+                    ext = "md"
+                    mime = "text/markdown; charset=utf-8"
+                body = text.encode("utf-8")
                 group_part = _sanitize_filename_part(summary_meta.get("group_name", ""), "群聊总结")
                 start_part = str(summary_meta.get("start") or "")[:10]
                 end_part = str(summary_meta.get("end") or "")[:10]
                 date_part = f"_{start_part}_{end_part}" if start_part and end_part else ""
-                ext = "txt" if fmt == "txt" else "md"
                 safe = f"{group_part}{date_part}_总结.{ext}" if summary_meta.get("group_name") else f"群聊总结.{ext}"
-                mime = "text/plain; charset=utf-8" if ext == "txt" else "text/markdown; charset=utf-8"
                 self.send_response(200)
                 self.send_header("Content-Type", mime)
-                self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{urllib.parse.quote(safe)}")
+                self.send_header(
+                    "Content-Disposition",
+                    f'attachment; filename="summary.{ext}"; filename*=UTF-8\'\'{urllib.parse.quote(safe)}',
+                )
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
-                self._send_security_headers()
+                self._send_security_headers(is_html=(ext == "html"))
                 self.end_headers()
                 self.wfile.write(body)
                 return
@@ -1237,12 +1252,20 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 return self._json({"success": True, "models": models})
             if path == "/api/providers/test":
                 client = manager._client(str(payload.get("id") or ""))
+                t0 = time.monotonic()
                 if client.profile.get("model"):
-                    response = client.chat("你是连接测试助手。", "只回复：连接成功")
+                    response = client.chat(
+                        "你是连接测试助手。",
+                        "只回复：连接成功",
+                        timeout=min(client.timeout, 30),
+                        max_attempts=1,
+                    )
+                    elapsed_ms = round((time.monotonic() - t0) * 1000)
                     cleaned = _strip_reasoning_blocks(str(response.get("content") or "")) or "连接成功"
-                    return self._json({"success": True, "message": cleaned[:100]})
+                    return self._json({"success": True, "message": f"{cleaned[:80]}（{elapsed_ms}ms）"})
                 models = client.list_models()
-                return self._json({"success": True, "message": f"连接成功，可用模型 {len(models)} 个"})
+                elapsed_ms = round((time.monotonic() - t0) * 1000)
+                return self._json({"success": True, "message": f"连接成功，可用模型 {len(models)} 个（{elapsed_ms}ms）"})
             if path == "/api/proxy/save":
                 manager.settings.set_proxy(payload.get("url", ""), payload.get("username", ""), payload.get("password"), clear_password=bool(payload.get("clear_password")))
                 return self._json({"success": True})

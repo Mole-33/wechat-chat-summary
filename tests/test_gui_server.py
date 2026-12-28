@@ -840,6 +840,46 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertEqual(status2, 304)
         self.assertEqual(body2, b"")
 
+    def test_summary_download_supports_html_and_json_formats(self):
+        auth = {"X-Session-Token": self.token}
+        self.manager.summary_jobs["dl-job"] = {
+            "id": "dl-job",
+            "status": "completed",
+            "results": {
+                "g1@chatroom": {
+                    "summary": {
+                        "group_name": "鲸鱼研发群",
+                        "start": "2026-09-17 00:00:00",
+                        "end": "2026-09-17 23:59:00",
+                        "message_count": 12,
+                        "core_summary": "完成总结导出优化",
+                        "topics": [],
+                        "decisions": [],
+                        "action_items": [],
+                        "links_files": [],
+                        "open_questions": [],
+                        "active_members": [],
+                    },
+                    "markdown": "# 鲸鱼研发群 群聊总结\n\n完成总结导出优化\n",
+                }
+            },
+            "errors": {},
+        }
+        status, headers, body = self._raw_request(
+            "GET", "/api/summary/download?id=dl-job&group_id=g1@chatroom&format=html", headers=auth
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers.get("Content-Type", ""))
+        self.assertIn('filename="summary.html"', headers.get("Content-Disposition", ""))
+        self.assertIn("鲸鱼研发群", body.decode("utf-8"))
+
+        status_j, headers_j, body_j = self._raw_request(
+            "GET", "/api/summary/download?id=dl-job&group_id=g1@chatroom&format=json", headers=auth
+        )
+        self.assertEqual(status_j, 200)
+        self.assertIn("application/json", headers_j.get("Content-Type", ""))
+        self.assertEqual(json.loads(body_j)["group_name"], "鲸鱼研发群")
+
 
 if __name__ == "__main__":
     unittest.main()

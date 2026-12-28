@@ -16,6 +16,8 @@ const state = {
   lastStats: null,
   lastStatsBrief: "",
   statsSeq: 0,
+  statsSortKey: "count",
+  statsSortDir: "desc",
   status: {},
   startupNotice: "",
   monitorNotice: "",
@@ -538,9 +540,31 @@ function renderLiveFeed() {
   filtered.forEach((m) => {
     const el = document.createElement("div");
     el.className = `live-item${m.is_self ? " is-self" : ""}`;
-    el.innerHTML = `<header><strong>${escapeHtml(m.sender)} · ${escapeHtml(m.group)}</strong><time>${escapeHtml(
+    el.innerHTML = `<header><strong title="点击按此发送人筛选">${escapeHtml(m.sender)} · ${escapeHtml(m.group)}</strong><span class="live-item-right"><button type="button" class="live-copy-btn" title="复制该条消息">复制</button><time>${escapeHtml(
       m.time
-    )}</time></header><p>${escapeHtml(m.content)}</p>`;
+    )}</time></span></header><p>${escapeHtml(m.content)}</p>`;
+    const senderEl = el.querySelector("strong");
+    if (senderEl) {
+      senderEl.onclick = () => {
+        const input = $("liveFilter");
+        if (!input) return;
+        const target = String(m.sender || "").trim();
+        input.value = input.value.trim() === target ? "" : target;
+        renderLiveFeed();
+      };
+    }
+    const copyBtn = el.querySelector(".live-copy-btn");
+    if (copyBtn) {
+      copyBtn.onclick = async (ev) => {
+        ev.stopPropagation();
+        try {
+          await copyText(`[${m.time}] ${m.sender} (${m.group}): ${m.content}`);
+          toast("已复制该条消息", "success");
+        } catch (err) {
+          toast(err.message || "复制失败", "error");
+        }
+      };
+    }
     frag.appendChild(el);
   });
   box.appendChild(frag);
@@ -602,13 +626,37 @@ async function refreshStats() {
   }
 }
 
+function updateSortHeaders() {
+  document.querySelectorAll(".th-sort").forEach((th) => {
+    const key = th.dataset.sort;
+    const active = key === state.statsSortKey;
+    th.classList.toggle("sort-active", active);
+    const mark = th.querySelector(".sort-mark");
+    if (mark) mark.textContent = active ? (state.statsSortDir === "asc" ? "↑" : "↓") : "↕";
+  });
+}
+
 function renderLeaderboardRows() {
   const s = state.lastStats;
   const body = $("leaderboardBody");
   body.innerHTML = "";
-  const rows = s?.leaderboard || [];
+  const rows = [...(s?.leaderboard || [])];
   const q = ($("statsSearch")?.value || "").trim().toLowerCase();
   const filtered = q ? rows.filter((m) => String(m.nickname || "").toLowerCase().includes(q)) : rows;
+  const sortKey = state.statsSortKey || "count";
+  const dir = state.statsSortDir === "asc" ? 1 : -1;
+  filtered.sort((a, b) => {
+    if (sortKey === "first_time") {
+      const av = a.first_time || "99:99:99";
+      const bv = b.first_time || "99:99:99";
+      if (av !== bv) return av < bv ? -dir : dir;
+      return (a.rank || 0) - (b.rank || 0);
+    }
+    const diff = (Number(a[sortKey]) || 0) - (Number(b[sortKey]) || 0);
+    if (diff !== 0) return diff * dir;
+    return (a.rank || 0) - (b.rank || 0);
+  });
+  updateSortHeaders();
   filtered.forEach((m) => {
     const rank = Number(m.rank) || 0;
     const ratio = Math.max(0, Math.min(Number(m.ratio) || 0, 100));
@@ -651,10 +699,12 @@ function renderStats(s) {
   const max = Math.max(...values, 1);
   values.forEach((v, h) => {
     const count = Number(v) || 0;
+    const hh = String(h).padStart(2, "0");
     const w = document.createElement("div");
     w.className = `hour-bar-wrap${s.peak_hour === h && count > 0 ? " is-peak" : ""}`;
-    w.dataset.hour = String(h).padStart(2, "0");
-    w.title = `${String(h).padStart(2, "0")}:00–${String(h + 1).padStart(2, "0")}:00 · ${count} 条`;
+    w.dataset.hour = hh;
+    w.dataset.tip = `${hh}:00 · ${count}条`;
+    w.title = `${hh}:00–${String(h + 1).padStart(2, "0")}:00 · ${count} 条`;
     const b = document.createElement("i");
     b.className = "hour-bar";
     b.style.height = `${Math.max((count / max) * 100, count ? 5 : 2)}%`;
@@ -978,7 +1028,7 @@ async function runSummary() {
   $("progressPercent").textContent = "0%";
   $("progressBar").style.width = "0%";
   $("summaryStatus").textContent = "准备中";
-  $("summaryResults").innerHTML = '<div class="empty-state"><span>⏳</span><p>正在读取聊天记录并生成总结</p></div>';
+  $("summaryResults").innerHTML = '<div class="empty-state whale-empty"><p><strong>小鲸鱼正在潜海提炼</strong> · 正在读取聊天记录并调用 AI 生成结构化总结…</p></div>';
   try {
     const data = await api("/api/summary/run", {
       method: "POST",
@@ -1160,6 +1210,8 @@ function renderSummaryResults(job) {
       job.id
     )}&group_id=${encodeURIComponent(gid)}&format=md">Markdown</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
+    )}&group_id=${encodeURIComponent(gid)}&format=html">HTML</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
+      job.id
     )}&group_id=${encodeURIComponent(gid)}&format=txt">文本</a></div></header><div class="summary-content"><h4>核心摘要</h4><p class="summary-hero">${escapeHtml(
       s.core_summary || "暂无"
     )}</p><h4>主要话题</h4>${listHtml(
@@ -1253,6 +1305,18 @@ function bind() {
   $("statsGroup").onchange = refreshStats;
   $("statsDate").onchange = refreshStats;
   if ($("statsSearch")) $("statsSearch").oninput = debounce(renderLeaderboardRows, 100);
+  document.querySelectorAll(".th-sort").forEach((th) => {
+    th.onclick = () => {
+      const key = th.dataset.sort;
+      if (state.statsSortKey === key) {
+        state.statsSortDir = state.statsSortDir === "desc" ? "asc" : "desc";
+      } else {
+        state.statsSortKey = key;
+        state.statsSortDir = key === "first_time" ? "asc" : "desc";
+      }
+      renderLeaderboardRows();
+    };
+  });
   $("summaryProvider").onchange = (e) => {
     const providerId = e.target.value;
     state.settings.active_provider_id = providerId;
@@ -1306,6 +1370,11 @@ function bind() {
   window.addEventListener("scroll", positionGroupDropdown, { passive: true });
   $("btnSettings").onclick = () => $("settingsDialog").showModal();
   if ($("btnCloseSettings")) $("btnCloseSettings").onclick = () => $("settingsDialog").close();
+  if ($("settingsDialog")) {
+    $("settingsDialog").addEventListener("click", (e) => {
+      if (e.target === $("settingsDialog")) $("settingsDialog").close();
+    });
+  }
   if ($("settingsForm")) $("settingsForm").addEventListener("submit", (e) => e.preventDefault());
   ["summaryStart", "summaryEnd", "summaryProvider"].forEach((id) => {
     const el = $(id);

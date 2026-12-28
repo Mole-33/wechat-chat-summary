@@ -392,6 +392,33 @@ class TestStatsAndPrivacy(unittest.TestCase):
         finally:
             release.set()
 
+    def test_summary_to_html_escapes_xss_and_links_only_http_urls(self):
+        from core.summarizer import summary_to_html
+
+        doc = summary_to_html({
+            "group_name": "研发<script>alert(1)</script>群",
+            "start": "2026-09-17 09:00:00",
+            "end": "2026-09-17 18:00:00",
+            "message_count": 42,
+            "core_summary": "完成 <b>发布</b> 评审",
+            "topics": [{"title": "发布", "summary": "确认上线窗口", "evidence": []}],
+            "decisions": [],
+            "action_items": [{"task": "回归测试", "owner": "张三", "deadline": "今晚", "evidence": []}],
+            "links_files": [
+                {"type": "链接", "value": "https://example.com/report?a=1&b=2", "sender": "张三", "time": "10:00"},
+                {"type": "恶意", "value": "javascript:alert(1)", "sender": "李四", "time": "10:01"},
+            ],
+            "open_questions": [],
+            "active_members": [],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+            "elapsed_seconds": 3.2,
+        })
+        self.assertNotIn("<script>alert(1)</script>", doc)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", doc)
+        self.assertIn('href="https://example.com/report?a=1&amp;b=2"', doc)
+        self.assertNotIn('href="javascript:alert(1)"', doc)
+        self.assertIn("javascript:alert(1)", doc)
+
 
 if __name__ == "__main__":
     unittest.main()

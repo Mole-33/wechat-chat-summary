@@ -192,15 +192,15 @@ class CompatibleAIClient:
         self.proxy_url = str(proxy_url or "").strip()
         self._proxy_auth_url = _build_proxy_url(self.proxy_url, proxy_username, proxy_password)
         handlers: List[urllib.request.BaseHandler] = [_NoRedirectHandler()]
-        if self._proxy_auth_url:
+        if self.profile.get("bypass_system_proxy"):
+            handlers.append(urllib.request.ProxyHandler({}))
+        elif self._proxy_auth_url:
             handlers.append(
                 urllib.request.ProxyHandler({
                     "http": self._proxy_auth_url,
                     "https": self._proxy_auth_url,
                 })
             )
-        elif self.profile.get("bypass_system_proxy"):
-            handlers.append(urllib.request.ProxyHandler({}))
         self.opener = urllib.request.build_opener(*handlers)
 
     def _sleep_backoff(self, delay: float, cancel_event: Optional[threading.Event]) -> None:
@@ -324,7 +324,7 @@ class CompatibleAIClient:
             ) from None
         winerror = getattr(reason, "winerror", None)
         if winerror == 10061 or isinstance(reason, ConnectionRefusedError):
-            if self.proxy_url:
+            if self.proxy_url and not self.profile.get("bypass_system_proxy"):
                 proxy_target = _format_proxy_target(self.proxy_url)
                 raise APIClientError(
                     f"无法连接代理 {proxy_target}；请启动代理软件，或在“AI 与代理设置”中清空代理地址"
@@ -366,6 +366,8 @@ class CompatibleAIClient:
         *,
         temperature: float | None = None,
         json_mode: bool = False,
+        timeout: int | None = None,
+        max_attempts: int = 3,
         cancel_event: Optional[threading.Event] = None,
     ) -> Dict:
         model = str(self.profile.get("model") or "").strip()
@@ -392,7 +394,9 @@ class CompatibleAIClient:
             # direct JSON output and lower latency rather than a visible chain of thought.
             body["thinking"] = {"type": "disabled"}
         try:
-            payload = self._request("POST", url, body, max_attempts=3, cancel_event=cancel_event)
+            payload = self._request(
+                "POST", url, body, timeout=timeout, max_attempts=max_attempts, cancel_event=cancel_event,
+            )
         except APIClientError as exc:
             msg = str(exc).lower()
             if (
@@ -405,7 +409,9 @@ class CompatibleAIClient:
             ):
                 fallback_body = dict(body)
                 fallback_body.pop("response_format", None)
-                payload = self._request("POST", url, fallback_body, max_attempts=3, cancel_event=cancel_event)
+                payload = self._request(
+                    "POST", url, fallback_body, timeout=timeout, max_attempts=max_attempts, cancel_event=cancel_event,
+                )
             else:
                 raise
         error = _error_message(payload)

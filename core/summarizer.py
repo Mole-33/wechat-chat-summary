@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import concurrent.futures
+import html
 import json
 import re
 import threading
 import time
+import urllib.parse
 from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -558,7 +560,10 @@ def summary_to_markdown(summary: Dict) -> str:
     ]
     usage = summary.get("usage")
     if isinstance(usage, dict) and int(usage.get("total_tokens") or 0) > 0:
-        meta_parts.append(f"消耗 {int(usage['total_tokens']):,} Tokens")
+        prompt_t = int(usage.get("prompt_tokens") or 0)
+        comp_t = int(usage.get("completion_tokens") or 0)
+        detail = f"（输入 {prompt_t:,} / 输出 {comp_t:,}）" if (prompt_t or comp_t) else ""
+        meta_parts.append(f"消耗 {int(usage['total_tokens']):,} Tokens{detail}")
     elapsed = summary.get("elapsed_seconds")
     if isinstance(elapsed, (int, float)) and elapsed > 0:
         meta_parts.append(f"耗时 {elapsed}s")
@@ -603,3 +608,129 @@ def summary_to_markdown(summary: Dict) -> str:
                 evidence = ""
             lines.append(f"- {line}" + (f"\n  - 依据：{evidence}" if evidence else ""))
     return "\n".join(lines).strip() + "\n"
+
+
+def _safe_html_link(value: object) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if raw.lower().startswith(("http://", "https://")) and not any(ch.isspace() for ch in raw):
+        parsed = urllib.parse.urlsplit(raw)
+        if parsed.scheme in {"http", "https"} and parsed.netloc:
+            escaped = html.escape(raw, quote=True)
+            return f'<a href="{escaped}" target="_blank" rel="noopener noreferrer">{escaped}</a>'
+    return html.escape(raw, quote=True)
+
+
+def summary_to_html(summary: Dict) -> str:
+    """Render a self-contained, XSS-safe, print-ready DeepSeek-styled HTML summary report."""
+    esc = lambda v: html.escape(str(v or ""), quote=True)
+
+    def evidence_html(items) -> str:
+        if not isinstance(items, list):
+            return f'<div class="ev">依据：{esc(items)}</div>' if items else ""
+        out = []
+        for item in items:
+            if isinstance(item, dict):
+                out.append(
+                    f'<div class="ev">依据：{esc(item.get("sender", "未知"))} · '
+                    f'{esc(item.get("time", ""))}：“{esc(item.get("quote", ""))}”</div>'
+                )
+            elif item:
+                out.append(f'<div class="ev">依据：{esc(item)}</div>')
+        return "".join(out)
+
+    meta_parts = [
+        f"时间：{esc(summary.get('start', ''))} 至 {esc(summary.get('end', ''))}",
+        f"{int(summary.get('message_count') or 0):,} 条文字消息",
+    ]
+    usage = summary.get("usage")
+    if isinstance(usage, dict) and int(usage.get("total_tokens") or 0) > 0:
+        meta_parts.append(f"消耗 {int(usage['total_tokens']):,} Tokens")
+    elapsed = summary.get("elapsed_seconds")
+    if isinstance(elapsed, (int, float)) and elapsed > 0:
+        meta_parts.append(f"耗时 {elapsed}s")
+
+    sections_spec = [
+        ("主要话题", "topics", lambda x: f"<strong>{esc(x.get('title', '话题'))}</strong>：{esc(x.get('summary', ''))}"),
+        ("关键结论", "decisions", lambda x: esc(x.get("text", ""))),
+        (
+            "待办事项",
+            "action_items",
+            lambda x: (
+                f"{esc(x.get('task', ''))}"
+                f'<span class="pill">负责人：{esc(x.get("owner", "未明确"))}</span>'
+                f'<span class="pill">截止：{esc(x.get("deadline", "未明确"))}</span>'
+            ),
+        ),
+        (
+            "重要链接/文件",
+            "links_files",
+            lambda x: (
+                f"{esc(x.get('type', '内容'))}：{_safe_html_link(x.get('value', ''))}"
+                f"（{esc(x.get('sender', ''))} {esc(x.get('time', ''))}）"
+            ),
+        ),
+        ("未解决问题", "open_questions", lambda x: esc(x.get("question", ""))),
+        ("活跃成员", "active_members", lambda x: f"<strong>{esc(x.get('name', ''))}</strong>：{esc(x.get('contribution', ''))}"),
+    ]
+
+    section_blocks = []
+    for title, key, formatter in sections_spec:
+        items = summary.get(key) or []
+        if not items:
+            body = '<p class="muted">暂无</p>'
+        else:
+            li_parts = []
+            for item in items:
+                if isinstance(item, dict):
+                    li_parts.append(f"<li>{formatter(item)}{evidence_html(item.get('evidence', []))}</li>")
+                else:
+                    li_parts.append(f"<li>{esc(item)}</li>")
+            body = f"<ul>{''.join(li_parts)}</ul>"
+        section_blocks.append(f"<section><h2>{esc(title)}</h2>{body}</section>")
+
+    group_title = esc(summary.get("group_name") or "群聊")
+    core_summary = esc(summary.get("core_summary") or "暂无")
+    meta_html = " · ".join(meta_parts)
+
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{group_title} 群聊总结</title>
+<style>
+  :root{{--bg:#f6f8fd;--card:#ffffff;--ink:#1b2234;--soft:#424e6b;--muted:#677494;--blue:#4d6bfe;--line:#e2e8f6;}}
+  *{{box-sizing:border-box}}
+  body{{margin:0;padding:28px 16px;background:var(--bg);color:var(--ink);font:14px/1.7 "Segoe UI","Microsoft YaHei UI",system-ui,sans-serif}}
+  main{{max-width:860px;margin:auto;background:var(--card);border:1px solid var(--line);border-radius:20px;padding:28px 32px;box-shadow:0 12px 32px rgba(37,63,135,.07)}}
+  header{{border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:20px}}
+  h1{{margin:0;font-size:22px;color:var(--blue)}}
+  .meta{{margin:6px 0 0;font-size:12px;color:var(--muted)}}
+  .hero{{padding:14px 18px;background:#f4f7fe;border:1px solid var(--line);border-left:4px solid var(--blue);border-radius:12px;margin:12px 0 22px}}
+  h2{{margin:20px 0 8px;font-size:15px;color:var(--blue)}}
+  ul{{margin:6px 0;padding-left:20px}}
+  li{{margin:8px 0}}
+  .pill{{display:inline-block;margin-left:6px;padding:1px 8px;border-radius:999px;background:#eef2ff;color:#334899;font-size:12px}}
+  .ev{{margin-top:4px;padding-left:10px;border-left:2px solid #cbd5f5;color:var(--muted);font-size:12px}}
+  .muted{{color:var(--muted)}}
+  a{{color:var(--blue);word-break:break-all}}
+  @media print{{body{{background:#fff;padding:0}}main{{box-shadow:none;border:0;padding:0}}}}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>{group_title} 群聊总结</h1>
+    <p class="meta">{meta_html}</p>
+  </header>
+  <section>
+    <h2>核心摘要</h2>
+    <div class="hero">{core_summary}</div>
+  </section>
+  {"".join(section_blocks)}
+</main>
+</body>
+</html>
+"""
