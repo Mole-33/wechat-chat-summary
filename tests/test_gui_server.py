@@ -1813,6 +1813,110 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         ):
             self.assertIn(needle, js_text)
 
+    def test_v18_resource_net_retry_failed_group_and_mcp_streamable_http_compliance(self):
+        from core.models import ChatMessage
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+
+        # 1. Pure-memory resource net endpoint extracts links/files and respects noise filters.
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "研发群", "member_count": 5}
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda gid, gname, _s, _e: [
+                ChatMessage(datetime(2026, 9, 17, 10, 0), gname, "张三", "[链接] 接口文档 (https://docs.example.com/api)", sender_id="u1", msg_type="link"),
+                ChatMessage(datetime(2026, 9, 17, 10, 2), gname, "李四", "[文件] 发布说明.pdf (1.2 MB)", sender_id="u2", msg_type="file"),
+                ChatMessage(datetime(2026, 9, 17, 10, 4), gname, "广告机器人", "https://spam.example.com", sender_id="bot"),
+            ],
+            self_display_names=lambda _gid: [],
+        )
+        self.manager.settings.update({"ignored_senders": ["广告机器人"], "ignored_keywords": []})
+        st_r, _, body_r = self._raw_request(
+            "POST",
+            "/api/messages/resources",
+            body=json.dumps({
+                "group_ids": ["g1@chatroom"],
+                "start": "2026-09-17T00:00",
+                "end": "2026-09-17T23:59",
+                "resource_type": "all",
+            }).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(st_r, 200)
+        res_data = json.loads(body_r)
+        self.assertTrue(res_data["success"])
+        self.assertEqual(res_data["total"], 2)
+        self.assertEqual(res_data["counts"]["link"], 1)
+        self.assertEqual(res_data["counts"]["file"], 1)
+
+        # 2. Single-group retry endpoint retries only the failed group and merges into existing job.
+        self.manager.summary_jobs["retry-job"] = {
+            "id": "retry-job",
+            "status": "completed",
+            "progress": 100,
+            "message": "总结完成",
+            "provider_id": "p1",
+            "template_id": "general",
+            "keyword": "",
+            "start": "2026-09-17T00:00:00",
+            "end": "2026-09-17T23:59:00",
+            "custom_prompt": "",
+            "recent_limit": None,
+            "redact_pii": False,
+            "results": {"ok@chatroom": {"summary": {"group_name": "正常群", "core_summary": "已有"}, "markdown": "已有"}},
+            "errors": {"g1@chatroom": "临时超时"},
+        }
+        fake_client = SimpleNamespace(
+            profile={"model": "deepseek-chat"},
+            chat=lambda _s, _u: {"content": json.dumps({"core_summary": "重试成功"}, ensure_ascii=False), "usage": {"total_tokens": 20}},
+        )
+        with patch.object(self.manager, "_client", return_value=fake_client):
+            st_retry, _, body_retry = self._raw_request(
+                "POST",
+                "/api/summary/retry-group",
+                body=json.dumps({"id": "retry-job", "group_id": "g1@chatroom"}).encode("utf-8"),
+                headers=auth,
+            )
+        self.assertEqual(st_retry, 200)
+        retry_payload = json.loads(body_retry)
+        self.assertTrue(retry_payload["success"])
+        self.assertIn("g1@chatroom", retry_payload["job"]["results"])
+        self.assertIn("ok@chatroom", retry_payload["job"]["results"])
+        self.assertNotIn("g1@chatroom", retry_payload["job"]["errors"])
+
+        # 3. MCP Streamable HTTP compliance: GET -> 405, DELETE -> 204, POST batch -> list.
+        self.manager.settings.set_mcp(enabled=True, redact_pii=True, rotate_token=True)
+        mcp_token = self.manager.settings.mcp_config()["token"]
+        mcp_headers = {"Content-Type": "application/json", "Authorization": f"Bearer {mcp_token}"}
+        st_get, hdr_get, _ = self._raw_request("GET", "/mcp", headers=mcp_headers)
+        self.assertEqual(st_get, 405)
+        self.assertIn("POST", hdr_get.get("Allow", ""))
+
+        st_del, _, _ = self._raw_request("DELETE", "/mcp", headers=mcp_headers)
+        self.assertEqual(st_del, 204)
+
+        st_batch, _, body_batch = self._raw_request(
+            "POST",
+            "/mcp",
+            body=json.dumps([
+                {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                {"jsonrpc": "2.0", "id": 2, "method": "prompts/list"},
+            ]).encode("utf-8"),
+            headers=mcp_headers,
+        )
+        self.assertEqual(st_batch, 200)
+        batch_data = json.loads(body_batch)
+        self.assertEqual(len(batch_data), 2)
+        self.assertEqual(batch_data[1]["result"]["prompts"][0]["name"], "daily_briefing")
+
+        # 4. Static UI hooks for resource net, single-group retry & session token counter.
+        _, _, html_bytes = self._raw_request("GET", "/")
+        html_text = html_bytes.decode("utf-8")
+        for needle in ('id="tabBtnResources"', 'id="btnExtractResources"', 'id="btnCopyResourcesMd"', 'id="sessionTokenBadge"'):
+            self.assertIn(needle, html_text)
+        _, _, js_bytes = self._raw_request("GET", "/app.js")
+        js_text = js_bytes.decode("utf-8")
+        for needle in ("extractSharedResources", "copyResourcesMarkdown", "retrySummaryGroup", "recordSessionTokens"):
+            self.assertIn(needle, js_text)
+
 
 if __name__ == "__main__":
     unittest.main()

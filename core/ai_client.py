@@ -395,37 +395,37 @@ class CompatibleAIClient:
             # M3 enables reasoning by default. A chat-summary task benefits from
             # direct JSON output and lower latency rather than a visible chain of thought.
             body["thinking"] = {"type": "disabled"}
-        try:
-            payload = self._request(
-                "POST", url, body, timeout=timeout, max_attempts=max_attempts, cancel_event=cancel_event,
-            )
-        except APIClientError as exc:
-            msg = str(exc).lower()
-            if (
-                "response_format" in body
-                and "http 400" in msg
-                and any(
-                    tok in msg
-                    for tok in ("response_format", "json_object", "not support", "unsupported", "不支持")
-                )
-            ):
-                fallback_body = dict(body)
-                fallback_body.pop("response_format", None)
+        request_body = dict(body)
+        for _fallback_step in range(4):
+            try:
                 payload = self._request(
-                    "POST", url, fallback_body, timeout=timeout, max_attempts=max_attempts, cancel_event=cancel_event,
+                    "POST", url, request_body, timeout=timeout, max_attempts=max_attempts, cancel_event=cancel_event,
                 )
-            elif (
-                "temperature" in body
-                and "http 400" in msg
-                and "temperature" in msg
-            ):
-                fallback_body = dict(body)
-                fallback_body.pop("temperature", None)
-                payload = self._request(
-                    "POST", url, fallback_body, timeout=timeout, max_attempts=max_attempts, cancel_event=cancel_event,
-                )
-            else:
-                raise
+                break
+            except APIClientError as exc:
+                msg = str(exc).lower()
+                if "http 400" not in msg:
+                    raise
+                stripped = False
+                if (
+                    "response_format" in request_body
+                    and any(
+                        tok in msg
+                        for tok in ("response_format", "json_object", "not support", "unsupported", "不支持")
+                    )
+                ):
+                    request_body.pop("response_format", None)
+                    stripped = True
+                if "temperature" in request_body and "temperature" in msg:
+                    request_body.pop("temperature", None)
+                    stripped = True
+                if "store" in request_body and "store" in msg:
+                    request_body.pop("store", None)
+                    stripped = True
+                if not stripped:
+                    raise
+        else:
+            raise APIClientError("平台拒绝了当前模型参数组合")
         if not isinstance(payload, dict):
             raise APIClientError("平台返回了格式异常的 JSON 响应")
         error = _error_message(payload)

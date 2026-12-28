@@ -177,7 +177,10 @@
               </span>
               <div><h2>AI 群聊总结</h2><p>每个群分别生成，不混合上下文 · 支持 Ctrl+Enter 快捷开始</p></div>
             </div>
-            <span id="summaryStatus" class="badge badge-gray">等待配置</span>
+            <div class="inline-controls compact">
+              <span id="sessionTokenBadge" class="badge badge-gray hidden" title="本次会话已消耗的 AI Token 累计值">0 Tokens</span>
+              <span id="summaryStatus" class="badge badge-gray">等待配置</span>
+            </div>
           </div>
 
           <div class="ds-prompt-box">
@@ -314,6 +317,7 @@
             <div class="mode-tabs" role="tablist" aria-label="探索模式">
               <button id="tabBtnSearch" type="button" class="mode-tab active" role="tab" aria-selected="true">关键词搜索</button>
               <button id="tabBtnAsk" type="button" class="mode-tab" role="tab" aria-selected="false">问问群聊</button>
+              <button id="tabBtnResources" type="button" class="mode-tab" role="tab" aria-selected="false">资源清单</button>
               <button id="tabBtnPaste" type="button" class="mode-tab" role="tab" aria-selected="false">粘贴文本总结</button>
             </div>
           </div>
@@ -344,6 +348,23 @@
               <span id="askTurnBadge" class="badge badge-gray hidden">0 轮</span>
             </div>
             <div id="askResult" class="ask-result hidden"></div>
+          </div>
+
+          <div id="tabPaneResources" class="tab-pane hidden">
+            <div class="preset-row resource-filter-row" aria-label="资源类型筛选">
+              <button type="button" class="preset-chip preset-active resource-type-chip" data-rtype="all">全部资源</button>
+              <button type="button" class="preset-chip resource-type-chip" data-rtype="link">🔗 网页链接</button>
+              <button type="button" class="preset-chip resource-type-chip" data-rtype="file">📎 群文件</button>
+              <button type="button" class="preset-chip resource-type-chip" data-rtype="miniprogram">🧩 小程序</button>
+              <button type="button" class="preset-chip resource-type-chip" data-rtype="notice">📢 群公告</button>
+              <button type="button" class="preset-chip resource-type-chip" data-rtype="forward">🗂 转发记录</button>
+            </div>
+            <div class="inline-controls">
+              <button id="btnExtractResources" type="button" class="btn btn-primary">提取群内资源（零 AI 费用）</button>
+              <button id="btnCopyResourcesMd" type="button" class="btn btn-tonal hidden">复制 MD 资源清单</button>
+              <span id="resourceCountBadge" class="badge badge-gray">待提取</span>
+            </div>
+            <div id="resourceResults" class="search-results hidden"></div>
           </div>
 
           <div id="tabPanePaste" class="tab-pane hidden">

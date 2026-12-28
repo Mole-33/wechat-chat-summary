@@ -34,7 +34,7 @@ except ImportError:  # pragma: no cover
         pass
 from core.ai_client import APIClientCancelledError, APIClientError, CompatibleAIClient
 from core.autostart import autostart_status, set_autostart
-from core.mcp_server import handle_mcp_request
+from core.mcp_server import handle_mcp_payload, handle_mcp_request
 from core.notifications import notify
 from core.reporter import ReportGenerator
 from core.secure_settings import SettingsStore
@@ -46,6 +46,7 @@ from core.summarizer import (
     _strip_reasoning_blocks,
     ask_group_messages,
     combine_group_summaries,
+    extract_shared_resources,
     filter_messages_by_keyword,
     filter_noise_messages,
     list_summary_templates,
@@ -950,6 +951,128 @@ class GUIStateManager:
                 live_job.setdefault("results", {})["__combined__"] = entry
         return {"success": True, "group_id": "__combined__", "result": copy.deepcopy(entry)}
 
+    def retry_summary_group(self, job_id: str, group_id: str) -> Dict[str, Any]:
+        """Retry one failed group inside an existing completed/failed summary job without re-running succeeded groups."""
+        gid = str(group_id or "").strip()
+        if not gid or gid in {"_global", "__combined__", "__paste__"}:
+            raise ValueError("不支持针对该条目单独重试")
+        job = self.get_summary_job(job_id)
+        if not job:
+            raise ValueError("未找到对应的总结任务")
+        if job.get("status") in {"queued", "running", "cancelling"}:
+            raise ValueError("当前任务仍在运行中，请等待结束后再重试失败群")
+        if not self.reader.connected:
+            raise RuntimeError("请先连接微信账号")
+        start_raw = str(job.get("start") or "").strip()
+        end_raw = str(job.get("end") or "").strip()
+        if not start_raw or not end_raw:
+            raise ValueError("该历史任务缺少起止时间信息，请重新发起总结")
+        start_dt = _parse_datetime(start_raw, "开始时间")
+        end_dt = _parse_datetime(end_raw, "结束时间")
+        group = self._group(gid)
+        provider_id = str(job.get("provider_id") or self.settings.get("active_provider_id", "") or "").strip()
+        client = self._client(provider_id, require_model=True)
+        custom_tpls = self._custom_templates()
+        valid_tpl_ids = self._valid_template_ids()
+        tpl_id = str(job.get("template_id") or self.settings.get("summary_template", "general") or "general").strip().lower()
+        if tpl_id == "auto":
+            gt = self.settings.get("group_templates", {}) or {}
+            bound = str(gt.get(gid) or "").strip().lower()
+            fallback = str(self.settings.get("summary_template", "general") or "general").strip().lower()
+            tpl_id = bound if bound in valid_tpl_ids else (fallback if fallback in valid_tpl_ids else "general")
+        elif tpl_id not in valid_tpl_ids:
+            tpl_id = "general"
+
+        with self._db_lock:
+            if not self.reader.connected:
+                raise RuntimeError("微信数据库已断开，请重新连接")
+            messages = self.reader.read_range(gid, group["name"], start_dt, end_dt)
+        try:
+            engine = getattr(self, "engine", None)
+            if engine is not None:
+                messages = [m for m in messages if not engine.is_system_message(m.content, m.msg_type)]
+            messages = self._apply_noise_filters(messages)
+            result = summarize_messages(
+                client,
+                group["name"],
+                start_dt,
+                end_dt,
+                messages,
+                template_id=tpl_id,
+                custom_prompt=str(job.get("custom_prompt") or ""),
+                keyword=str(job.get("keyword") or ""),
+                recent_limit=job.get("recent_limit"),
+                redact_pii=bool(job.get("redact_pii", False)),
+                self_names=self._self_names_for_group(gid),
+                custom_templates=custom_tpls,
+            )
+        finally:
+            messages.clear()
+
+        entry = {
+            "summary": result,
+            "markdown": summary_to_markdown(result),
+            "wechat_text": summary_to_wechat_text(result),
+        }
+        with self._summary_job_lock:
+            live_job = self.summary_jobs.get(job_id)
+            if live_job is not None:
+                live_job.setdefault("results", {})[gid] = entry
+                if isinstance(live_job.get("errors"), dict):
+                    live_job["errors"].pop(gid, None)
+                live_job["status"] = "completed"
+                live_job["message"] = "单群重试完成"
+                updated_snapshot = copy.deepcopy(live_job)
+            else:
+                updated_snapshot = copy.deepcopy(job)
+        storage = getattr(self, "storage", None)
+        if storage is not None:
+            storage.set_meta(f"last_manual_summary_end:{gid}", end_dt.isoformat())
+        return {"success": True, "group_id": gid, "job": updated_snapshot}
+
+    def extract_resources(
+        self,
+        group_ids: List[str],
+        start: datetime,
+        end: datetime,
+        *,
+        resource_type: str = "all",
+        limit: int = 200,
+        redact_pii: bool = False,
+    ) -> Dict[str, Any]:
+        """Pure-memory zero-LLM resource net extracting shared URLs, files, mini-programs & notices."""
+        if end <= start:
+            raise ValueError("结束时间必须晚于开始时间")
+        clean_gids = list(dict.fromkeys(str(gid).strip() for gid in (group_ids or []) if str(gid or "").strip()))
+        if not clean_gids:
+            raise ValueError("请至少选择一个会话")
+        if not self.reader.connected:
+            raise RuntimeError("请先连接微信账号")
+        collected: List[Any] = []
+        engine = getattr(self, "engine", None)
+        try:
+            for gid in clean_gids:
+                group = self._group(gid)
+                with self._db_lock:
+                    if not self.reader.connected:
+                        raise RuntimeError("微信数据库已断开，请重新连接")
+                    msgs = self.reader.read_range(gid, group["name"], start, end)
+                if engine is not None:
+                    msgs = [m for m in msgs if not engine.is_system_message(m.content, m.msg_type)]
+                msgs = self._apply_noise_filters(msgs)
+                collected.extend(msgs)
+            res = extract_shared_resources(
+                collected,
+                resource_type=resource_type,
+                redact_pii=bool(redact_pii),
+                limit=limit,
+            )
+            res["success"] = True
+            res["scanned_messages"] = len(collected)
+            return res
+        finally:
+            collected.clear()
+
     def _self_names_for_group(self, group_id: str) -> List[str]:
         names: List[str] = []
         reader = getattr(self, "reader", None)
@@ -1577,6 +1700,11 @@ class GUIStateManager:
                 "provider_id": provider_id,
                 "template_id": "auto" if use_per_group_templates else effective_template,
                 "keyword": clean_keyword,
+                "start": start.isoformat(timespec="seconds"),
+                "end": end.isoformat(timespec="seconds"),
+                "custom_prompt": effective_custom_prompt,
+                "recent_limit": effective_recent_limit,
+                "redact_pii": effective_redact,
                 "created_at": datetime.now().isoformat(timespec="seconds"),
                 "automatic": automatic,
             }
@@ -2008,6 +2136,10 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
         return True
 
     def _payload(self) -> Dict[str, Any]:
+        parsed = self._raw_json_payload()
+        return parsed if isinstance(parsed, dict) else {}
+
+    def _raw_json_payload(self) -> Any:
         raw_length = self.headers.get("Content-Length", "0")
         try:
             length = int(raw_length)
@@ -2018,8 +2150,30 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
         if length > 2_000_000:
             raise ValueError("请求内容过大")
         raw = self.rfile.read(length) if length else b"{}"
-        parsed = json.loads(raw.decode("utf-8"))
-        return parsed if isinstance(parsed, dict) else {}
+        return json.loads(raw.decode("utf-8"))
+
+    def _check_mcp_auth(self, manager: GUIStateManager, req_id: Any = None) -> Optional[Dict[str, Any]]:
+        mcp_cfg = manager.settings.mcp_config()
+        if not mcp_cfg.get("enabled"):
+            self._json(
+                {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32001, "message": "本地 MCP 服务未启用，请在看板设置中开启"}},
+                403,
+            )
+            return None
+        expected_mcp = str(mcp_cfg.get("token") or "")
+        auth_header = str(self.headers.get("Authorization") or "").strip()
+        bearer = (
+            auth_header[7:].strip()
+            if auth_header.lower().startswith("bearer ")
+            else str(self.headers.get("X-MCP-Token") or "").strip()
+        )
+        if not expected_mcp or not bearer or not hmac.compare_digest(bearer, expected_mcp):
+            self._json(
+                {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32002, "message": "无效的 MCP Bearer 令牌"}},
+                401,
+            )
+            return None
+        return mcp_cfg
 
     def _error(self, exc: Exception):
         if isinstance(exc, (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)):
@@ -2061,6 +2215,21 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/heartbeat":
                 return self._json({"status": "ok", "app_name": APP_NAME, "version": APP_VERSION})
+            if path == "/mcp":
+                if self._check_mcp_auth(manager) is None:
+                    return
+                body = json.dumps(
+                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32000, "message": "Streamable HTTP MCP server accepts POST JSON-RPC 2.0 requests"}},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                self.send_response(405)
+                self.send_header("Allow", "POST, DELETE")
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self._send_security_headers()
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if path == "/api/status":
                 return self._json(manager.status())
             if path == "/api/accounts":
@@ -2285,6 +2454,24 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._error(exc)
 
+    def do_DELETE(self):
+        path = urllib.parse.urlparse(self.path).path
+        if not self._validate_request_security(path=path, is_mutation=True):
+            return
+        manager = self._state
+        try:
+            if path == "/mcp":
+                if self._check_mcp_auth(manager) is None:
+                    return
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self._send_security_headers()
+                self.end_headers()
+                return
+            self.send_error(404)
+        except Exception as exc:
+            self._error(exc)
+
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
         if not self._validate_request_security(path=path, is_mutation=True):
@@ -2292,17 +2479,13 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
 
         manager = self._state
         try:
-            payload = self._payload()
             if path == "/mcp":
-                mcp_cfg = manager.settings.mcp_config()
-                if not mcp_cfg.get("enabled"):
-                    return self._json({"jsonrpc": "2.0", "id": payload.get("id"), "error": {"code": -32001, "message": "本地 MCP 服务未启用，请在看板设置中开启"}}, 403)
-                expected_mcp = str(mcp_cfg.get("token") or "")
-                auth_header = str(self.headers.get("Authorization") or "").strip()
-                bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else str(self.headers.get("X-MCP-Token") or "").strip()
-                if not expected_mcp or not bearer or not hmac.compare_digest(bearer, expected_mcp):
-                    return self._json({"jsonrpc": "2.0", "id": payload.get("id"), "error": {"code": -32002, "message": "无效的 MCP Bearer 令牌"}}, 401)
-                rpc_resp = handle_mcp_request(manager, payload, redact_pii=bool(mcp_cfg.get("redact_pii", True)))
+                raw_payload = self._raw_json_payload()
+                req_id = raw_payload.get("id") if isinstance(raw_payload, dict) else None
+                mcp_cfg = self._check_mcp_auth(manager, req_id=req_id)
+                if mcp_cfg is None:
+                    return
+                rpc_resp = handle_mcp_payload(manager, raw_payload, redact_pii=bool(mcp_cfg.get("redact_pii", True)))
                 if rpc_resp is None:
                     self.send_response(202)
                     self.send_header("Content-Length", "0")
@@ -2310,6 +2493,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     self.end_headers()
                     return
                 return self._json(rpc_resp, 200)
+            payload = self._payload()
             if path == "/api/wechat/connect":
                 return self._json(manager.connect(str(payload.get("account") or "")))
             if path == "/api/wechat/disconnect":
@@ -2452,6 +2636,10 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 provider_id = str(payload.get("provider_id") or "").strip()
                 custom_prompt = str(payload.get("custom_prompt") or "").strip()[:800]
                 return self._json(manager.combine_summary_job(job_id, provider_id=provider_id, custom_prompt=custom_prompt))
+            if path == "/api/summary/retry-group":
+                job_id = str(payload.get("id") or payload.get("job_id") or "").strip()
+                group_id = str(payload.get("group_id") or "").strip()
+                return self._json(manager.retry_summary_group(job_id, group_id))
             if path == "/api/summary/text":
                 raw_text = str(payload.get("text") or "")
                 title = str(payload.get("title") or "粘贴文本")
@@ -2731,6 +2919,25 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 except (TypeError, ValueError):
                     limit = 200
                 return self._json(manager.search_messages(group_ids, start, end, keyword, limit=limit))
+            if path == "/api/messages/resources":
+                start = _parse_datetime(payload.get("start"), "开始时间")
+                end = _parse_datetime(payload.get("end"), "结束时间")
+                raw_group_ids = payload.get("group_ids")
+                if raw_group_ids is not None and not isinstance(raw_group_ids, list):
+                    raise ValueError("群聊列表格式无效")
+                group_ids = [str(gid).strip() for gid in (raw_group_ids or []) if str(gid or "").strip()]
+                resource_type = str(payload.get("resource_type") or "all").strip().lower()
+                try:
+                    limit = int(payload.get("limit") or 200)
+                except (TypeError, ValueError):
+                    limit = 200
+                redact_pii = bool(payload.get("redact_pii", False))
+                return self._json(
+                    manager.extract_resources(
+                        group_ids, start, end,
+                        resource_type=resource_type, limit=limit, redact_pii=redact_pii,
+                    )
+                )
             if path == "/api/chat/ask":
                 start = _parse_datetime(payload.get("start"), "开始时间")
                 end = _parse_datetime(payload.get("end"), "结束时间")

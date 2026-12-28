@@ -7,7 +7,12 @@ from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from config import APP_NAME, APP_VERSION
-from core.summarizer import redact_sensitive_text, summarize_messages, summary_to_markdown
+from core.summarizer import (
+    extract_shared_resources,
+    redact_sensitive_text,
+    summarize_messages,
+    summary_to_markdown,
+)
 
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
@@ -100,10 +105,48 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "group_id": {"type": "string", "description": "会话 ID"},
                 "start": {"type": "string", "description": "开始时间 ISO 格式，默认今天 00:00"},
                 "end": {"type": "string", "description": "结束时间 ISO 格式，默认当前时间"},
-                "template_id": {"type": "string", "description": "场景模板：general/work/tech/info/study/casual"},
+                "template_id": {"type": "string", "description": "场景模板：general/work/tech/info/study/casual 或自定义模板 ID"},
             },
             "required": ["group_id"],
         },
+    },
+    {
+        "name": "extract_resources",
+        "description": "零 AI 费用纯内存提取指定会话中分享的网页链接、群文件、小程序、群公告与转发记录清单。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "group_ids": {"type": "array", "items": {"type": "string"}, "description": "会话 ID 列表，留空默认使用已选会话"},
+                "start": {"type": "string", "description": "开始时间 ISO 格式，默认近 7 天"},
+                "end": {"type": "string", "description": "结束时间 ISO 格式，默认当前时间"},
+                "resource_type": {"type": "string", "description": "筛选类型：all/link/file/miniprogram/notice/forward，默认 all"},
+                "limit": {"type": "integer", "description": "最大返回条数（1-300，默认 100）"},
+            },
+        },
+    },
+]
+
+MCP_PROMPTS: List[Dict[str, Any]] = [
+    {
+        "name": "daily_briefing",
+        "description": "生成今日已选微信群聊的高管速览日报（含核心结论、待办与资源链接）",
+        "arguments": [
+            {"name": "focus", "description": "可选：重点关注的话题或项目关键词", "required": False},
+        ],
+    },
+    {
+        "name": "action_items_audit",
+        "description": "排查近 24 小时微信群聊中与我相关及未明确负责人的待办事项",
+        "arguments": [
+            {"name": "owner", "description": "可选：筛选特定负责人姓名", "required": False},
+        ],
+    },
+    {
+        "name": "weekly_review",
+        "description": "结合近 7 天周榜统计与群内共享资源整理本周群聊复盘",
+        "arguments": [
+            {"name": "group_name", "description": "可选：指定群聊名称关键字", "required": False},
+        ],
     },
 ]
 
@@ -154,11 +197,20 @@ def handle_mcp_request(
     if method == "initialize":
         return _rpc_result(req_id, {
             "protocolVersion": MCP_PROTOCOL_VERSION,
-            "capabilities": {"tools": {"listChanged": False}},
+            "capabilities": {
+                "tools": {"listChanged": False},
+                "prompts": {"listChanged": False},
+            },
             "serverInfo": {"name": "wechat-ai-summary", "title": APP_NAME, "version": APP_VERSION},
         })
     if method == "tools/list":
         return _rpc_result(req_id, {"tools": MCP_TOOLS})
+    if method == "prompts/list":
+        return _rpc_result(req_id, {"prompts": MCP_PROMPTS})
+    if method == "prompts/get":
+        p_name = str(params.get("name") or "").strip()
+        p_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        return _handle_prompt_get(req_id, p_name, p_args)
     if method != "tools/call":
         return _rpc_error(req_id, -32601, f"Method not found: {method}")
 
@@ -169,6 +221,62 @@ def handle_mcp_request(
         return _rpc_result(req_id, _tool_text(data))
     except Exception as exc:
         return _rpc_result(req_id, _tool_text(f"Error: {exc}", is_error=True))
+
+
+def _handle_prompt_get(req_id: Any, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    if name == "daily_briefing":
+        focus = str(args.get("focus") or "").strip()
+        extra = f"，重点聚焦「{focus}」相关进展" if focus else ""
+        text = (
+            f"请依次调用 list_chats(selected_only=true)、summarize_group 与 extract_resources，"
+            f"为我整理今天已选微信群聊的高管速览日报{extra}，输出核心结论、待办负责人与重要链接清单。"
+        )
+        return _rpc_result(req_id, {
+            "description": "今日已选微信群聊高管速览日报",
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+        })
+    if name == "action_items_audit":
+        owner = str(args.get("owner") or "").strip()
+        who = f"「{owner}」" if owner else "我与团队成员"
+        text = (
+            f"请调用 list_chats(selected_only=true) 和 ask_group，盘点近 24 小时微信群聊中涉及{who}的全部待办事项、"
+            "截止时间与风险卡点，并标注每条待办的原文依据。"
+        )
+        return _rpc_result(req_id, {
+            "description": "近 24 小时群聊待办排查",
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+        })
+    if name == "weekly_review":
+        gname = str(args.get("group_name") or "").strip()
+        scope = f"名称包含「{gname}」的群聊" if gname else "已选群聊"
+        text = (
+            f"请调用 list_chats、get_period_stats(days=7) 与 extract_resources(resource_type='all')，"
+            f"为{scope}汇总近 7 天活跃趋势、核心贡献成员与群内分享的关键文档/链接清单。"
+        )
+        return _rpc_result(req_id, {
+            "description": "近 7 天群聊周度复盘",
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+        })
+    return _rpc_error(req_id, -32602, f"Unknown prompt: {name}")
+
+
+def handle_mcp_payload(
+    manager: Any,
+    payload: Any,
+    *,
+    redact_pii: bool = True,
+) -> Optional[Any]:
+    """Handle either a single JSON-RPC 2.0 request dict or a JSON-RPC 2.0 batch list."""
+    if isinstance(payload, list):
+        if not payload:
+            return _rpc_error(None, -32600, "Invalid empty JSON-RPC 2.0 batch")
+        responses = []
+        for item in payload[:32]:
+            resp = handle_mcp_request(manager, item, redact_pii=redact_pii)
+            if resp is not None:
+                responses.append(resp)
+        return responses if responses else None
+    return handle_mcp_request(manager, payload, redact_pii=redact_pii)
 
 
 def _resolve_group_ids(manager: Any, raw_ids: Any) -> List[str]:
@@ -320,5 +428,26 @@ def _dispatch_tool(
             return summary_to_markdown(result)
         finally:
             msgs.clear()
+
+    if tool_name == "extract_resources":
+        group_ids = _resolve_group_ids(manager, args.get("group_ids"))
+        end = _parse_iso_or_default(args.get("end"), now)
+        start = _parse_iso_or_default(args.get("start"), end - timedelta(days=7))
+        rtype = str(args.get("resource_type") or "all").strip().lower()
+        limit = max(1, min(int(args.get("limit") or 100), 300))
+        extractor = getattr(manager, "extract_resources", None)
+        if callable(extractor):
+            return extractor(group_ids, start, end, resource_type=rtype, limit=limit, redact_pii=redact_pii)
+        if not getattr(manager.reader, "connected", False):
+            raise RuntimeError("请先在看板中连接微信账号")
+        collected = []
+        for gid in group_ids:
+            group = manager._group(gid)
+            with manager._db_lock:
+                collected.extend(manager.reader.read_range(gid, group["name"], start, end))
+        try:
+            return extract_shared_resources(collected, resource_type=rtype, redact_pii=redact_pii, limit=limit)
+        finally:
+            collected.clear()
 
     raise ValueError(f"Unknown MCP tool: {tool_name}")

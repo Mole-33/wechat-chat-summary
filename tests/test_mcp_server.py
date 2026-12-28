@@ -8,7 +8,7 @@ import unittest
 from datetime import datetime
 from types import SimpleNamespace
 
-from core.mcp_server import MCP_TOOLS, handle_mcp_request
+from core.mcp_server import MCP_PROMPTS, MCP_TOOLS, handle_mcp_payload, handle_mcp_request
 from core.models import ChatMessage
 from core.stats_engine import StatsEngine
 
@@ -75,7 +75,26 @@ class TestMCPServer(unittest.TestCase):
         self.assertIn("list_chats", tool_names)
         self.assertIn("get_recent_messages", tool_names)
         self.assertIn("get_period_stats", tool_names)
+        self.assertIn("extract_resources", tool_names)
         self.assertIn("summarize_group", tool_names)
+
+        # prompts capability & prompts/list + prompts/get + JSON-RPC batch
+        self.assertIn("prompts", init_res["result"]["capabilities"])
+        prompts_res = handle_mcp_request(mgr, {"jsonrpc": "2.0", "id": 4, "method": "prompts/list"})
+        self.assertEqual(len(prompts_res["result"]["prompts"]), len(MCP_PROMPTS))
+        p_get = handle_mcp_request(mgr, {
+            "jsonrpc": "2.0", "id": 5, "method": "prompts/get",
+            "params": {"name": "daily_briefing", "arguments": {"focus": "发版"}},
+        })
+        self.assertIn("发版", p_get["result"]["messages"][0]["content"]["text"])
+
+        batch = handle_mcp_payload(mgr, [
+            {"jsonrpc": "2.0", "id": 20, "method": "ping"},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 21, "method": "prompts/list"},
+        ])
+        self.assertEqual(len(batch), 2)
+        self.assertEqual([item["id"] for item in batch], [20, 21])
 
     def test_tools_call_list_chats_recent_messages_pii_redaction_and_search(self):
         mgr = self._make_manager()
@@ -124,6 +143,15 @@ class TestMCPServer(unittest.TestCase):
         payload_p = json.loads(r_p["result"]["content"][0]["text"])
         self.assertEqual(payload_p["days_covered"], 2)
         self.assertEqual(payload_p["total_messages"], 9)
+
+        # extract_resources tool works cleanly via fallback reader path
+        r_res = handle_mcp_request(mgr, {
+            "jsonrpc": "2.0", "id": 126, "method": "tools/call",
+            "params": {"name": "extract_resources", "arguments": {"group_ids": ["g1@chatroom"], "resource_type": "all"}},
+        })
+        payload_res = json.loads(r_res["result"]["content"][0]["text"])
+        self.assertIn("resources", payload_res)
+        self.assertIn("counts", payload_res)
 
         # Unknown tool returns structured isError tool result
         r4 = handle_mcp_request(mgr, {

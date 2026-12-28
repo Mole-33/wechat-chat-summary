@@ -944,6 +944,41 @@ class TestStatsAndPrivacy(unittest.TestCase):
             self.assertEqual(period.member_stats[0].message_count, 3)
             self.assertEqual(period.peak_hour, 10)
 
+    def test_v18_extract_shared_resources_and_model_provenance(self):
+        import json
+        from core.summarizer import extract_shared_resources, summarize_messages
+
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 9, 0), "研发群", "张三", "[链接] DeepSeek 文档 (https://api-docs.deepseek.com/zh-cn/)", sender_id="u1", msg_type="link"),
+            ChatMessage(datetime(2026, 9, 17, 9, 5), "研发群", "李四", "[文件] 架构评审.pdf (2.4 MB)", sender_id="u2", msg_type="file"),
+            ChatMessage(datetime(2026, 9, 17, 9, 10), "研发群", "王五", "[小程序] 腾讯文档：Q4排期", sender_id="u3", msg_type="miniprogram"),
+            ChatMessage(datetime(2026, 9, 17, 9, 15), "研发群", "群主", "[群公告] 本周五晚 8 点升级维护", sender_id="u4", msg_type="notice"),
+            ChatMessage(datetime(2026, 9, 17, 9, 20), "研发群", "张三", "也可以看 https://api-docs.deepseek.com/zh-cn/ 重复链接应去重", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 9, 25), "研发群", "赵六", "参考仓库 https://github.com/Mole-33/wechat-chat-summary", sender_id="u5"),
+        ]
+        all_res = extract_shared_resources(msgs, resource_type="all")
+        self.assertEqual(all_res["counts"]["link"], 2)
+        self.assertEqual(all_res["counts"]["file"], 1)
+        self.assertEqual(all_res["counts"]["miniprogram"], 1)
+        self.assertEqual(all_res["counts"]["notice"], 1)
+        self.assertEqual(all_res["total"], 5)
+        self.assertEqual(all_res["resources"][0]["domain"], "github.com")
+
+        files_only = extract_shared_resources(msgs, resource_type="file")
+        self.assertEqual(files_only["total"], 1)
+        self.assertEqual(files_only["resources"][0]["value"], "架构评审.pdf (2.4 MB)")
+
+        class ModelClient:
+            profile = {"model": "deepseek-chat"}
+
+            def chat(self, _s, _u):
+                return {"content": json.dumps({"core_summary": "汇总完成"}, ensure_ascii=False), "usage": {"total_tokens": 25}}
+
+        out = summarize_messages(
+            ModelClient(), "研发群", datetime(2026, 9, 17, 9, 0), datetime(2026, 9, 17, 10, 0), msgs,
+        )
+        self.assertEqual(out["model"], "deepseek-chat")
+
 
 if __name__ == "__main__":
     unittest.main()

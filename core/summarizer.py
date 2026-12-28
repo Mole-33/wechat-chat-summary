@@ -33,6 +33,9 @@ _SECRET_TOKEN_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{16,}|ghp_[A-Za-z0-9]{20,}
 _BANK_CARD_RE = re.compile(r"(?<!\d)(\d{4})\d{8,11}(\d{4})(?!\d)")
 _URL_EXTRACT_RE = re.compile(r"https?://[^\s<>\"'\]）】》]+", re.I)
 _RICH_FILE_RE = re.compile(r"^\[文件\]\s+(.+)$")
+_RICH_MINIPROG_RE = re.compile(r"^\[小程序\]\s+(.+)$")
+_RICH_NOTICE_RE = re.compile(r"^\[群公告\]\s+(.+)$", re.S)
+_RICH_FORWARD_RE = re.compile(r"^\[转发聊天记录\]\s+(.+)$")
 _RICH_LINK_RE = re.compile(r"^\[链接\]\s+(.+?)\s+\((https?://[^)\s]+)\)$", re.I)
 _ASK_TOKEN_RE = re.compile(r"[A-Za-z0-9_.\-]{2,}|[\u4e00-\u9fff]{2,}")
 
@@ -729,6 +732,103 @@ def _extract_deterministic_links_files(
     return found
 
 
+def extract_shared_resources(
+    messages: Iterable[ChatMessage],
+    *,
+    resource_type: str = "all",
+    redact_pii: bool = False,
+    limit: int = 200,
+) -> Dict[str, Any]:
+    """Deterministically harvest shared links, files, mini-programs, notices & forwards with zero LLM cost."""
+    wanted = str(resource_type or "all").strip().lower()
+    if wanted not in {"all", "link", "file", "miniprogram", "notice", "forward"}:
+        wanted = "all"
+    cap = max(1, min(int(limit or 200), 500))
+    items: List[Dict[str, str]] = []
+    counts = {"link": 0, "file": 0, "miniprogram": 0, "notice": 0, "forward": 0}
+    seen_keys: set = set()
+
+    def _add(rtype: str, label: str, title: str, value: str, msg: ChatMessage) -> None:
+        clean_val = str(value or "").strip()
+        clean_title = str(title or "").strip()
+        if not clean_val:
+            return
+        if redact_pii:
+            clean_val = redact_sensitive_text(clean_val)
+            clean_title = redact_sensitive_text(clean_title)
+        dedup_key = f"{rtype}:{clean_val.casefold()}"
+        if dedup_key in seen_keys:
+            return
+        seen_keys.add(dedup_key)
+        counts[rtype] = counts.get(rtype, 0) + 1
+        if wanted != "all" and wanted != rtype:
+            return
+        domain = ""
+        if rtype == "link":
+            try:
+                domain = (urllib.parse.urlsplit(clean_val).hostname or "").lower()
+            except Exception:
+                domain = ""
+        items.append({
+            "type": rtype,
+            "label": label,
+            "title": clean_title or clean_val,
+            "value": clean_val,
+            "domain": domain,
+            "sender": str(msg.sender_nickname or "群友"),
+            "group": str(msg.group_name or ""),
+            "time": f"{msg.timestamp:%Y-%m-%d %H:%M:%S}",
+        })
+
+    ordered = sorted(
+        (m for m in (messages or []) if str(getattr(m, "content", "") or "").strip()),
+        key=lambda m: (m.timestamp, m.id or 0),
+        reverse=True,
+    )
+    for msg in ordered:
+        raw = str(msg.content or "").strip()
+        m_file = _RICH_FILE_RE.match(raw)
+        if m_file:
+            fname = m_file.group(1).strip()
+            _add("file", "文件", fname, fname, msg)
+            continue
+        m_link = _RICH_LINK_RE.match(raw)
+        if m_link:
+            title = m_link.group(1).strip()
+            url = m_link.group(2).strip().rstrip(".,;!?，。；！？")
+            _add("link", "链接", title, url, msg)
+            continue
+        m_mini = _RICH_MINIPROG_RE.match(raw)
+        if m_mini:
+            body = m_mini.group(1).strip()
+            _add("miniprogram", "小程序", body, body, msg)
+            continue
+        m_notice = _RICH_NOTICE_RE.match(raw)
+        if m_notice:
+            body = m_notice.group(1).strip()[:240]
+            _add("notice", "群公告", body, body, msg)
+            continue
+        m_fwd = _RICH_FORWARD_RE.match(raw)
+        if m_fwd:
+            body = m_fwd.group(1).strip()
+            _add("forward", "转发记录", body, body, msg)
+            continue
+        for u_match in _URL_EXTRACT_RE.finditer(raw):
+            url = u_match.group(0).strip().rstrip(".,;!?，。；！？)")
+            if len(url) >= 10:
+                context_title = raw.replace(url, "").strip(" ：:-—\n\t")[:60]
+                _add("link", "链接", context_title or url, url, msg)
+
+    truncated = len(items) > cap
+    return {
+        "resource_type": wanted,
+        "total": len(items),
+        "truncated": truncated,
+        "counts": counts,
+        "resources": items[:cap],
+    }
+
+
 _PASTE_BRACKET_RE = re.compile(
     r"^\[(?:(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s+)?(\d{1,2}:\d{2}(?::\d{2})?)\]\s*([^:：\n]{1,40})[:：]\s*(.*)$"
 )
@@ -1060,6 +1160,9 @@ def summarize_messages(
     result["usage"] = usage_totals
     result["template_id"] = resolved_template_id
     result["template_name"] = template_meta["name"]
+    model_name = str(profile.get("model") or "").strip()
+    if model_name:
+        result["model"] = model_name
     if clean_keyword:
         result["keyword"] = clean_keyword
     if redact_pii:

@@ -512,6 +512,33 @@ class TestCompatibleAIClient(unittest.TestCase):
             self.assertEqual(store.get("selected_groups"), [])
             self.assertEqual(store.get("first_backfill"), {})
 
+    def test_chat_multi_param_http_400_fallback_strips_response_format_and_temperature(self):
+        client = CompatibleAIClient({
+            "kind": "openai",
+            "base_url": "https://api.example/v1",
+            "api_key": "sk-test",
+            "model": "custom-reasoning-x",
+            "json_mode": True,
+        })
+        seen_bodies = []
+
+        def fake_request(_method, _url, payload=None, **_kwargs):
+            seen_bodies.append(dict(payload or {}))
+            if "response_format" in (payload or {}):
+                raise APIClientError("平台返回 HTTP 400：response_format json_object is not supported")
+            if "temperature" in (payload or {}):
+                raise APIClientError("平台返回 HTTP 400：temperature is not supported for this model")
+            return {"choices": [{"message": {"content": '{"core_summary": "ok"}'}}], "usage": {"total_tokens": 12}}
+
+        with patch.object(client, "_request", side_effect=fake_request):
+            res = client.chat("sys", "usr", json_mode=True)
+        self.assertEqual(res["content"], '{"core_summary": "ok"}')
+        self.assertEqual(len(seen_bodies), 3)
+        self.assertIn("response_format", seen_bodies[0])
+        self.assertNotIn("response_format", seen_bodies[1])
+        self.assertIn("temperature", seen_bodies[1])
+        self.assertNotIn("temperature", seen_bodies[2])
+
 
 if __name__ == "__main__":
     unittest.main()

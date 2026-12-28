@@ -166,3 +166,7 @@ v1.8 内置只读 MCP Server、单聊私聊支持、本机 Ollama/LM Studio 一�
 - 新增 **全局降噪过滤规则**（`POST /api/settings/filters`）：支持自定义排除发言人/机器人与干扰水群词，在发言统计、本地搜索、AI 问答、AI 总结与 MCP 读取全链路本地生效，降低 Token 消耗并提升总结信噪比。
 - 新增 **可复用自定义总结模板管理**（`POST /api/templates/save` / `delete`）：可将任意自定义提示词保存为命名模板（最多 20 套），支持分群绑定、MCP 指定调用与配置备份无损导入导出（删除时自动清理关联引用）。
 - 新增 **多日累计周榜 / 月榜统计**（`GET /api/stats/range` 及 MCP 7 号工具 `get_period_stats`）：排行榜新增「单日统计 / 近 7 天周榜 / 近 30 天月榜」切换，基于本地 SQLite 聚合缓存零正文落盘汇总周期榜单与 24 小时活跃分布，且联网时自动刷新当日缓存。
+- 新增 **零 AI 费用「资源清单」提取器**（`POST /api/messages/resources` 及 MCP 8 号工具 `extract_resources`）：借鉴 `driftnet` 理念，纯内存一键聚合跨群分享的网页链接（自动提取域名并去重）、群文件、小程序、群公告与转发记录，支持按类型筛选与一键复制 Markdown 资源表。
+- 升级 **MCP Streamable HTTP (2025-03-26) 协议兼容性**：新增 `prompts` 能力（`prompts/list`、`prompts/get`，内置 `daily_briefing`、`action_items_audit`、`weekly_review` 3 套开箱即用提示词模板）、支持 JSON-RPC 2.0 批处理请求数组，并规范响应 `GET /mcp`（405 + `Allow`）与 `DELETE /mcp`（204）。
+- 新增 **多群失败单群一键重试**（`POST /api/summary/retry-group`）：多群总结遇到单群网络或限流失败时，错误条直接提供「🔄 仅重试此群」按钮，复原原任务参数单群重跑并无缝合入当前结果，不再重复消耗已成功群聊的 Token。
+- 增强 **AI 网关多参数降级容错与模型/Token 透明化**：`CompatibleAIClient.chat()` 升级为多轮参数剥离回退（同时兼容不支持 `response_format`、`temperature` 或 `store` 的推理模型与兼容网关）；总结卡片透出生成模型徽章，顶部新增本次会话累计 Token 消耗计数器。
