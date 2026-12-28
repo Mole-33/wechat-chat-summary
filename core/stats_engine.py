@@ -18,12 +18,14 @@ _SYSTEM_REGEXES = (
     re.compile(r"^.{1,60}(?:加入了群聊|通过扫描.{1,40}分享的二维码加入群聊|扫码加入群聊)$"),
     re.compile(r"^.{1,60}(?:将.{1,40}移出了群聊|被移出了群聊|移出群聊)$"),
     re.compile(r'^(?:你|".{1,40}"|“[^”]{1,40}”|.{1,30})邀请(?:".{1,40}"|“[^”]{1,40}”|.{1,30})加入了群聊$'),
-    re.compile(r'^(?:你|".{1,40}"|“[^”]{1,40}”|.{1,40})撤回了一条消息(?:[，,].{0,40})?$'),
+    re.compile(r'^(?:你|".{1,40}"|“[^”]{1,40}”|.{1,40})撤回了一条消息(?:[，,\s].{0,40})?$'),
     re.compile(r'^(?:我|你|".{1,40}"|“[^”]{1,40}”)拍了拍(?:自己|我|".{1,40}"|“[^”]{1,40}”).{0,30}$'),
     re.compile(r'^.{1,40}修改群名为[“"].{1,60}[”"]$'),
+    re.compile(r'^.{1,40}(?:修改了群公告|发布了一条群公告|开启了群待办|关闭了群待办)$'),
+    re.compile(r'^(?:你已成为新群主|.{1,40}将群主转让给了.{1,40})$'),
     re.compile(r"^群主已(?:开启|关闭)群聊邀请确认$"),
     re.compile(r"^.{1,40}解散了群聊$"),
-    re.compile(r"^(?:以上是打招呼的内容|你们已经是好友了，现在可以开始聊天了|.{1,40}加入了群聊，快和他打招呼吧)$"),
+    re.compile(r"^(?:以下为新消息|以上是历史消息|以上是打招呼的内容|你们已经是好友了，现在可以开始聊天了|.{1,40}加入了群聊，快和他打招呼吧)$"),
 )
 
 
@@ -61,7 +63,7 @@ class StatsEngine:
         ]
 
         total_messages = len(valid_messages)
-        total_words = sum(m.word_count for m in valid_messages)
+        total_words = 0
 
         # 按群员身份分组聚合。昵称可能重复，“未知成员”也可能对应多人；
         # 有 sender_id 时必须用稳定身份聚合，避免把不同成员错误合并。
@@ -81,10 +83,13 @@ class StatsEngine:
             sender_id = str(m.sender_id).strip() if m.sender_id is not None else ""
             member_key = f"id:{sender_id}" if sender_id else f"nickname:{nick}"
             info = member_dict[member_key]
-            info["nickname"] = nick
+            if info["count"] == 0 or nick not in ("未知昵称", "未知成员") or info["nickname"] in ("未知昵称", "未知成员"):
+                info["nickname"] = nick
             info["member_key"] = member_key
+            wc = m.word_count
+            total_words += wc
             info["count"] += 1
-            info["words"] += m.word_count
+            info["words"] += wc
             time_str = m.time_str
             if info["first_time"] is None or time_str < info["first_time"]:
                 info["first_time"] = time_str
@@ -107,7 +112,9 @@ class StatsEngine:
                 last_msg_time=info["last_time"],
             ))
 
-        member_stats.sort(key=lambda x: (x.message_count, x.total_words), reverse=True)
+        member_stats.sort(
+            key=lambda x: (-x.message_count, -x.total_words, x.first_msg_time or "99:99:99", x.nickname)
+        )
         for idx, stat in enumerate(member_stats, 1):
             stat.rank = idx
 

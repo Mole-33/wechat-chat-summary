@@ -36,6 +36,42 @@ class StorageManager:
         finally:
             conn.close()
 
+    @contextlib.contextmanager
+    def _read_snapshot(self):
+        """Hold one consistent WAL read snapshot across multi-table SELECT queries."""
+        conn = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+            conn.execute("BEGIN")
+            yield conn
+        finally:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.DatabaseError:
+                pass
+            conn.close()
+
+    @contextlib.contextmanager
+    def _write_transaction(self):
+        """Acquire a write lock upfront with BEGIN IMMEDIATE to avoid WAL upgrade SQLITE_BUSY."""
+        conn = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.DatabaseError:
+                pass
+            raise
+        finally:
+            conn.close()
+
     def init_db(self) -> None:
         with self._get_connection() as conn:
             try:
@@ -82,6 +118,8 @@ class StorageManager:
                 );
                 CREATE INDEX IF NOT EXISTS idx_daily_group_stats_group_date
                     ON daily_group_stats(group_id, date_str DESC);
+                CREATE INDEX IF NOT EXISTS idx_daily_member_stats_group_date_rank
+                    ON daily_member_stats(group_id, date_str, rank_no);
                 """
             )
             columns = {
@@ -121,7 +159,7 @@ class StorageManager:
 
     def replace_daily_summary(self, group_id: str, summary: GroupDailySummary) -> None:
         """Replace one day's aggregates without persisting any message content."""
-        with self._get_connection() as conn:
+        with self._write_transaction() as conn:
             conn.execute(
                 """INSERT INTO daily_group_stats
                 (group_id, group_name, date_str, total_messages, total_members,
@@ -167,10 +205,9 @@ class StorageManager:
                 "INSERT INTO daily_hour_stats(group_id,date_str,hour_no,message_count) VALUES(?,?,?,?)",
                 [(group_id, summary.date_str, hour, count) for hour, count in summary.hourly_distribution.items()],
             )
-            conn.commit()
 
     def get_daily_summary(self, group_id: str, date_str: str) -> Optional[GroupDailySummary]:
-        with self._get_connection() as conn:
+        with self._read_snapshot() as conn:
             group = conn.execute(
                 "SELECT * FROM daily_group_stats WHERE group_id=? AND date_str=?",
                 (group_id, date_str),
@@ -241,13 +278,12 @@ class StorageManager:
 
     def set_meta(self, key: str, value) -> None:
         encoded = json.dumps(value, ensure_ascii=False)
-        with self._get_connection() as conn:
+        with self._write_transaction() as conn:
             conn.execute(
                 """INSERT INTO app_meta(meta_key,meta_value) VALUES(?,?)
                 ON CONFLICT(meta_key) DO UPDATE SET meta_value=excluded.meta_value""",
                 (key, encoded),
             )
-            conn.commit()
 
     def get_meta(self, key: str, default=None):
         with self._get_connection() as conn:

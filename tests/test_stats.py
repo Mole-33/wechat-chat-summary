@@ -146,6 +146,147 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertEqual(result["core_summary"], "正确结果")
         self.assertEqual(result["topics"], [])
 
+    def test_json_parser_tolerates_trailing_commentary(self):
+        from core.summarizer import _try_parse_json
+
+        parsed, ok = _try_parse_json('{"core_summary":"带尾注结果","topics":[]}\n\n注：以上为总结。')
+        self.assertTrue(ok)
+        self.assertEqual(parsed["core_summary"], "带尾注结果")
+
+    def test_oversized_single_message_is_split_within_limit(self):
+        huge = ChatMessage(datetime(2026, 9, 17, 9, 0), "测试群", "张三", "这是一段非常长的中文内容" * 120)
+        chunks = chunk_messages([huge], limit=300)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertLessEqual(estimate_tokens(chunk), 300)
+
+    def test_summarize_messages_can_be_cancelled(self):
+        import threading
+        from core.summarizer import SummaryCancelledError
+
+        class Client:
+            def chat(self, _system, _user):
+                raise AssertionError("已取消任务不应调用模型")
+
+        cancel_event = threading.Event()
+        cancel_event.set()
+        messages = self.messages()[:1]
+        with self.assertRaises(SummaryCancelledError):
+            summarize_messages(
+                Client(), "测试群", messages[0].timestamp, messages[0].timestamp,
+                messages, cancel_event=cancel_event,
+            )
+
+    def test_excel_sanitizer_guards_formulas_and_cell_length_limit(self):
+        from core.reporter import MAX_EXCEL_CELL_CHARS, _sanitize_excel_text
+
+        self.assertEqual(_sanitize_excel_text("=CMD()"), "'=CMD()")
+        self.assertEqual(_sanitize_excel_text("-", allow_dash_placeholder=True), "-")
+        huge = "A" * (MAX_EXCEL_CELL_CHARS + 500)
+        sanitized = _sanitize_excel_text(huge)
+        self.assertEqual(len(sanitized), MAX_EXCEL_CELL_CHARS)
+        self.assertTrue(sanitized.endswith("…"))
+
+    def test_summarize_skips_blank_messages_and_records_elapsed_seconds(self):
+        class Client:
+            def chat(self, _system, _user):
+                return {"content": '{"core_summary":"有效总结"}', "usage": {"total_tokens": 12}}
+
+        messages = [
+            ChatMessage(datetime(2026, 9, 17, 9, 0), "测试群", "张三", "   \x00  "),
+            ChatMessage(datetime(2026, 9, 17, 9, 1), "测试群", "李四", "今天下午三点开会"),
+        ]
+        result = summarize_messages(
+            Client(), "测试群", messages[0].timestamp, messages[-1].timestamp, messages,
+        )
+        self.assertEqual(result["message_count"], 1)
+        self.assertIn("elapsed_seconds", result)
+        self.assertGreaterEqual(result["elapsed_seconds"], 0.0)
+
+    def test_normalize_summary_drops_null_and_blank_items(self):
+        parsed = _parse_json('{"core_summary":"ok","topics":[null, "", {"title":"A","summary":"B"}]}')
+        self.assertEqual(parsed["topics"], [{"title": "A", "summary": "B"}])
+
+    def test_stats_preserves_resolved_nickname_over_unknown_placeholder(self):
+        messages = [
+            ChatMessage(datetime(2026, 9, 17, 9, 0), "测试群", "张三", "第一条", sender_id="wxid_z"),
+            ChatMessage(datetime(2026, 9, 17, 9, 5), "测试群", "未知成员", "第二条", sender_id="wxid_z"),
+        ]
+        summary = self.engine.compute_daily_summary(messages, "测试群", "2026-09-17")
+        self.assertEqual(summary.total_members_spoke, 1)
+        self.assertEqual(summary.member_stats[0].nickname, "张三")
+        self.assertEqual(summary.member_stats[0].message_count, 2)
+
+    def test_extended_wechat_system_notices_are_filtered(self):
+        notices = [
+            '你撤回了一条消息 重新编辑',
+            '"张三"修改了群公告',
+            '"张三"将群主转让给了"李四"',
+            '你已成为新群主',
+            '以下为新消息',
+        ]
+        for text in notices:
+            self.assertTrue(self.engine.is_system_message(text), f"应识别为系统提示: {text}")
+        self.assertFalse(self.engine.is_system_message("我刚才说把群公告发一下看看"))
+
+    def test_excel_export_falls_back_to_timestamped_filename_when_locked(self):
+        from unittest.mock import patch
+        import openpyxl
+        from core.reporter import ReportGenerator
+
+        summary = self.engine.compute_daily_summary(self.messages(), "测试群", "2026-09-17")
+        reporter = ReportGenerator(output_dir=Path(self.tmp.name))
+        original_save = openpyxl.Workbook.save
+        calls = []
+
+        def flaky_save(wb_self, filename):
+            calls.append(Path(filename))
+            if len(calls) == 1:
+                raise PermissionError("file locked by Excel")
+            return original_save(wb_self, filename)
+
+        with patch.object(openpyxl.Workbook, "save", flaky_save):
+            out = reporter.export_to_excel(summary, self.messages())
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(out.exists())
+        self.assertNotEqual(calls[0], out)
+
+    def test_json_parser_handles_trailing_commas_and_empty_dict_items(self):
+        from core.summarizer import _try_parse_json
+
+        raw = (
+            '\ufeff{"core_summary": "总结", '
+            '"topics": [{"title": "", "summary": ""}, {"title": "话题1", "summary": "内容",}], '
+            '"action_items": [{"task": "", "owner": "未明确"}, {"task": "发版", "owner": "张三",},],}'
+        )
+        parsed, ok = _try_parse_json(raw)
+        self.assertTrue(ok)
+        self.assertEqual(len(parsed["topics"]), 1)
+        self.assertEqual(parsed["topics"][0]["title"], "话题1")
+        self.assertEqual(len(parsed["action_items"]), 1)
+        self.assertEqual(parsed["action_items"][0]["task"], "发版")
+
+    def test_json_parser_does_not_accept_inner_evidence_dict_on_truncated_outer_json(self):
+        from core.summarizer import _try_parse_json
+
+        truncated = '{"core_summary": "总结", "decisions": [{"text": "发布", "evidence": [{"sender": "张三", "quote": "同意"}]}'
+        _parsed, ok = _try_parse_json(truncated)
+        self.assertFalse(ok)
+
+    def test_json_parser_preserves_string_commas_and_handles_prose_with_braces(self):
+        from core.summarizer import _try_parse_json
+
+        with_prose = '分析如下：{"core_summary": "保留, }原样", "topics": []} 以上。'
+        parsed, ok = _try_parse_json(with_prose)
+        self.assertTrue(ok)
+        self.assertEqual(parsed["core_summary"], "保留, }原样")
+
+        with_brace_prose = '提示 {示例} 结果：{"core_summary": "总结", "topics": [{"title": "A", "summary": "B",},]}'
+        parsed2, ok2 = _try_parse_json(with_brace_prose)
+        self.assertTrue(ok2)
+        self.assertEqual(parsed2["core_summary"], "总结")
+        self.assertEqual(len(parsed2["topics"]), 1)
+
     def test_api_key_is_dpapi_encrypted(self):
         settings = SettingsStore(Path(self.tmp.name) / "settings.json", Path(self.tmp.name) / "secrets.bin")
         profile = settings.upsert_provider({
