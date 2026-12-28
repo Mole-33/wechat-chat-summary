@@ -2276,8 +2276,9 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
 
     def test_whale_girl_gallery_theme_and_static_assets(self):
         for asset_path, expected_mime in (
-            ("/whale-girl-avatar.jpg", "image/jpeg"),
-            ("/whale-girl-chibi.jpg", "image/jpeg"),
+            ("/whale-girl-avatar.webp", "image/webp"),
+            ("/whale-girl-badge.webp", "image/webp"),
+            ("/whale-girl-chibi.webp", "image/webp"),
             ("/whale-girl-banner.jpg", "image/jpeg"),
             ("/favicon.png", "image/png"),
         ):
@@ -2292,8 +2293,9 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         for needle in (
             'data-theme="light"',
             'href="favicon.png"',
-            "whale-girl-avatar.jpg",
-            "whale-girl-chibi.jpg",
+            "whale-girl-avatar.webp",
+            "whale-girl-badge.webp",
+            "whale-girl-chibi.webp",
             "whale-hero",
             "hero-sections",
         ):

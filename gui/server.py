@@ -10,6 +10,7 @@ import hmac
 import json
 import logging
 import mimetypes
+mimetypes.add_type("image/webp", ".webp")
 import os
 import re
 import secrets

@@ -138,12 +138,12 @@ html[data-theme="light"] .app-header.whale-hero{
 .app-header.whale-hero::before{
   content:"";
   position:absolute;
-  top:0;right:0;bottom:38px;
-  width:min(54%,520px);
-  background:url("whale-girl-banner.jpg") right 28% / auto 132% no-repeat;
+  top:0;right:0;bottom:0;
+  width:min(62%,660px);
+  background:url("whale-girl-banner.jpg") right 14% / cover no-repeat;
   -webkit-mask-image:linear-gradient(90deg,transparent 0%,rgba(0,0,0,.88) 38%,#000 62%);
   mask-image:linear-gradient(90deg,transparent 0%,rgba(0,0,0,.88) 38%,#000 62%);
-  opacity:.95;
+  opacity:.96;
   pointer-events:none;
   z-index:0;
 }
@@ -195,10 +195,10 @@ html[data-theme="light"] .app-header.whale-hero{
   height:54px;
   border-radius:16px;
   overflow:hidden;
-  background:#0a1e3e;
-  border:1.5px solid rgba(95,200,255,.52);
+  background:linear-gradient(180deg,#e4f2ff 0%,#cce4fb 100%);
+  border:1.5px solid rgba(95,200,255,.6);
   flex-shrink:0;
-  box-shadow:0 8px 22px rgba(4,16,38,.45),0 0 0 3px rgba(95,200,255,.12);
+  box-shadow:0 8px 22px rgba(4,16,38,.45),0 0 0 3px rgba(95,200,255,.14);
 }
 .q-whale-logo{
   width:100%;
@@ -542,7 +542,7 @@ select.form-control{cursor:pointer}
 .whale-badge{
   width:44px;height:44px;border-radius:14px;
   overflow:hidden;
-  background:#0a1e3e;
+  background:linear-gradient(180deg,#e4f2ff 0%,#cde4fb 100%);
   border:1.5px solid var(--accent-line);
   display:grid;place-items:center;flex-shrink:0;
   box-shadow:0 4px 12px color-mix(in srgb,var(--ds-blue) 22%,transparent);
@@ -794,20 +794,20 @@ select.form-control{cursor:pointer}
 }
 
 .hero-whale-frame{
-  width:142px;
-  height:142px;
+  width:152px;
+  height:152px;
   border-radius:24px;
-  padding:4px;
-  background:radial-gradient(ellipse at 50% 25%,var(--tonal-bg),transparent 78%),var(--surface-well);
+  padding:8px;
+  background:radial-gradient(ellipse at 50% 30%,var(--tonal-bg),transparent 80%),var(--surface-well);
   border:1.5px solid var(--accent-line);
-  box-shadow:0 14px 32px color-mix(in srgb,var(--ds-blue) 22%,transparent);
+  box-shadow:0 14px 32px color-mix(in srgb,var(--ds-blue) 20%,transparent);
   animation:whaleFloat 4.2s ease-in-out infinite;
 }
 .hero-q-whale{
   width:100%;
   height:100%;
-  object-fit:cover;
-  border-radius:20px;
+  object-fit:contain;
+  border-radius:18px;
   display:block;
 }
 .whale-empty strong{color:var(--ds-blue-bright);font-weight:600}

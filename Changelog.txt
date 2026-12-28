@@ -192,5 +192,5 @@ v1.9（本地开发中）诊断健康监控、热词互动算法提速与存储�
   - 长聊多段总结（≥3 段）支持局部失败重试与优雅降级：单段异常先本地重试 1 次，若仍有少数分段（≤25%）失败则降级跳过并在核心摘要首行与卡片徽章（`⚠️ 降级跳过 N 段`）明示，同时保留全部成功分段至断点缓存且不污染去重缓存；点击「取消总结」立即取消未启动的分段与排队群任务并中止退避，杜绝取消后白烧 Token。
   - 修复多群并行期间 3 处线程安全隐患：将 `_self_names_for_group()` 移入 `_db_lock` 临界区消除与并发 `read_range` 的数据库对象竞争；`StorageManager._write_transaction()` 新增进程内 `RLock` 串行化并行写元数据；预检缓存键纳入 API Key 哈希并在保存/删除平台配置时即时失效。
 - **DeepSeek 鲸鱼娘主题与图鉴风格视觉全面焕新**：
-  - 将看板左上角徽标、AI 总结面板徽标、空状态主插画与浏览器标签页图标全面替换为本地轻量高清 Q 版 **DeepSeek 鲸鱼娘** 形象（`whale-girl-avatar.jpg` / `whale-girl-chibi.jpg` / `whale-girl-banner.jpg` / `favicon.png`，合计仅 ~100 KB，无外链依赖）。
+  - 将看板左上角徽标、AI 总结面板徽标、空状态主插画与浏览器标签页图标全面替换为来自 **DeepSeek 鲸鱼娘 · 角色图集** 与 **梗鲸（aigengtu.com）** 的原站高清鲸鱼娘素材（`whale-girl-avatar.webp` / `whale-girl-badge.webp` / `whale-girl-chibi.webp` / `whale-girl-banner.jpg` / `favicon.png`，并在 `THIRD_PARTY_NOTICES.md` 规范注明来源与作者署名，同步为本地静态服务器显式注册 `.webp` MIME 类型）。
   - 参考 DeepSeek 鲸鱼娘角色图鉴重塑整体视觉体系：采用深海光束鲸鱼娘 Hero 横幅头图、香槟金 eyebrow 标识、磨砂玻璃导航条（一键跳转连接配置/AI 总结/检索问答/排行榜/实时消息/定时总结）、冰蓝浅色默认画布与深海暗色双主题无缝切换、暖金色隐私边界条以及模块标题左侧深海蓝竖标。
