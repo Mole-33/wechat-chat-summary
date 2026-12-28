@@ -1000,6 +1000,32 @@ class RangeQueryTests(unittest.TestCase):
         self.assertEqual(groups[0]["member_count"], 25)
         self.assertEqual(groups[0]["members"], [])
 
+    def test_keys_from_candidates_matches_via_salt_index(self):
+        import hashlib
+        import hmac as hmac_mod
+        import struct
+        from vendor.wechat4_db import RESERVE_SZ, _pbkdf2
+
+        key = bytes(range(1, 33))
+        salt = bytes(range(101, 117))
+        body = b"\x22" * (PAGE_SZ - RESERVE_SZ - 16)
+        iv = b"\x00" * 16
+        mac_salt = bytes(b ^ 0x3A for b in salt)
+        mac_key = _pbkdf2(key, mac_salt, 2)
+        hm = hmac_mod.new(mac_key, body + iv, hashlib.sha512)
+        hm.update(struct.pack("<I", 1))
+        page1 = salt + body + iv + hm.digest()
+        self.assertEqual(len(page1), PAGE_SZ)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "msg_0.db")
+            with open(db_path, "wb") as f:
+                f.write(page1)
+            db = WeChatDB.__new__(WeChatDB)
+            db._db_files = [("message/msg_0.db", db_path, PAGE_SZ)]
+            matched = db._keys_from_candidates({(key, salt)})
+        self.assertEqual(matched.get("message/msg_0.db"), key + salt)
+
 
 if __name__ == "__main__":
     unittest.main()

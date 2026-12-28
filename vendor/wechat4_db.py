@@ -157,7 +157,13 @@ def _split_key(key: bytes) -> Tuple[bytes, Optional[bytes]]:
     return key, None
 
 
-def _verify_enc_key(enc_key: bytes, page1: bytes, salt: Optional[bytes] = None) -> bool:
+def _verify_enc_key(
+    enc_key: bytes,
+    page1: bytes,
+    salt: Optional[bytes] = None,
+    *,
+    precomputed_mac_key: Optional[bytes] = None,
+) -> bool:
     """验证 enc_key 是否为 page1 的 SQLCipher 4 密钥。
 
     - enc_key 为 32 字节裸 key：默认用文件头前 16 字节作 salt（标准形式）；
@@ -168,17 +174,20 @@ def _verify_enc_key(enc_key: bytes, page1: bytes, salt: Optional[bytes] = None) 
         return False
     if len(enc_key) == 48 and salt is None:
         enc_key, salt = enc_key[:32], enc_key[32:]
-    if salt is None:
-        salt = page1[:16]
-    elif len(salt) != 16:
-        return False
-    mac_salt = bytes(b ^ 0x3A for b in salt)
-    mac_key = _pbkdf2(enc_key, mac_salt, 2)
+    if precomputed_mac_key is not None:
+        mac_key = precomputed_mac_key
+    else:
+        if salt is None:
+            salt = page1[:16]
+        elif len(salt) != 16:
+            return False
+        mac_salt = bytes(b ^ 0x3A for b in salt)
+        mac_key = _pbkdf2(enc_key, mac_salt, 2)
     hmac_data = page1[16: PAGE_SZ - RESERVE_SZ + 16]
     stored_hmac = page1[PAGE_SZ - 64: PAGE_SZ]
     hm = hmac_mod.new(mac_key, hmac_data, hashlib.sha512)
     hm.update(struct.pack("<I", 1))
-    return hm.digest() == stored_hmac
+    return hmac_mod.compare_digest(hm.digest(), stored_hmac)
 
 
 def _sqlite_text_factory(data: bytes):
@@ -432,7 +441,7 @@ def extract_master_key_from_cfg(pid: int) -> Optional[Tuple[str, int, str]]:
             buf = ctypes.create_string_buffer(n)
             br = ctypes.c_size_t(0)
             if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, n, ctypes.byref(br)) and br.value:
-                return buf.raw[: br.value]
+                return ctypes.string_at(buf, br.value)
             return None
 
         image = read(base, mod_size)
@@ -1057,7 +1066,7 @@ class WeChatDB:
                 br = ctypes.c_size_t(0)
                 if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, n,
                                           ctypes.byref(br)) and br.value:
-                    return buf.raw[: br.value]
+                    return ctypes.string_at(buf, br.value)
                 return None
 
             needles = self._find_bytes(h, read, CONFIG_CIPHER_NAME)
@@ -1141,13 +1150,33 @@ class WeChatDB:
         """把候选材料对**当前 self._db_files** 逐个 HMAC 校验，返回可用密钥。"""
         keys: Dict[str, bytes] = {}
         page1_cache = self._read_db_page1_cache()
+        salt_index: Dict[bytes, List[str]] = {}
+        for rel, page1 in page1_cache.items():
+            salt_index.setdefault(page1[:16], []).append(rel)
         for cand, salt in cands:
             if len(keys) >= len(page1_cache):
                 break
+            precomputed = (
+                _pbkdf2(cand, bytes(b ^ 0x3A for b in salt), 2)
+                if salt is not None and len(salt) == 16
+                else None
+            )
+            ordered_rels = list(salt_index.get(salt, ())) if salt is not None else []
+            if ordered_rels:
+                matched = False
+                for rel in ordered_rels:
+                    if rel in keys:
+                        continue
+                    if _verify_enc_key(cand, page1_cache[rel], salt=salt, precomputed_mac_key=precomputed):
+                        keys[rel] = cand + (salt or b"")
+                        matched = True
+                        break
+                if matched:
+                    continue
             for rel, page1 in page1_cache.items():
                 if rel in keys:
                     continue
-                if _verify_enc_key(cand, page1, salt=salt):
+                if _verify_enc_key(cand, page1, salt=salt, precomputed_mac_key=precomputed):
                     keys[rel] = cand + (salt or b"")
                     break
         return keys
@@ -1255,12 +1284,15 @@ class WeChatDB:
                 buf = ctypes.create_string_buffer(n)
                 br = ctypes.c_size_t(0)
                 if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, n, ctypes.byref(br)) and br.value:
-                    return buf.raw[: br.value]
+                    return ctypes.string_at(buf, br.value)
                 return None
 
             page1_cache = self._read_db_page1_cache()
             if not page1_cache:
                 return {}
+            salt_index: Dict[bytes, List[str]] = {}
+            for rel, page1 in page1_cache.items():
+                salt_index.setdefault(page1[:16], []).append(rel)
             needles = self._find_bytes(h, read, CONFIG_CIPHER_NAME)
             needle_set = set(needles)
             pairs = [
@@ -1313,21 +1345,44 @@ class WeChatDB:
                                 continue
                             tested.add(cand)
                             # 96hex 形式：后 32 hex 是显式 salt（Raw Key with
-                            # Explicit Salt），与文件头 salt 都要尝试
+                            # Explicit Salt）。先按文件头 salt O(1) 精准命中，再兜底全量验证。
                             explicit = None
                             if s + 96 <= len(run):
                                 explicit = bytes.fromhex(run[s + 64: s + 96])
-                            salt_choices = [None]
-                            if explicit:
-                                salt_choices.append(explicit)
-                            for salt_opt in salt_choices:
+                            matched_rel = False
+                            if explicit is not None:
+                                explicit_mac_key = _pbkdf2(
+                                    cand, bytes(b ^ 0x3A for b in explicit), 2
+                                )
+                                for rel in salt_index.get(explicit, ()):
+                                    if rel in keys:
+                                        continue
+                                    if _verify_enc_key(
+                                        cand, page1_cache[rel], precomputed_mac_key=explicit_mac_key,
+                                    ):
+                                        keys[rel] = cand
+                                        matched_rel = True
+                                        break
+                            else:
+                                explicit_mac_key = None
+                            if matched_rel:
+                                continue
+                            for rel, page1 in page1_cache.items():
+                                if rel in keys:
+                                    continue
+                                if _verify_enc_key(cand, page1, salt=None):
+                                    keys[rel] = cand
+                                    matched_rel = True
+                                    break
+                            if not matched_rel and explicit is not None:
                                 for rel, page1 in page1_cache.items():
                                     if rel in keys:
                                         continue
-                                    if _verify_enc_key(cand, page1, salt=salt_opt):
-                                        # 显式 salt 通过 → 存 key+salt（明文头模式）；
-                                        # 文件头 salt 通过 → 存裸 key
-                                        keys[rel] = cand + (salt_opt or b"")
+                                    if _verify_enc_key(
+                                        cand, page1, salt=explicit,
+                                        precomputed_mac_key=explicit_mac_key,
+                                    ):
+                                        keys[rel] = cand + explicit
                                         break
         finally:
             _k32.CloseHandle(h)
@@ -1356,7 +1411,7 @@ class WeChatDB:
                 r = _k32.VirtualQueryEx(
                     h, ctypes.c_void_p(addr), ctypes.byref(mbi), ctypes.sizeof(mbi),
                 )
-                if r == 0:
+                if r == 0 or mbi.RegionSize <= 0:
                     break
                 if (
                     mbi.State == 0x1000

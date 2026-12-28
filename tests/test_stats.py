@@ -419,6 +419,33 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertNotIn('href="javascript:alert(1)"', doc)
         self.assertIn("javascript:alert(1)", doc)
 
+    def test_repair_failure_preserves_original_fallback_summary(self):
+        import threading
+        from core.ai_client import APIClientError
+        from core.summarizer import _call_and_parse
+
+        class FailingRepairClient:
+            def __init__(self, fail_with_error: bool):
+                self.calls = 0
+                self.fail_with_error = fail_with_error
+
+            def chat(self, _system, _user):
+                self.calls += 1
+                if self.calls == 1:
+                    return {"content": "原始可读中文总结内容，但不是JSON", "usage": {"total_tokens": 10}}
+                if self.fail_with_error:
+                    raise APIClientError("repair rate limited")
+                return {"content": "", "usage": {"total_tokens": 5}}
+
+        totals1 = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "api_calls": 0, "repair_calls": 0}
+        res1 = _call_and_parse(FailingRepairClient(False), "prompt", totals1, threading.Lock())
+        self.assertEqual(res1["core_summary"], "原始可读中文总结内容，但不是JSON")
+        self.assertEqual(totals1["repair_calls"], 1)
+
+        totals2 = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "api_calls": 0, "repair_calls": 0}
+        res2 = _call_and_parse(FailingRepairClient(True), "prompt", totals2, threading.Lock())
+        self.assertEqual(res2["core_summary"], "原始可读中文总结内容，但不是JSON")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -632,6 +632,7 @@ function updateSortHeaders() {
     const key = th.dataset.sort;
     const active = key === state.statsSortKey;
     th.classList.toggle("sort-active", active);
+    th.setAttribute("aria-sort", active ? (state.statsSortDir === "asc" ? "ascending" : "descending") : "none");
     const mark = th.querySelector(".sort-mark");
     if (mark) mark.textContent = active ? (state.statsSortDir === "asc" ? "↑" : "↓") : "↕";
   });
@@ -1218,7 +1219,26 @@ function listHtml(items, format) {
 function renderSummaryResults(job) {
   const box = $("summaryResults");
   box.innerHTML = "";
-  Object.entries(job.results || {}).forEach(([gid, item]) => {
+  const entries = Object.entries(job.results || {});
+  if (entries.length > 1) {
+    const bar = document.createElement("div");
+    bar.className = "summary-batch-bar";
+    bar.innerHTML = `<span>本次共生成 <strong>${entries.length}</strong> 个群聊总结</span><button type="button" class="btn btn-tonal btn-xs copy-all-summary">一键复制全部 Markdown</button>`;
+    bar.querySelector(".copy-all-summary").onclick = async () => {
+      try {
+        const combined = entries
+          .map(([, item]) => String(item.markdown || "").trim())
+          .filter(Boolean)
+          .join("\n\n---\n\n");
+        await copyText(combined);
+        toast(`已复制全部 ${entries.length} 个群聊总结`, "success");
+      } catch (err) {
+        toast(err.message || "复制失败", "error");
+      }
+    };
+    box.appendChild(bar);
+  }
+  entries.forEach(([gid, item]) => {
     const s = item.summary || {};
     const usageText =
       s.usage && Number(s.usage.total_tokens) > 0 ? ` · 消耗 ${fmt(s.usage.total_tokens)} Tokens` : "";
@@ -1329,7 +1349,7 @@ function bind() {
   $("statsDate").onchange = refreshStats;
   if ($("statsSearch")) $("statsSearch").oninput = debounce(renderLeaderboardRows, 100);
   document.querySelectorAll(".th-sort").forEach((th) => {
-    th.onclick = () => {
+    const toggleSort = () => {
       const key = th.dataset.sort;
       if (state.statsSortKey === key) {
         state.statsSortDir = state.statsSortDir === "desc" ? "asc" : "desc";
@@ -1339,6 +1359,13 @@ function bind() {
       }
       renderLeaderboardRows();
     };
+    th.onclick = toggleSort;
+    th.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        toggleSort();
+      }
+    });
   });
   $("summaryProvider").onchange = (e) => {
     const providerId = e.target.value;

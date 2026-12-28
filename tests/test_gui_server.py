@@ -880,6 +880,28 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertIn("application/json", headers_j.get("Content-Type", ""))
         self.assertEqual(json.loads(body_j)["group_name"], "鲸鱼研发群")
 
+    def test_rejects_non_list_group_payloads(self):
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+        status1, _, body1 = self._raw_request(
+            "POST", "/api/groups/select", body=json.dumps({"groups": "not-a-list"}).encode("utf-8"), headers=auth
+        )
+        self.assertEqual(status1, 400)
+        self.assertIn("格式无效", json.loads(body1)["message"])
+
+        status2, _, body2 = self._raw_request(
+            "POST",
+            "/api/summary/run",
+            body=json.dumps({
+                "group_ids": "room@chatroom",
+                "start": "2026-09-17T00:00",
+                "end": "2026-09-17T12:00",
+                "provider_id": "p1",
+            }).encode("utf-8"),
+            headers=auth,
+        )
+        self.assertEqual(status2, 400)
+        self.assertIn("格式无效", json.loads(body2)["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

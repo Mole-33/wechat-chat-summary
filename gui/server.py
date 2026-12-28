@@ -1233,7 +1233,10 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 manager.should_exit = True
                 return self._json({"success": True, "message": "正在以管理员身份重新启动"})
             if path == "/api/groups/select":
-                manager.select_groups(payload.get("groups") or [])
+                raw_groups = payload.get("groups")
+                if raw_groups is not None and not isinstance(raw_groups, list):
+                    raise ValueError("群聊列表格式无效")
+                manager.select_groups([item for item in (raw_groups or []) if isinstance(item, dict)])
                 return self._json({"success": True})
             if path == "/api/monitor/start":
                 return self._json(manager.start_monitoring())
@@ -1286,9 +1289,13 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 end = _parse_datetime(payload.get("end"), "结束时间")
                 if end <= start:
                     raise ValueError("结束时间必须晚于开始时间")
+                raw_group_ids = payload.get("group_ids")
+                if raw_group_ids is not None and not isinstance(raw_group_ids, list):
+                    raise ValueError("群聊列表格式无效")
+                group_ids = [str(gid).strip() for gid in (raw_group_ids or []) if str(gid or "").strip()]
                 provider_id = str(payload.get("provider_id") or "")
                 job_id = manager.start_summary_job(
-                    payload.get("group_ids") or [], start, end,
+                    group_ids, start, end,
                     provider_id, automatic=False,
                 )
                 if provider_id and manager.settings.get("active_provider_id") != provider_id:

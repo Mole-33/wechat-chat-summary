@@ -12,7 +12,7 @@ import urllib.parse
 from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from core.ai_client import APIClientCancelledError, CompatibleAIClient
+from core.ai_client import APIClientCancelledError, APIClientError, CompatibleAIClient
 from core.models import ChatMessage
 
 
@@ -282,14 +282,17 @@ def _call_and_parse(
     repair_prompt = (
         "上一次输出未能解析为合法 JSON。请仅将以下内容修复并转换为符合要求的合法 JSON，"
         "不得新增事实，不要包含解释或 Markdown 代码围栏。\n"
-        f"{SCHEMA_INSTRUCTION}\n\n待修复内容：\n{cleaned}"
+        f"{SCHEMA_INSTRUCTION}\n\n待修复内容：\n{cleaned[:24_000]}"
     )
-    repair_resp = _invoke_chat(client, SYSTEM_PROMPT, repair_prompt, cancel_event=cancel_event)
+    try:
+        repair_resp = _invoke_chat(client, SYSTEM_PROMPT, repair_prompt, cancel_event=cancel_event)
+    except APIClientError:
+        return parsed
     with usage_lock:
         usage_totals["repair_calls"] = usage_totals.get("repair_calls", 0) + 1
         _accumulate_usage(usage_totals, repair_resp.get("usage"))
-    repaired, _ = _try_parse_json(str(repair_resp.get("content") or ""))
-    return repaired
+    repaired, repair_ok = _try_parse_json(str(repair_resp.get("content") or ""))
+    return repaired if repair_ok else parsed
 
 
 def _group_partials_by_token_limit(partials: List[Dict], limit: int) -> List[List[Dict]]:

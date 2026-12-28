@@ -453,6 +453,18 @@ select.form-control{cursor:pointer}
 }
 
 .summary-results{margin-top:16px;display:flex;flex-direction:column;gap:14px}
+.summary-batch-bar{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:10px;
+  padding:10px 14px;
+  border-radius:var(--radius-md);
+  background:var(--tonal-bg);
+  border:1px solid color-mix(in srgb,var(--ds-blue) 26%,transparent);
+  font-size:12px;
+  color:var(--text-soft);
+}
 .summary-card{
   border:1px solid var(--line);
   border-radius:var(--radius-lg);
