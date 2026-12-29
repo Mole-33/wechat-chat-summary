@@ -777,6 +777,55 @@ def _is_trivial_partial_summary(item: Dict) -> bool:
     return bool(_TRIVIAL_SUMMARY_RE.match(core))
 
 
+def _build_speaker_alias_map(messages: Iterable[ChatMessage]) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Build lossless short codes (〔M1〕..) for long (>=10 chars) frequent (>=4 msgs) nicknames."""
+    counts: Dict[str, int] = {}
+    for msg in messages:
+        nick = str(msg.sender_nickname or "").strip()
+        if len(nick) >= 10:
+            counts[nick] = counts.get(nick, 0) + 1
+    candidates = sorted(
+        ((nick, cnt) for nick, cnt in counts.items() if cnt >= 4),
+        key=lambda item: (-(len(item[0]) * item[1]), item[0]),
+    )[:30]
+    forward: Dict[str, str] = {}
+    reverse: Dict[str, str] = {}
+    for idx, (nick, _cnt) in enumerate(candidates, 1):
+        code = f"〔M{idx}〕"
+        forward[nick] = code
+        reverse[code] = nick
+    return forward, reverse
+
+
+def _expand_speaker_aliases(obj: Any, reverse_aliases: Dict[str, str]) -> Any:
+    """Deterministically restore all 〔M1〕 speaker short codes back to full original nicknames."""
+    if not reverse_aliases:
+        return obj
+    bare_map = {code.strip("〔〕"): nick for code, nick in reverse_aliases.items()}
+
+    def _replace_str(text: str, *, allow_bare: bool = False) -> str:
+        if allow_bare and text.strip() in bare_map:
+            return bare_map[text.strip()]
+        if "〔M" not in text:
+            return text
+        out = text
+        for code, nick in reverse_aliases.items():
+            if code in out:
+                out = out.replace(code, nick)
+        return out
+
+    def _walk(val: Any, key_name: str = "") -> Any:
+        if isinstance(val, str):
+            return _replace_str(val, allow_bare=(key_name in {"sender", "owner", "name"}))
+        if isinstance(val, list):
+            return [_walk(item) for item in val]
+        if isinstance(val, dict):
+            return {k: _walk(v, k) for k, v in val.items()}
+        return val
+
+    return _walk(obj)
+
+
 def format_message_compact(
     message: ChatMessage,
     *,
@@ -787,6 +836,7 @@ def format_message_compact(
     include_seconds: bool = False,
     omit_timestamp: bool = False,
     max_body_chars: int = 0,
+    speaker_alias: Optional[str] = None,
 ) -> str:
     """Compact same-day format omitting repeated dates/minutes, URL bloat, repeated long reposts & walls of text."""
     t = message.timestamp
@@ -799,13 +849,14 @@ def format_message_compact(
             else f"[{t.hour:02d}:{t.minute:02d}] "
         )
     )
+    display_sender = speaker_alias or message.sender_nickname
     clean = _ZERO_WIDTH_RE.sub("", message.content.replace("\x00", ""))
     clean = _MULTI_NEWLINE_RE.sub("\n\n", clean.strip())
     if seen_long_texts is not None and len(clean) >= 36:
         long_key = " ".join(clean.split()).casefold()
         if long_key in seen_long_texts:
             preview = clean.replace("\n", " ")[:20]
-            return f"{time_prefix}{message.sender_nickname}: [重复前文，略去{len(clean)}字: {preview}…]"
+            return f"{time_prefix}{display_sender}: [重复前文，略去{len(clean)}字: {preview}…]"
         seen_long_texts.add(long_key)
     if redact_pii:
         clean = redact_sensitive_text(clean)
@@ -820,7 +871,7 @@ def format_message_compact(
         omitted = len(clean) - head_len - tail_len
         if omitted > 80:
             clean = f"{clean[:head_len]}\n[…略去中间 {omitted} 字超长正文…]\n{clean[-tail_len:]}"
-    return f"{time_prefix}{message.sender_nickname}: {clean}"
+    return f"{time_prefix}{display_sender}: {clean}"
 
 
 def chunk_messages(
@@ -829,6 +880,7 @@ def chunk_messages(
     *,
     deduplicate_spam: bool = True,
     redact_pii: bool = False,
+    speaker_aliases: Optional[Dict[str, str]] = None,
 ) -> List[str]:
     safe_limit = max(1, int(limit or CHUNK_TOKEN_LIMIT))
     chunks: List[str] = []
@@ -838,9 +890,24 @@ def chunk_messages(
     last_minute_key = ""
     chunk_seen_quotes: set = set()
     chunk_seen_long: set = set()
+    chunk_used_aliases: Dict[str, str] = {}
     recent_tail_lines: List[str] = []
     overlap_budget = min(220, safe_limit // 6) if safe_limit >= 600 else 0
     single_msg_cap = max(2_400, int(safe_limit * 0.45)) if deduplicate_spam else 0
+    alias_map = speaker_aliases or {}
+    alias_reserve = min(320, safe_limit // 8) if (alias_map and safe_limit >= 800) else 0
+    effective_limit = max(1, safe_limit - alias_reserve)
+
+    def _flush_chunk() -> None:
+        if not current:
+            return
+        if chunk_used_aliases:
+            legend = "成员简称：" + "；".join(f"{code}={nick}" for code, nick in chunk_used_aliases.items())
+            chunks.append(legend + "\n" + "\n".join(current))
+        else:
+            chunks.append("\n".join(current))
+        chunk_used_aliases.clear()
+
     prepared = (
         _collapse_consecutive_spam(messages)
         if deduplicate_spam
@@ -855,6 +922,8 @@ def chunk_messages(
         msg_day = f"{t.year:04d}-{t.month:02d}-{t.day:02d}"
         msg_minute = f"{msg_day} {t.hour:02d}:{t.minute:02d}"
         same_minute = deduplicate_spam and bool(current) and (msg_minute == last_minute_key)
+        nick_raw = str(message.sender_nickname or "").strip()
+        code = alias_map.get(nick_raw) if alias_reserve > 0 else None
         formatted = format_message_compact(
             message,
             redact_pii=redact_pii,
@@ -863,16 +932,17 @@ def chunk_messages(
             include_seconds=False,
             omit_timestamp=same_minute,
             max_body_chars=single_msg_cap,
+            speaker_alias=code,
         )
         if repeat_count > 1:
             formatted = f"{formatted} (连续发送×{repeat_count})"
-        line_budget = max(1, safe_limit - 12) if safe_limit >= 220 else safe_limit
+        line_budget = max(1, effective_limit - 12) if effective_limit >= 220 else effective_limit
         for line_idx, line in enumerate(_split_oversized_line(formatted, line_budget)):
             day_header = f"--- {msg_day} ---" if msg_day != current_day else ""
             header_cost = (estimate_tokens(day_header) + 2) if day_header else 0
             cost = estimate_tokens(line) + 2
-            if current and current_tokens + header_cost + cost > safe_limit:
-                chunks.append("\n".join(current))
+            if current and current_tokens + header_cost + cost > effective_limit:
+                _flush_chunk()
                 current, current_tokens = [], 0
                 last_minute_key = ""
                 chunk_seen_quotes.clear()
@@ -890,7 +960,7 @@ def chunk_messages(
                     ]
                     ctx_block = "[前段衔接上下文，仅承接指代勿重复总结]\n" + "\n".join(ctx_lines) + "\n[本段正文开始]"
                     ctx_cost = estimate_tokens(ctx_block) + 2
-                    if ctx_cost <= overlap_budget and ctx_cost + cost + 14 <= safe_limit:
+                    if ctx_cost <= overlap_budget and ctx_cost + cost + 14 <= effective_limit:
                         current.append(ctx_block)
                         current_tokens += ctx_cost
                 # Re-emit date banner at the top of the new chunk so every chunk is self-contained.
@@ -900,6 +970,8 @@ def chunk_messages(
                 current.append(day_header)
                 current_tokens += header_cost
                 current_day = msg_day
+            if code:
+                chunk_used_aliases[code] = nick_raw
             current.append(line)
             current_tokens += cost
             last_minute_key = msg_minute
@@ -907,7 +979,7 @@ def chunk_messages(
             if len(recent_tail_lines) > 2:
                 recent_tail_lines.pop(0)
     if current:
-        chunks.append("\n".join(current))
+        _flush_chunk()
     return chunks
 
 
@@ -1947,11 +2019,17 @@ def summarize_messages(
         else []
     )
     det_resources = _extract_deterministic_links_files(non_empty, redact_pii=bool(redact_pii))
+    speaker_aliases, reverse_speaker_aliases = _build_speaker_alias_map(non_empty)
     raw_est_tokens = sum(
         estimate_tokens(f"[2026-01-01 00:00:00] {m.sender_nickname}: {m.content}") + 2
         for m in non_empty
     )
-    chunks = chunk_messages(non_empty, limit=effective_chunk_limit, redact_pii=bool(redact_pii))
+    chunks = chunk_messages(
+        non_empty,
+        limit=effective_chunk_limit,
+        redact_pii=bool(redact_pii),
+        speaker_aliases=speaker_aliases,
+    )
     non_empty = []
     if not chunks:
         raise ValueError("所选时间范围内没有有效文字消息")
@@ -2186,7 +2264,8 @@ def summarize_messages(
                 cancel_event,
             )
 
-    result = _sanitize_summary_output(_dedup_merged_summary(current_level[0]), known_senders=known_senders)
+    expanded_summary = _expand_speaker_aliases(current_level[0], reverse_speaker_aliases)
+    result = _sanitize_summary_output(_dedup_merged_summary(expanded_summary), known_senders=known_senders)
     if deterministic_hits:
         existing_about = list(result.get("about_me") or [])
         existing_blob = json.dumps(existing_about, ensure_ascii=False)

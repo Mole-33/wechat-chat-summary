@@ -4080,17 +4080,29 @@ function bind() {
   };
   async function exportStatsExcel(btn, includeMessages) {
     const groupId = $("statsGroup").value;
+    const scope = $("statsScope")?.value || "day";
+    const isPeriod = scope !== "day";
     const day = $("statsDate").value;
-    if (!groupId || !day) return toast("请先选择群聊和日期", "error");
+    if (!groupId || (!isPeriod && !day)) return toast("请先选择群聊和日期", "error");
     const original = btn.textContent;
     btn.disabled = true;
     btn.textContent = "正在导出…";
     try {
+      const payload = isPeriod
+        ? { group_id: groupId, days: Number(scope) || 7, include_messages: false }
+        : { group_id: groupId, date: day, include_messages: includeMessages };
       await api("/api/report/excel", {
         method: "POST",
-        body: JSON.stringify({ group_id: groupId, date: day, include_messages: includeMessages }),
+        body: JSON.stringify(payload),
       });
-      toast(includeMessages ? "Excel 已生成并打开" : "极速排行 Excel 已生成并打开", "success");
+      toast(
+        isPeriod
+          ? `近 ${scope} 天周期排行 Excel 已秒速生成并打开`
+          : includeMessages
+          ? "Excel 已生成并打开"
+          : "极速排行 Excel 已生成并打开",
+        "success"
+      );
     } catch (e) {
       toast(e.message, "error");
     } finally {

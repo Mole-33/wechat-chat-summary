@@ -1918,6 +1918,59 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertGreater(ts.get("saved_tokens", 0), 0)
         self.assertGreater(ts.get("saved_pct", 0.0), 10.0)
 
+    def test_v112_long_nickname_alias_compression_and_lossless_expansion(self):
+        import json
+        from core.summarizer import _build_speaker_alias_map, summarize_messages
+
+        long_nick = "【华东大区-高级架构顾问】王小明（24h在线）"
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, i, 0), "业务群", long_nick, f"第 {i} 轮方案确认进度", sender_id="u1")
+            for i in range(1, 7)
+        ] + [
+            ChatMessage(datetime(2026, 9, 17, 10, 9, 0), "业务群", "张三", "收到，配合执行", sender_id="u2"),
+        ]
+        fwd, rev = _build_speaker_alias_map(msgs)
+        self.assertIn(long_nick, fwd)
+        self.assertNotIn("张三", fwd)
+        code = fwd[long_nick]
+        self.assertEqual(rev[code], long_nick)
+
+        captured_prompt = {}
+
+        class AliasEchoClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat"}
+
+            def chat(self, _sys, user, **_kw):
+                captured_prompt["user"] = user
+                return {
+                    "content": json.dumps({
+                        "core_summary": f"{code} 主导完成了六轮方案确认。",
+                        "topics": [{
+                            "title": "方案确认",
+                            "summary": f"{code} 同步六轮进展",
+                            "evidence": [{"sender": code, "time": "10:01", "quote": "第 1 轮方案确认进度"}],
+                        }],
+                        "decisions": [],
+                        "action_items": [{"task": "落地发布", "owner": code.strip("〔〕"), "deadline": "周五", "evidence": []}],
+                        "active_members": [{"name": code, "contribution": "推动方案"}],
+                    }, ensure_ascii=False),
+                    "usage": {"total_tokens": 45},
+                }
+
+        res = summarize_messages(
+            AliasEchoClient(), "业务群", datetime(2026, 9, 17, 10, 0), datetime(2026, 9, 17, 11, 0), msgs,
+        )
+        # Long nickname appears ONLY once in the chunk legend, replaced by 〔M1〕 in all 6 message lines!
+        self.assertEqual(captured_prompt["user"].count(long_nick), 1)
+        self.assertIn(f"成员简称：{code}={long_nick}", captured_prompt["user"])
+        # Final summary restores full original nickname everywhere with ZERO leaked short codes!
+        blob = json.dumps(res, ensure_ascii=False)
+        self.assertNotIn(code, blob)
+        self.assertIn(long_nick, res["core_summary"])
+        self.assertEqual(res["topics"][0]["evidence"][0]["sender"], long_nick)
+        self.assertEqual(res["action_items"][0]["owner"], long_nick)
+        self.assertEqual(res["active_members"][0]["name"], long_nick)
+
 
 if __name__ == "__main__":
     unittest.main()

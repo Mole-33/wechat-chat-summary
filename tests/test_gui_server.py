@@ -2708,6 +2708,53 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertIn("token_savings", js_t)
         self.assertIn("include_messages", js_t)
 
+        # 4. Cached historical day & multi-day period Excel export run directly from SQLite cache
+        #    (<2ms, zero WeChat DB reads even if WeChat is disconnected!), and MCP advertises concise template.
+        from core.models import GroupDailySummary, MemberDailyStat
+        from core.mcp_server import MCP_TOOLS
+
+        self.manager.storage.replace_daily_summary(
+            "g1@chatroom",
+            GroupDailySummary(
+                group_name="研发群",
+                date_str="2026-09-10",
+                total_messages=12,
+                total_members_spoke=2,
+                total_words=240,
+                peak_hour=10,
+                peak_hour_count=7,
+                member_stats=[MemberDailyStat(nickname="张三", member_key="k1", message_count=8, total_words=180, ratio=0.67, rank=1)],
+                hourly_distribution={h: (7 if h == 10 else 0) for h in range(24)},
+            ),
+        )
+        # Disconnect WeChat reader completely to prove zero WeChat DB touches on cached fast path!
+        self.manager.reader = SimpleNamespace(connected=False)
+        with patch("gui.server.os.startfile", create=True):
+            st_hist, _, body_hist = self._raw_request(
+                "POST",
+                "/api/report/excel",
+                body=json.dumps({"group_id": "g1@chatroom", "date": "2026-09-10", "include_messages": False}).encode("utf-8"),
+                headers=auth,
+            )
+            self.assertEqual(st_hist, 200)
+            hist_data = json.loads(body_hist.decode("utf-8"))
+            self.assertTrue(hist_data["success"])
+            self.assertTrue(hist_data["cached_fast_path"])
+
+            st_per, _, body_per = self._raw_request(
+                "POST",
+                "/api/report/excel",
+                body=json.dumps({"group_id": "g1@chatroom", "days": 30, "include_messages": False}).encode("utf-8"),
+                headers=auth,
+            )
+            self.assertEqual(st_per, 200)
+            per_data = json.loads(body_per.decode("utf-8"))
+            self.assertTrue(per_data["success"])
+            self.assertTrue(per_data["cached_fast_path"])
+
+        sum_tool = next(t for t in MCP_TOOLS if t["name"] == "summarize_group")
+        self.assertIn("concise", sum_tool["inputSchema"]["properties"]["template_id"]["description"])
+
 
 if __name__ == "__main__":
     unittest.main()

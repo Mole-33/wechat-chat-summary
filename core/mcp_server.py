@@ -131,7 +131,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "group_id": {"type": "string", "description": "会话 ID"},
                 "start": {"type": "string", "description": "开始时间 ISO 格式，默认今天 00:00"},
                 "end": {"type": "string", "description": "结束时间 ISO 格式，默认当前时间"},
-                "template_id": {"type": "string", "description": "场景模板：general/work/tech/info/study/casual 或自定义模板 ID"},
+                "template_id": {"type": "string", "description": "场景模板：general/work/tech/info/study/casual/concise（极简省流）或自定义模板 ID"},
                 "anonymize": {"type": "boolean", "description": "是否对输出中的成员昵称与敏感字段进行脱敏匿名化（成员A/B）"},
             },
             "required": ["group_id"],

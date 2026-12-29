@@ -3718,36 +3718,65 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 })
                 return self._json({"success": True})
             if path == "/api/report/excel":
-                if not manager.reader.connected:
-                    raise ValueError("请先连接微信账号")
                 group_id = str(payload.get("group_id") or "")
                 day = str(payload.get("date") or date.today().isoformat())
-                group = manager._group(group_id)
-                target = date.fromisoformat(day)
-                start, end = datetime.combine(target, dt_time.min), datetime.combine(target, dt_time.max)
-                with manager._db_lock:
-                    messages = manager.reader.read_range(group_id, group["name"], start, end)
+                raw_days = payload.get("days")
                 try:
-                    is_sys = manager.engine.is_system_message
-                    messages = [m for m in messages if not is_sys(m.content, m.msg_type)]
-                    if not messages:
-                        raise ValueError("该日期没有文字消息")
-                    summary = manager.engine.compute_daily_summary(
-                        messages, group["name"], day, assume_filtered=True,
+                    period_days = int(raw_days) if raw_days not in (None, "", "day") else 1
+                except (TypeError, ValueError):
+                    period_days = 1
+                include_messages = payload.get("include_messages", True)
+                if isinstance(include_messages, str):
+                    include_messages = include_messages.strip().lower() not in {"0", "false", "no"}
+                else:
+                    include_messages = bool(include_messages)
+                storage = getattr(manager, "storage", None)
+                cached_fast_path = False
+
+                # Ultra-fast SQLite cache path (<2 ms, zero WeChat DB reads):
+                # 1) Multi-day period leaderboard (e.g. 7-day / 30-day)
+                # 2) Summary-only Excel for an already-cached historical day (< today)
+                if period_days > 1:
+                    if storage is None:
+                        raise ValueError("当前未初始化统计缓存数据库")
+                    period_days = max(2, min(period_days, 90))
+                    summary, covered = storage.get_period_summary(group_id, days=period_days)
+                    if summary is None or covered <= 0 or summary.total_messages <= 0:
+                        raise ValueError(f"近 {period_days} 天暂无已缓存的统计数据，请先在单日模式下查看或刷新统计")
+                    path_out = manager.reporter.export_to_excel(summary, None)
+                    cached_fast_path = True
+                else:
+                    target = date.fromisoformat(day)
+                    cached_summary = (
+                        storage.get_daily_summary(group_id, day)
+                        if (not include_messages and storage is not None and day < date.today().isoformat())
+                        else None
                     )
-                    storage = getattr(manager, "storage", None)
-                    if storage is not None:
-                        storage.replace_daily_summary(group_id, summary)
-                    include_messages = payload.get("include_messages", True)
-                    if isinstance(include_messages, str):
-                        include_messages = include_messages.strip().lower() not in {"0", "false", "no"}
+                    if cached_summary is not None and cached_summary.total_messages > 0:
+                        path_out = manager.reporter.export_to_excel(cached_summary, None)
+                        cached_fast_path = True
                     else:
-                        include_messages = bool(include_messages)
-                    path_out = manager.reporter.export_to_excel(
-                        summary, messages if include_messages else None,
-                    )
-                finally:
-                    messages.clear()
+                        if not manager.reader.connected:
+                            raise ValueError("请先连接微信账号")
+                        group = manager._group(group_id)
+                        start, end = datetime.combine(target, dt_time.min), datetime.combine(target, dt_time.max)
+                        with manager._db_lock:
+                            messages = manager.reader.read_range(group_id, group["name"], start, end)
+                        try:
+                            is_sys = manager.engine.is_system_message
+                            messages = [m for m in messages if not is_sys(m.content, m.msg_type)]
+                            if not messages:
+                                raise ValueError("该日期没有文字消息")
+                            summary = manager.engine.compute_daily_summary(
+                                messages, group["name"], day, assume_filtered=True,
+                            )
+                            if storage is not None:
+                                storage.replace_daily_summary(group_id, summary)
+                            path_out = manager.reporter.export_to_excel(
+                                summary, messages if include_messages else None,
+                            )
+                        finally:
+                            messages.clear()
                 try:
                     os.startfile(path_out)
                 except OSError:
@@ -3756,6 +3785,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     "success": True,
                     "filename": path_out.name,
                     "path": _scrub_sensitive_text(path_out),
+                    "cached_fast_path": cached_fast_path,
                 })
             if path == "/api/report/open-folder":
                 REPORTS_DIR.mkdir(parents=True, exist_ok=True)
