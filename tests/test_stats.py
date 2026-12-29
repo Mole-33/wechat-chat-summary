@@ -2229,15 +2229,28 @@ class TestStatsAndPrivacy(unittest.TestCase):
 
         # 6. chunk_messages never leaks 〔M1〕 into overlap context & skips overlap on >=30 min silence gaps.
         long_nick = "【平台架构部-首席工程师】陈小明"
-        gap_msgs = [
-            ChatMessage(datetime(2026, 9, 17, 9, i, 0), "研发群", long_nick, f"上午讨论内容细节编号 {i} " + ("架构评审" * 20), sender_id="u1")
-            for i in range(1, 10)
-        ] + [
-            ChatMessage(datetime(2026, 9, 17, 14, 0, 0), "研发群", "李四", "下午新话题开始讨论发布清单", sender_id="u2"),
+        # 6a. Continuous discussion across chunk boundary: overlap uses expanded real name, never 〔M1〕.
+        cont_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 9, i * 2, 0), "研发群", long_nick, f"上午讨论编号{i}：" + ("架构评审方案细节" * 40), sender_id="u1")
+            for i in range(1, 5)
         ]
-        gap_chunks = chunk_messages(gap_msgs, limit=900, speaker_aliases={long_nick: "〔M1〕"})
-        self.assertGreaterEqual(len(gap_chunks), 2)
-        self.assertNotIn("[前段衔接上下文", gap_chunks[-1])
+        cont_chunks = chunk_messages(cont_msgs, limit=1000, speaker_aliases={long_nick: "〔M1〕"})
+        self.assertGreaterEqual(len(cont_chunks), 2)
+        self.assertIn("[前段衔接上下文", cont_chunks[1])
+        overlap_header = cont_chunks[1].split("[本段正文开始]", 1)[0]
+        self.assertIn(long_nick, overlap_header)
+        overlap_only = overlap_header.split("[前段衔接上下文", 1)[1]
+        self.assertNotIn("〔M1〕", overlap_only)
+
+        # 6b. Silence gap >= 30 min across chunk boundary omits overlap context completely.
+        gap_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 9, 1, 0), "研发群", long_nick, "上午议题一：" + ("架构评审方案细节" * 40), sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 9, 3, 0), "研发群", long_nick, "上午议题二：" + ("架构评审方案细节" * 40), sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 14, 0, 0), "研发群", "李四", "下午新议题：" + ("发布清单核验事项" * 40), sender_id="u2"),
+        ]
+        gap_chunks = chunk_messages(gap_msgs, limit=1000, speaker_aliases={long_nick: "〔M1〕"})
+        self.assertEqual(len(gap_chunks), 2)
+        self.assertNotIn("[前段衔接上下文", gap_chunks[1])
 
 
 if __name__ == "__main__":

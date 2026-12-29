@@ -2870,6 +2870,7 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertIn("https_pool_reused_count", diag_json)
 
     def test_v113_http11_keepalive_streaming_json_rwlock_and_disconnect_cleanup(self):
+        import http.client
         from core.models import ChatMessage
         from gui.server import AppHTTPRequestHandler
 
