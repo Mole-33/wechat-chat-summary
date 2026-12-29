@@ -75,17 +75,17 @@ class _NOTIFYICONDATAW(ctypes.Structure):
     ]
 
 
-def _load_app_icon(shell32, user32) -> Optional[int]:
-    """Load the embedded EXE icon when frozen, falling back to the standard Windows app icon."""
+def _load_app_icon(shell32, user32) -> tuple[Optional[int], bool]:
+    """Load the embedded EXE icon when frozen, returning (hicon, owns_handle)."""
     if getattr(sys, "frozen", False):
         small_icon = wintypes.HICON()
         try:
             count = shell32.ExtractIconExW(sys.executable, 0, None, ctypes.byref(small_icon), 1)
             if count > 0 and small_icon.value:
-                return small_icon.value
+                return small_icon.value, True
         except Exception:
             pass
-    return user32.LoadIconW(None, ctypes.c_void_p(32512))  # IDI_APPLICATION
+    return user32.LoadIconW(None, ctypes.c_void_p(32512)), False  # IDI_APPLICATION (shared)
 
 
 class WindowsTrayIcon:
@@ -151,6 +151,8 @@ class WindowsTrayIcon:
             user32.CreateWindowExW.restype = wintypes.HWND
             user32.DestroyWindow.argtypes = [wintypes.HWND]
             user32.DestroyWindow.restype = wintypes.BOOL
+            user32.DestroyIcon.argtypes = [wintypes.HICON]
+            user32.DestroyIcon.restype = wintypes.BOOL
             user32.PostQuitMessage.argtypes = [ctypes.c_int]
             user32.LoadIconW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
             user32.LoadIconW.restype = wintypes.HICON
@@ -231,18 +233,24 @@ class WindowsTrayIcon:
             wc.lpszClassName = class_name
             user32.RegisterClassW(ctypes.byref(wc))
 
+            if self._stopped.is_set():
+                return
             hwnd = user32.CreateWindowExW(0, class_name, class_name, 0, 0, 0, 0, 0, None, None, hinst, None)
             if not hwnd:
                 return
+            if self._stopped.is_set():
+                user32.DestroyWindow(hwnd)
+                return
             self._hwnd = hwnd
 
+            icon_handle, owns_icon = _load_app_icon(shell32, user32)
             nid = _NOTIFYICONDATAW()
             nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
             nid.hWnd = hwnd
             nid.uID = 1
             nid.uFlags = _NIF_MESSAGE | _NIF_ICON | _NIF_TIP
             nid.uCallbackMessage = _WM_TRAYICON
-            nid.hIcon = _load_app_icon(shell32, user32)
+            nid.hIcon = icon_handle
             nid.szTip = self.tooltip
             shell32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(nid))
             try:
@@ -252,6 +260,15 @@ class WindowsTrayIcon:
                     user32.DispatchMessageW(ctypes.byref(msg_struct))
             finally:
                 shell32.Shell_NotifyIconW(_NIM_DELETE, ctypes.byref(nid))
+                if owns_icon and icon_handle:
+                    try:
+                        user32.DestroyIcon(icon_handle)
+                    except Exception:
+                        pass
+                try:
+                    user32.DestroyWindow(hwnd)
+                except Exception:
+                    pass
                 self._hwnd = None
         except Exception as exc:
             LOGGER.debug("系统托盘初始化失败（已忽略）：%s", exc)

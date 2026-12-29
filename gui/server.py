@@ -688,8 +688,17 @@ class GUIStateManager:
         self.stop_monitoring()
         with self._lock:
             self._conn_generation = getattr(self, "_conn_generation", 0) + 1
+            monitor_thread = getattr(self, "_monitor_thread", None)
+        if (
+            monitor_thread is not None
+            and monitor_thread is not threading.current_thread()
+            and monitor_thread.is_alive()
+        ):
+            monitor_thread.join(timeout=1.5)
         with self._db_lock:
-            self.reader.close()
+            close_fn = getattr(getattr(self, "reader", None), "close", None)
+            if callable(close_fn):
+                close_fn()
         with self._lock:
             self.account_info = {}
             self.groups = {}
