@@ -437,7 +437,7 @@ def run() -> None:
             if not launch_default_browser(dashboard_url):
                 show_error(f"无法自动打开默认浏览器，请手动访问：\n{dashboard_url}", log_path)
             while not state.should_exit:
-                time.sleep(0.5)
+                state.wait_for_exit(5.0)
         finally:
             if tray is not None:
                 tray.stop()

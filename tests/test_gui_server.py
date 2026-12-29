@@ -2848,6 +2848,15 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertIn("searchSeq", js_t4)
         self.assertIn("URL.revokeObjectURL", js_t4)
 
+        # 10. Wave 15: event-driven should_exit/wait_for_exit wakes immediately & build script uses --optimize 2.
+        self.manager.should_exit = False
+        self.assertFalse(self.manager.wait_for_exit(0.001))
+        self.manager.should_exit = True
+        self.assertTrue(self.manager.wait_for_exit(0.01))
+        self.manager.should_exit = False
+        build_ps1 = (Path(__file__).resolve().parent.parent / "tools" / "build_portable.ps1").read_text(encoding="utf-8")
+        self.assertIn('"--optimize", "2"', build_ps1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -364,7 +364,7 @@ class GUIStateManager:
         self._watch_last_notified: Dict[tuple[str, str], float] = {}
         self.monitor_error = ""
         self.is_monitoring = False
-        self.should_exit = False
+        self._exit_event = threading.Event()
         self.startup_state = "idle"
         self.startup_message = ""
         self._startup_restore_started = False
@@ -442,6 +442,31 @@ class GUIStateManager:
             "active_summary_job_id": self.active_summary_job_id(),
             "latest_summary_job_id": self.latest_summary_job_id(),
         }
+
+    @property
+    def should_exit(self) -> bool:
+        ev = getattr(self, "_exit_event", None)
+        if ev is not None:
+            return ev.is_set()
+        return bool(self.__dict__.get("_should_exit_fallback", False))
+
+    @should_exit.setter
+    def should_exit(self, value: bool) -> None:
+        ev = getattr(self, "_exit_event", None)
+        if ev is None:
+            ev = threading.Event()
+            self._exit_event = ev
+        if value:
+            ev.set()
+        else:
+            ev.clear()
+
+    def wait_for_exit(self, timeout: Optional[float] = None) -> bool:
+        """Block efficiently until shutdown is requested (eliminates 2Hz busy-sleep wakeups)."""
+        ev = getattr(self, "_exit_event", None)
+        if ev is None:
+            return False
+        return ev.wait(timeout)
 
     def _ensure_summary_job_state(self) -> None:
         if not hasattr(self, "summary_jobs"):
