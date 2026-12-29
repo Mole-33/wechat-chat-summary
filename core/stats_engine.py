@@ -34,7 +34,7 @@ _SYSTEM_REGEXES = (
 
 _URL_RE = re.compile(r"https?://\S+", re.I)
 _PLACEHOLDER_RE = re.compile(r"\[(?:图片|语音|视频|动画表情|表情|链接|文件|位置|红包|通话|系统消息|小程序|群公告|转发聊天记录)[^\]]*\]")
-_QUOTE_BLOCK_RE = re.compile(r"\[引用\s+[^\]]*\]")
+_QUOTE_BLOCK_RE = re.compile(r"\[引用\s+(?:[^\[\]]|\[[^\[\]]*\])*\]")
 _MENTION_RE = re.compile(r"@[^\s\u2005]{1,32}")
 _QUOTE_TARGET_RE = re.compile(r"\[引用\s+([^:\]]{1,40})(?::|\])")
 _AT_TARGET_RE = re.compile(r"@([^\s\u2005@，,。!！?？:：;；]{1,24})")
@@ -74,7 +74,8 @@ def extract_interactions(messages: List[ChatMessage], top_n: int = 8) -> List[Di
                         pair_counts[(sender, target)] += 1
                         reply_counts[(sender, target)] += 1
         if "@" in text:
-            for at_match in _AT_TARGET_RE.finditer(text):
+            at_source = _QUOTE_BLOCK_RE.sub(" ", text) if "[引用 " in text else text
+            for at_match in _AT_TARGET_RE.finditer(at_source):
                 raw_target = at_match.group(1).strip()
                 if not raw_target or raw_target == sender or raw_target in {"所有人", "全体成员"}:
                     continue
@@ -114,7 +115,7 @@ _HOT_WORD_STOPWORDS = frozenset({
     "不过", "然后", "而且", "或者", "以及", "还有", "这样", "那样", "的话", "一下吧",
     "http", "https", "www", "com", "cn", "net", "org", "html", "the", "and", "for", "with",
 })
-_STOP_EDGE_CHARS = frozenset("的了是在我有他和就不人都一这中大来上个到说们为子你地出也时年得就那要下以生会自着去之过家学对可她里后小么心多天而能好都然没日于起还发成事只作当想看文无开手十用主行方又如前所本见经头面公同三已老从动两长知民样现分将外但身些与高意进把法此实回二理美点月明其种声全工己话儿者向情部正名定女问力机给等几很业最间新什打便位因重被走电四第门相次东政海口使教西再平真听世气信北少关并内加化由却代军产入先山五太水万市眼体别处总才场师书比住员九笑性通目华报立马命张活难神数常提感建月")
+_STOP_EDGE_CHARS = frozenset("的了是在我有他和就不人都一这那你她它也得要以着之过对可么而能好都然没于还只把被让给等很最吗呢吧啊哦嗯呀啦嘛哇哟")
 
 
 def extract_hot_words(messages: List[ChatMessage], top_n: int = 12) -> List[Dict]:

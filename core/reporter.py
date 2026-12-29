@@ -14,7 +14,7 @@ MAX_COL_WIDTH = 60
 MIN_COL_WIDTH = 12
 MAX_EXCEL_CELL_CHARS = 32_767
 STREAM_EXCEL_THRESHOLD = 800
-_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 # Equivalent to openpyxl.cell.cell.ILLEGAL_CHARACTERS_RE (0x00-0x08, 0x0B-0x0C, 0x0E-0x1F)
 # implemented via str.translate for 3x-5x faster C-level sanitization without importing openpyxl on startup.
 _ILLEGAL_XML_TRANS = str.maketrans(
@@ -28,7 +28,10 @@ def _sanitize_excel_text(value: object, *, allow_dash_placeholder: bool = False)
     text = raw.translate(_ILLEGAL_XML_TRANS) if raw else ""
     if allow_dash_placeholder and text == "-":
         return text
-    if text and text[0] in _FORMULA_PREFIXES:
+    if text and (
+        text[0] in _FORMULA_PREFIXES
+        or text.lstrip(" \t\r\n")[:1] in ("=", "+", "-", "@")
+    ):
         text = "'" + text
     if len(text) > MAX_EXCEL_CELL_CHARS:
         text = text[: MAX_EXCEL_CELL_CHARS - 1] + "…"
@@ -164,7 +167,9 @@ class ReportGenerator:
         if output_path is None:
             safe_group = "".join(c for c in summary.group_name if c.isalnum() or c in ("_", "-")).strip("_-")
             safe_group = safe_group[:48] or "未命名群聊"
-            filename = f"微信群统计_{safe_group}_{summary.date_str}.xlsx"
+            safe_date = "".join(c for c in str(summary.date_str or "") if c.isalnum() or c in ("_", "-")).strip("_-")
+            safe_date = safe_date[:32] or "report"
+            filename = f"微信群统计_{safe_group}_{safe_date}.xlsx"
             output_path = self.output_dir / filename
         else:
             output_path = Path(output_path)
@@ -304,6 +309,7 @@ class ReportGenerator:
             aligns3 = (center_align, center_align, left_align, center_align, left_wrap_align, right_align)
             nick_cache: dict[str, str] = {}
             type_cache: dict[str, str] = {"text": "text", "quote": "quote", "link": "link", "file": "file"}
+            multi_day = len({m.date_str for m in (messages[0], messages[-1])}) > 1
             for idx, msg in enumerate(messages, 1):
                 clean_nick = nick_cache.get(msg.sender_nickname)
                 if clean_nick is None:
@@ -315,7 +321,7 @@ class ReportGenerator:
                     type_cache[msg.msg_type] = clean_type
                 ws3.append([
                     idx,
-                    msg.time_str,
+                    msg.datetime_str if multi_day else msg.time_str,
                     clean_nick,
                     clean_type,
                     sanitize(msg.content),
@@ -519,6 +525,7 @@ class ReportGenerator:
             append_row = ws3.append
             nick_cache: dict[str, str] = {}
             type_cache: dict[str, str] = {"text": "text", "quote": "quote", "link": "link", "file": "file"}
+            multi_day = len({m.date_str for m in (messages[0], messages[-1])}) > 1
             for idx, msg in enumerate(messages, 1):
                 raw_nick = msg.sender_nickname
                 clean_nick = nick_cache.get(raw_nick)
@@ -532,12 +539,13 @@ class ReportGenerator:
                     type_cache[raw_type] = clean_type
                 append_row([
                     idx,
-                    msg.time_str,
+                    msg.datetime_str if multi_day else msg.time_str,
                     clean_nick,
                     clean_type,
                     sanitize(msg.content),
                     msg.word_count,
                 ])
+            ws3.auto_filter.ref = f"A1:F{len(messages) + 1}"
 
             return self._save_workbook(wb, output_path, auto_named=auto_named)
         finally:

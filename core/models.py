@@ -25,6 +25,11 @@ class ChatMessage:
         return f"{t.hour:02d}:{t.minute:02d}:{t.second:02d}"
 
     @property
+    def datetime_str(self) -> str:
+        t = self.timestamp
+        return f"{t.year:04d}-{t.month:02d}-{t.day:02d} {t.hour:02d}:{t.minute:02d}:{t.second:02d}"
+
+    @property
     def hour(self) -> int:
         return self.timestamp.hour
 
@@ -34,9 +39,12 @@ class ChatMessage:
             return len((self.content or "").strip())
         if self.msg_type == "quote":
             body = (self.content or "").strip()
-            idx = body.find(" [引用 ")
-            own = body[:idx].strip() if idx > 0 else body
-            return len(own)
+            if body.startswith("[引用 "):
+                return 0
+            idx = body.find("[引用 ")
+            if idx > 0 and body[idx - 1].isspace():
+                return len(body[:idx].strip())
+            return len(body)
         return 0
 
 

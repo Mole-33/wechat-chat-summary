@@ -128,27 +128,39 @@ class StorageManager:
                     self.db_path.unlink(missing_ok=True)
                 except OSError:
                     backup = None
-        for suffix in ("-wal", "-shm"):
-            sidecar = Path(f"{self.db_path}{suffix}")
-            try:
-                sidecar.unlink(missing_ok=True)
-            except OSError:
-                pass
+        # Only remove WAL/SHM sidecars if the main DB file was actually moved/removed;
+        # deleting sidecars of a still-open healthy DB corrupts it.
+        if not self.db_path.exists():
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(f"{self.db_path}{suffix}")
+                try:
+                    sidecar.unlink(missing_ok=True)
+                except OSError:
+                    pass
         self.recovered_from_corruption = True
         self.corrupt_backup_path = backup
         LOGGER.warning("检测到统计数据库损坏，已自动隔离备份（%s）并重建空库", backup or "无备份")
         return backup
 
     def check_integrity(self) -> bool:
-        """Run a lightweight SQLite quick_check; returns False if the database is malformed."""
+        """Run a lightweight SQLite quick_check; returns False only on corruption, never transient lock."""
         if not self.db_path.exists() or self.db_path.stat().st_size == 0:
             return True
-        try:
-            with self._get_connection() as conn:
-                row = conn.execute("PRAGMA quick_check(1)").fetchone()
-                return bool(row and str(row[0]).strip().lower() == "ok")
-        except sqlite3.DatabaseError:
-            return False
+        for attempt in range(_WRITE_MAX_RETRIES):
+            try:
+                with self._get_connection() as conn:
+                    row = conn.execute("PRAGMA quick_check(1)").fetchone()
+                    return bool(row and str(row[0]).strip().lower() == "ok")
+            except sqlite3.DatabaseError as exc:
+                if _is_busy_error(exc):
+                    if attempt + 1 < _WRITE_MAX_RETRIES:
+                        time.sleep(0.04 * (2 ** attempt) + random.uniform(0.0, 0.02))
+                        continue
+                    raise
+                if _is_corruption_error(exc):
+                    return False
+                return False
+        return True
 
     def checkpoint_wal(self, mode: str = "PASSIVE") -> bool:
         """Best-effort WAL checkpoint serialized with writers so shutdown leaves a compact DB."""
@@ -566,7 +578,16 @@ class StorageManager:
             params = (group_id, *dates)
             member_rows = conn.execute(
                 f"""SELECT member_key,
-                           MAX(nickname) AS nickname,
+                           SUBSTR(
+                               MAX(
+                                   CASE
+                                       WHEN nickname IN ('未知成员', '未知昵称', '')
+                                       THEN '0000-00-00|' || nickname
+                                       ELSE date_str || '|' || nickname
+                                   END
+                               ),
+                               12
+                           ) AS nickname,
                            SUM(message_count) AS total_count,
                            SUM(total_words) AS total_words,
                            MIN(first_time) AS first_time,
