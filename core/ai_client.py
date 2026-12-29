@@ -48,6 +48,7 @@ _TRANSIENT_STREAM_ERRORS = (
 )
 _SHARED_SSL_LOCK = threading.Lock()
 _SHARED_SSL_CONTEXT: Optional[ssl.SSLContext] = None
+_SHARED_HTTPS_POOL: Optional["_HTTPSConnectionPool"] = None
 
 
 def _get_shared_ssl_context() -> ssl.SSLContext:
@@ -58,6 +59,16 @@ def _get_shared_ssl_context() -> ssl.SSLContext:
             if _SHARED_SSL_CONTEXT is None:
                 _SHARED_SSL_CONTEXT = ssl.create_default_context()
     return _SHARED_SSL_CONTEXT
+
+
+def _get_shared_https_pool() -> "_HTTPSConnectionPool":
+    """Share one process-wide HTTP/1.1 Keep-Alive pool across transient CompatibleAIClient instances."""
+    global _SHARED_HTTPS_POOL
+    if _SHARED_HTTPS_POOL is None:
+        with _SHARED_SSL_LOCK:
+            if _SHARED_HTTPS_POOL is None:
+                _SHARED_HTTPS_POOL = _HTTPSConnectionPool(max_per_host=8, idle_ttl=45.0)
+    return _SHARED_HTTPS_POOL
 
 
 class _HTTPSConnectionPool:
@@ -461,7 +472,7 @@ class CompatibleAIClient:
         except (TypeError, ValueError):
             gate_cap = DEFAULT_CLIENT_MAX_INFLIGHT
         self._concurrency_gate = _AdaptiveConcurrencyGate(max_limit=min(gate_cap, 10))
-        self._https_pool = _HTTPSConnectionPool(max_per_host=min(gate_cap, 8))
+        self._https_pool = _get_shared_https_pool()
         shared_ssl = _get_shared_ssl_context()
         handlers: List[urllib.request.BaseHandler] = [_NoRedirectHandler()]
         if self.profile.get("bypass_system_proxy"):

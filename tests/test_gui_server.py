@@ -2770,6 +2770,32 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertEqual(st_304, 304)
         self.assertEqual(body_304, b"")
 
+        # 6. get_meta_by_prefixes loads all group summary bookmarks in 1 SQLite query,
+        #    and search_messages bounded top-K heap returns exact newest `limit` hits.
+        self.manager.storage.set_meta("last_manual_summary_end:g1@chatroom", "2026-09-17T18:00")
+        self.manager.storage.set_meta("last_summary_success:g1@chatroom", "2026-09-17T23:30")
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "研发群", "member_count": 3}
+        bm = self.manager.get_summary_bookmarks()
+        self.assertEqual(bm.get("g1@chatroom"), "2026-09-17T23:30")
+
+        many_hits = [
+            ChatMessage(datetime(2026, 9, 17, 10, i // 60, i % 60), "研发群", f"成员{i % 3}", f"发版进度第 {i} 条", sender_id=f"u{i % 3}")
+            for i in range(120)
+        ]
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda _gid, _gname, _s, _e, progress=None: list(many_hits),
+            self_display_names=lambda _gid: [],
+        )
+        search_out = self.manager.search_messages(
+            ["g1@chatroom"], datetime(2026, 9, 17, 0, 0), datetime(2026, 9, 17, 23, 59), "发版进度", limit=15,
+        )
+        self.assertEqual(search_out["total_matched"], 120)
+        self.assertTrue(search_out["truncated"])
+        self.assertEqual(len(search_out["results"]), 15)
+        self.assertIn("第 119 条", search_out["results"][0]["content"])
+        self.assertIn("第 105 条", search_out["results"][-1]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

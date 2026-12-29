@@ -642,3 +642,25 @@ class StorageManager:
             return json.loads(row["meta_value"])
         except json.JSONDecodeError:
             return default
+
+    def get_meta_by_prefixes(self, prefixes) -> Dict[str, Any]:
+        """Batch-load app_meta keys matching any prefix in ONE SQLite query (eliminates N+1 opens)."""
+        clean_prefixes = [str(p) for p in (prefixes or ()) if str(p or "")]
+        if not clean_prefixes:
+            return {}
+        clauses = []
+        params: List[str] = []
+        for pref in clean_prefixes:
+            escaped = pref.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            clauses.append("meta_key LIKE ? ESCAPE '\\'")
+            params.append(f"{escaped}%")
+        sql = f"SELECT meta_key, meta_value FROM app_meta WHERE {' OR '.join(clauses)}"
+        with self._read_snapshot() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        out: Dict[str, Any] = {}
+        for row in rows:
+            try:
+                out[str(row["meta_key"])] = json.loads(row["meta_value"])
+            except json.JSONDecodeError:
+                continue
+        return out

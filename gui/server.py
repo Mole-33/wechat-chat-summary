@@ -8,6 +8,7 @@ import csv
 import ctypes
 import gzip
 import hashlib
+import heapq
 import hmac
 import io
 import json
@@ -1564,7 +1565,20 @@ class GUIStateManager:
                 if gid:
                     group_ids.append(gid)
         bookmarks: Dict[str, str] = {}
-        for gid in dict.fromkeys(group_ids):
+        unique_gids = list(dict.fromkeys(group_ids))
+        if not unique_gids:
+            return bookmarks
+        batch_loader = getattr(storage, "get_meta_by_prefixes", None)
+        if callable(batch_loader):
+            meta_map = batch_loader(("last_manual_summary_end:", "last_summary_success:")) or {}
+            for gid in unique_gids:
+                c1 = str(meta_map.get(f"last_manual_summary_end:{gid}", "") or "").strip()
+                c2 = str(meta_map.get(f"last_summary_success:{gid}", "") or "").strip()
+                best = c1 if c1 >= c2 else c2
+                if best:
+                    bookmarks[gid] = best
+            return bookmarks
+        for gid in unique_gids:
             candidates = [
                 str(storage.get_meta(f"last_manual_summary_end:{gid}", "") or "").strip(),
                 str(storage.get_meta(f"last_summary_success:{gid}", "") or "").strip(),
@@ -1597,46 +1611,60 @@ class GUIStateManager:
         if not self.reader.connected:
             raise RuntimeError("请先连接微信账号")
         cap = max(1, min(int(limit or 200), 300))
-        matched_rows: List[Dict[str, Any]] = []
+        # Maintain a bounded min-heap of size `cap` so 50K+ hits only format & allocate dicts for top `cap` rows.
+        top_heap: List[tuple] = []
+        seq = 0
+        total_matched = 0
         sender_counts: Dict[str, int] = {}
         sender_needle = clean_sender.casefold()
         self_wxid = str(self.account_info.get("wxid") or "").strip()
         engine = getattr(self, "engine", None)
+        is_sys = engine.is_system_message if engine is not None else None
         for gid in group_ids:
             group = self._group(gid)
+            gname = group["name"]
             with self._db_lock:
                 if not self.reader.connected:
                     raise RuntimeError("微信数据库已断开，请重新连接")
-                messages = self.reader.read_range(gid, group["name"], start, end)
+                messages = self.reader.read_range(gid, gname, start, end)
             try:
-                if engine is not None:
+                if is_sys is not None and sender_needle:
                     messages = [
                         m for m in messages
-                        if not engine.is_system_message(m.content, m.msg_type)
+                        if not is_sys(m.content, m.msg_type)
+                        and sender_needle in str(m.sender_nickname or "").casefold()
                     ]
+                elif is_sys is not None:
+                    messages = [m for m in messages if not is_sys(m.content, m.msg_type)]
+                elif sender_needle:
+                    messages = [m for m in messages if sender_needle in str(m.sender_nickname or "").casefold()]
                 messages = self._apply_noise_filters(messages)
-                hits = filter_messages_by_keyword(messages, clean_keyword) if clean_keyword else list(messages)
-                if sender_needle:
-                    hits = [
-                        m for m in hits
-                        if sender_needle in str(m.sender_nickname or "").casefold()
-                    ]
+                hits = filter_messages_by_keyword(messages, clean_keyword) if clean_keyword else messages
                 for msg in hits:
                     nick = str(msg.sender_nickname or "未知成员")
                     sender_counts[nick] = sender_counts.get(nick, 0) + 1
-                    matched_rows.append({
-                        "group_id": gid,
-                        "group": group["name"],
-                        "time": msg.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
-                        "timestamp": msg.timestamp.isoformat(timespec="seconds"),
-                        "sender": nick,
-                        "content": msg.content,
-                        "is_self": bool(self_wxid and msg.sender_id == self_wxid),
-                    })
+                    total_matched += 1
+                    seq += 1
+                    entry = (msg.timestamp, seq, gid, gname, nick, msg.content, msg.sender_id)
+                    if len(top_heap) < cap:
+                        heapq.heappush(top_heap, entry)
+                    elif entry[:2] > top_heap[0][:2]:
+                        heapq.heapreplace(top_heap, entry)
             finally:
                 messages.clear()
-        matched_rows.sort(key=lambda item: item.get("timestamp", ""), reverse=True)
-        total_matched = len(matched_rows)
+        top_heap.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        matched_rows = [
+            {
+                "group_id": gid,
+                "group": gname,
+                "time": _fast_dt_str(ts),
+                "timestamp": f"{ts.year:04d}-{ts.month:02d}-{ts.day:02d}T{ts.hour:02d}:{ts.minute:02d}:{ts.second:02d}",
+                "sender": nick,
+                "content": content,
+                "is_self": bool(self_wxid and sid == self_wxid),
+            }
+            for ts, _s, gid, gname, nick, content, sid in top_heap
+        ]
         top_senders = [
             {"sender": name, "count": cnt}
             for name, cnt in sorted(sender_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
@@ -1648,7 +1676,7 @@ class GUIStateManager:
             "total_matched": total_matched,
             "truncated": total_matched > cap,
             "senders": top_senders,
-            "results": matched_rows[:cap],
+            "results": matched_rows,
         }
 
     def ask_messages(

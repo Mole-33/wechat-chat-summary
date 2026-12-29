@@ -618,8 +618,10 @@ class TestCompatibleAIClient(unittest.TestCase):
         ctx2 = _get_shared_ssl_context()
         self.assertIs(ctx1, ctx2)
 
-        # 2. Direct (non-proxied) client registers _PooledHTTPSHandler and reuses live idle sockets.
+        # 2. Direct (non-proxied) clients share one process-wide Keep-Alive pool and reuse live idle sockets.
         client = CompatibleAIClient({"base_url": "https://api.deepseek.com/v1", "api_key": "sk-test"})
+        client2 = CompatibleAIClient({"base_url": "https://api.deepseek.com/v1", "api_key": "sk-test"})
+        self.assertIs(client._https_pool, client2._https_pool)
         self.assertTrue(any(isinstance(h, _PooledHTTPSHandler) for h in client.opener.handlers))
 
         class FakeSock:
