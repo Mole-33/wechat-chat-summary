@@ -261,14 +261,14 @@
               <p>纯内存检索问答，支持任意复制粘贴的私聊/会议记录直接总结，零正文落盘</p>
             </div>
             <div class="mode-tabs" role="tablist" aria-label="探索模式">
-              <button id="tabBtnSearch" type="button" class="mode-tab active" role="tab" aria-selected="true">关键词搜索</button>
-              <button id="tabBtnAsk" type="button" class="mode-tab" role="tab" aria-selected="false">问问群聊</button>
-              <button id="tabBtnResources" type="button" class="mode-tab" role="tab" aria-selected="false">资源清单</button>
-              <button id="tabBtnPaste" type="button" class="mode-tab" role="tab" aria-selected="false">粘贴文本总结</button>
+              <button id="tabBtnSearch" type="button" class="mode-tab active" role="tab" aria-selected="true" aria-controls="tabPaneSearch">关键词搜索</button>
+              <button id="tabBtnAsk" type="button" class="mode-tab" role="tab" aria-selected="false" aria-controls="tabPaneAsk">问问群聊</button>
+              <button id="tabBtnResources" type="button" class="mode-tab" role="tab" aria-selected="false" aria-controls="tabPaneResources">资源清单</button>
+              <button id="tabBtnPaste" type="button" class="mode-tab" role="tab" aria-selected="false" aria-controls="tabPanePaste">粘贴文本总结</button>
             </div>
           </div>
 
-          <div id="tabPaneSearch" class="tab-pane">
+          <div id="tabPaneSearch" class="tab-pane" role="tabpanel" aria-labelledby="tabBtnSearch">
             <div class="inline-controls">
               <input id="msgSearchInput" class="form-control" placeholder="输入关键词（空格表示同时包含，| 表示任意包含）" aria-label="搜索历史群聊消息" autocomplete="off">
               <input id="msgSearchSender" class="form-control msg-sender-input" placeholder="按发言人筛选（可选）" aria-label="按发言人筛选" autocomplete="off">
@@ -287,7 +287,7 @@
             <div id="topicHistoryResults" class="hot-words-row topic-history-row hidden"></div>
           </div>
 
-          <div id="tabPaneAsk" class="tab-pane hidden">
+          <div id="tabPaneAsk" class="tab-pane hidden" role="tabpanel" aria-labelledby="tabBtnAsk">
             <div class="preset-row ask-presets" aria-label="快捷提问">
               <button type="button" class="preset-chip ask-chip" data-ask="这段时间大家最终达成了哪些决定或结论？">达成了哪些结论？</button>
               <button type="button" class="preset-chip ask-chip" data-ask="有哪些需要跟进的待办事项、负责人和截止时间？">有哪些待办与截止？</button>
@@ -303,7 +303,7 @@
             <div id="askResult" class="ask-result hidden"></div>
           </div>
 
-          <div id="tabPaneResources" class="tab-pane hidden">
+          <div id="tabPaneResources" class="tab-pane hidden" role="tabpanel" aria-labelledby="tabBtnResources">
             <div class="preset-row resource-filter-row" aria-label="资源类型筛选">
               <button type="button" class="preset-chip preset-active resource-type-chip" data-rtype="all">全部资源</button>
               <button type="button" class="preset-chip resource-type-chip" data-rtype="link">🔗 网页链接</button>
@@ -436,10 +436,10 @@
     </main>
   </div>
 
-  <dialog id="settingsDialog" class="settings-dialog">
+  <dialog id="settingsDialog" class="settings-dialog" aria-labelledby="settingsDialogTitle">
     <form id="settingsForm" method="dialog" class="dialog-card glass-card">
       <div class="panel-header">
-        <div><h2>AI 平台与网络设置</h2><p>API Key 与代理密码均使用 Windows DPAPI 加密保存</p></div>
+        <div><h2 id="settingsDialogTitle">AI 平台与网络设置</h2><p>API Key 与代理密码均使用 Windows DPAPI 加密保存</p></div>
         <button id="btnCloseSettings" type="button" class="icon-close" aria-label="关闭设置">×</button>
       </div>
       <div class="settings-columns">
