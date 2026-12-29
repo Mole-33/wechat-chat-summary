@@ -191,6 +191,11 @@ class StorageManager:
             conn.execute("DELETE FROM daily_member_stats WHERE date_str < ?", (cutoff,))
             conn.execute("DELETE FROM daily_hour_stats WHERE date_str < ?", (cutoff,))
             conn.execute("DELETE FROM daily_topic_index WHERE date_str < ?", (cutoff,))
+            if deleted:
+                try:
+                    conn.execute("PRAGMA optimize")
+                except sqlite3.DatabaseError:
+                    pass
         return int(deleted or 0)
 
     def init_db(self) -> None:
@@ -257,8 +262,16 @@ class StorageManager:
                 );
                 CREATE INDEX IF NOT EXISTS idx_daily_group_stats_group_date
                     ON daily_group_stats(group_id, date_str DESC);
+                CREATE INDEX IF NOT EXISTS idx_daily_member_stats_date
+                    ON daily_member_stats(date_str);
+                CREATE INDEX IF NOT EXISTS idx_daily_hour_stats_date
+                    ON daily_hour_stats(date_str);
                 CREATE INDEX IF NOT EXISTS idx_daily_topic_term_date
                     ON daily_topic_index(term, date_str DESC);
+                CREATE INDEX IF NOT EXISTS idx_daily_topic_group_date
+                    ON daily_topic_index(group_id, date_str DESC);
+                CREATE INDEX IF NOT EXISTS idx_daily_topic_date
+                    ON daily_topic_index(date_str);
                 """
             )
             columns = {

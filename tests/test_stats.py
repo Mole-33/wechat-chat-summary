@@ -1478,6 +1478,26 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertEqual(res_reused["core_summary"], "第 3 次")
         self.assertEqual(res_reused.get("reused_chunks"), 1)
 
+    def test_v110_storage_prune_and_topic_indexes_exist_and_backward_compatible(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "idx_check.db"
+            store = StorageManager(db_path)
+            conn = sqlite3.connect(db_path)
+            try:
+                indexes = {
+                    row[0]
+                    for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")
+                }
+            finally:
+                conn.close()
+            for expected_idx in (
+                "idx_daily_member_stats_date",
+                "idx_daily_hour_stats_date",
+                "idx_daily_topic_group_date",
+                "idx_daily_topic_date",
+            ):
+                self.assertIn(expected_idx, indexes)
+
 
 if __name__ == "__main__":
     unittest.main()

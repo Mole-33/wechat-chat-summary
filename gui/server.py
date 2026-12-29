@@ -3402,7 +3402,11 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     os.startfile(path_out)
                 except OSError:
                     pass
-                return self._json({"success": True, "path": str(path_out)})
+                return self._json({
+                    "success": True,
+                    "filename": path_out.name,
+                    "path": _scrub_sensitive_text(path_out),
+                })
             if path == "/api/report/open-folder":
                 REPORTS_DIR.mkdir(parents=True, exist_ok=True)
                 if not hasattr(os, "startfile"):
