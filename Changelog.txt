@@ -265,3 +265,25 @@ v1.12 全链路极速化、深度省 Token、底层引擎并发加固与深海�
   - 修复压缩错误响应（`Content-Encoding: gzip/deflate`）导致 HTTP 400 自动降级失效的隐蔽缺陷；禁止复用长连接对 `TimeoutError` 静默二次发包避免双倍计费，并增加空闲连接 `select` 秒级断连探活；API 大 JSON（≥16 KB）自动紧凑化并启用 Gzip；`/api/summary/job` 改浅快照消除 1 秒轮询深拷贝锁竞争；修复 `/api/report/excel` 漏掉噪声过滤污染统计缓存的问题；异步 Webhook 改串行限速队列并支持 `Retry-After`、平台限流码重试及飞书卡片标题转换；DPAPI 凭据覆盖前强制留存时间戳备份并加 Windows `os.replace` 防杀软锁重试；修复系统托盘退出残留幽灵图标与 Explorer 重启恢复；主循环改事件驱动 `wait_for_exit()` 零空转，`/api/diagnostics` 补充 Keep-Alive 连接复用计数，PyInstaller 启用 `--optimize 2` 与精简排除列表进一步缩小单文件 EXE。
 - **前端性能、深色对比度、海报长图防白屏与打印排版优化**（`gui/static/app.js`、`gui/static/style.css`）：
   - 脚本解析阶段同步应用主题消除深色模式白屏闪烁（FOUC）；修复深色模式下激活 Tab / 步骤徽章 WCAG 对比度至 AAA 级，并恢复定时开关键盘聚焦与无障碍访问；轮询新增 `statusInFlight`/`liveInFlight` 防重叠、`extractSharedResources`/`searchLocalMessages` 防乱序覆盖、统计趋势/日期按群缓存免重复请求；实时消息列表改为容器级事件委托；总结卡片 16 项工具栏收拢为 5 项常用主操作 +「导出 / 脱敏 ▾」折叠菜单并同步深海鲸鱼娘海报配色；修复 `init()` 并发竞态与 `runSummary()` 失败假加载卡死；长图海报自动阶梯缩放严守 Chromium 16,384 px 画布上限并改异步 `toBlob` 防白屏与内存峰值；补齐 761–1180 px 分屏响应式折行、整面板 `Ctrl+Enter` 快捷键与 `@media print` 清晰打印/PDF 样式。
+
+v1.13 工程深度调优：并发读读写锁、热词千倍提速、极简省流精修与前端零裁剪交互
+
+- **本地服务与存储架构提速（HTTP/1.1 长连接 + 读写锁并发 + 流式 JSON 导出）**（`gui/server.py`、`core/storage.py`）：
+  - 本地看板 HTTP 服务升级至 `HTTP/1.1` Keep-Alive 并启用 `TCP_NODELAY`（`disable_nagle_algorithm=True`、`timeout=15`）及 302 跳转 `Content-Length: 0`，高频状态/实时消息轮询复用本地 TCP 长连接、消除 Nagle 延迟。
+  - `GUIStateManager` 将独占 `_db_lock` 升级为共享读/独占写读写锁（`_db_read_guard` / `_db_write_guard`），多群并发总结、实时读取监控、统计刷新、本地检索与记录导出可真正并行读取微信分片而不互相排队，同时保持连接/断开生命周期严格互斥。
+  - `/api/messages/export` 的 `json` 格式（含未压缩与 Gzip 场景）改为流式 `io.TextIOWrapper` 逐条直写输出，消除大导出时完整列表字典 + 巨型字符串多份拷贝，峰值内存下降约 70%。
+  - 粘贴文本总结（`summarize_pasted_text`）补齐系统消息与噪声过滤、分片断点缓存与退出取消信号；单群重试、多群问答与跨群联合总览同步接入退出中断信号（`cancel_event`）；`disconnect()` 完整清空监控水位/退避/关键词冷却缓存，`cleanup()` 自动回收全局 HTTPS 连接池；定时调度 `_scheduler_tick()` 改为批量读取 `last_summary_success:` 元数据；`StorageManager.get_storage_stats()` 合并为单连接查询、`checkpoint_wal()` 加写锁防并发写冲突。
+- **微信 4.x 底层扫描与统计引擎千倍级性能突破**（`vendor/wechat4_db.py`、`listeners/wechat4_reader.py`、`core/stats_engine.py`）：
+  - `extract_hot_words()` 将 `O(|bigrams| * |trigrams|)` 平方级子词吞并循环替换为 `O(|trigrams|)` 索引映射，并消除百万级 `set(gram)` 分配（5 万条大群热词提取提速 1,000x–5,000x，结果完全等价）。
+  - `extract_master_key_from_cfg()` 由整块读取 320–520 MB `weixin.dll` 映像改为复用单一 4 MiB 缓冲区逆序扫描可读提交内存页（连接阶段内存峰值直降 >98% 且容错保护页）；修复 `_sync_decrypted_file()` 在并发增长下的截断页数偏差。
+  - 消息纯文本扫描（`get_messages` / `get_messages_in_range` / 实时轮询）通过 `include_media_cols=False` 跳过大体积无用 `source` XML 与 `packed_info_data` BLOB 溢出页读取（10 万行扫描节省 30–120 MB I/O）。
+  - `EphemeralWeChatDB._invalidate_cache(None)` 清空缓存前按确定顺序获取全部分片写锁杜绝竞态；`_source_generation()` 改用 `open` + `os.fstat` 消除 WAL 竞态窗口；`_prewarm_shards_parallel()` 优先命中内存 `_stamp_cache` 并复用单次 `stat` 结果及冷路径 `wal_salt` 校验。
+- **总结质量、省 Token 与 MCP 协议边界修复**（`core/summarizer.py`、`core/mcp_server.py`）：
+  - 修复超长高频昵称短码 `〔M1〕` 在分段重叠上下文（`recent_tail_lines`）和分层合并中残留未还原的缺陷（每段解析后立即展开别名，杜绝跨段人物割裂）。
+  - 极简省流模板（`concise`）改用专属无冲突系统提示词；引用块正则兼容嵌套方括号并增加近 15 条窗口立即引用去重；跨天或静默超过 30 分钟的分段跳过冗余重叠上下文；分层合并将单实质分段零 LLM 快捷合并泛化并剥离空壳分段，按 Token 分组归并时跳过冗余 `links_files`。
+  - 群聊问答检索升级为 IDF 加权词项评分（去除群名加权污染，邻近上下文扩展限定同群且间隔 ≤30 分钟，单条估算对齐 2,400 字裁剪上限）；合并去重引入中文二元组 Dice 相似度合并近似话题/结论/待办/与我相关条目并合并依据；JSON 解析启用 `strict=False` 避免未转义换行触发付费修复调用，截断抢救补齐 `about_me`、`atmosphere` 与问答 `answer`。
+  - MCP 服务修复纯日期参数 `end="YYYY-MM-DD"` 自动扩展至 `23:59:59`、补齐 `ask_group` 时间窗校验、全量 `notifications/*` 通知合规返回空响应、`get_period_stats` 天数安全夹紧 `[2, 90]`、会话去重改 `deepcopy` 防并发污染及 `extract_resources` 回退路径内存自洁。
+- **前端高优体验修复、无障碍与零内存泄漏加固**（`gui/static/style.css`、`gui/static/index.html`、`gui/static/app.js`）：
+  - 将 `content-visibility: auto` 由 `.summary-card` 精准下移至 `.summary-content` 并补齐打开态 `z-index` 提升，彻底修复折叠态/短卡片上「导出 / 脱敏 ▾」下拉菜单被 CSS Containment 裁剪不可见的缺陷。
+  - 修复长图海报复制/下载失败回退时重复渲染并泄漏百 MB 离屏 Canvas 的问题（抽取 `_downloadBlobFile()` 并在 `finally` 归零画布释放显存）。
+  - 检索结果、资源列表与群聊多选框统一改为容器级事件委托；断开连接与清空列表时通过 `resetConnectedCaches()` 彻底清除内存中的群聊摘要/问答/检索/资源私密片段；补齐提问/启动防重入锁、中文输入法选词（`isComposing` / `keyCode === 229`）防误提交回车、`Esc` 与操作后自动收起导出菜单、多群 4+ 卡片快速筛选/仅看有待办开关、续上次精确时间显示及完整 ARIA 弹窗/页签语义。
