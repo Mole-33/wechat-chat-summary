@@ -1586,6 +1586,55 @@ class RangeQueryTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "短暂锁库"):
                 reader.read_range("room@chatroom", "研发群", datetime(2026, 9, 17, 0, 0), datetime(2026, 9, 17, 23, 59))
 
+    def test_v112_private_chat_tolerates_unkeyed_message_resource_and_per_shard_invalidate(self):
+        from pathlib import Path
+
+        # 1. Private chat row conversion never crashes when message_resource.db was skipped by early-stop scan.
+        with tempfile.TemporaryDirectory() as tmp:
+            db = EphemeralWeChatDB.__new__(EphemeralWeChatDB)
+            db.workdir = tmp
+            db._db_files = [("message/message_resource.db", os.path.join(tmp, "message_resource.db"), 0)]
+            db._keys = {}
+            db._sender_id_cache = None
+            row = {
+                "local_id": 1, "server_id": 100, "local_type": 1,
+                "real_sender_id": 42, "create_time": 1789689600,
+                "message_content": "私聊你好", "sort_seq": 10,
+            }
+            converted = db._msg_row_to_dict(row, user="wxid_friend_a")
+            self.assertEqual(converted["content"], "私聊你好")
+            self.assertEqual(converted["sender_username"], "")
+
+            # Non-numeric real_sender_id in private chat also never raises ValueError.
+            bad_row = dict(row, real_sender_id="not_a_number")
+            converted_bad = db._msg_row_to_dict(bad_row, user="wxid_friend_a")
+            self.assertEqual(converted_bad["sender_username"], "")
+
+            # 2. Per-shard _invalidate_cache(rel) drops only the target shard, preserving unaffected shards.
+            db._ensure_ephemeral_state()
+            rel_a = os.path.join("message", "message_0.db")
+            rel_b = os.path.join("message", "message_1.db")
+            dst_a = os.path.join(tmp, rel_a.replace(os.sep, "__"))
+            dst_b = os.path.join(tmp, rel_b.replace(os.sep, "__"))
+            Path(dst_a).write_bytes(b"a")
+            Path(dst_a + ".stamp").write_text("4,1,1,0,0,0,", encoding="ascii")
+            Path(dst_b).write_bytes(b"b")
+            Path(dst_b + ".stamp").write_text("4,1,1,0,0,0,", encoding="ascii")
+            db._page_tags[rel_a] = bytearray(16)
+            db._page_tags[rel_b] = bytearray(16)
+            db._invalidate_cache(rel_a)
+            self.assertFalse(os.path.exists(dst_a))
+            self.assertNotIn(rel_a, db._page_tags)
+            self.assertTrue(os.path.exists(dst_b))
+            self.assertIn(rel_b, db._page_tags)
+
+            # 3. _pick_column exact-match fast path & non-raising _protobuf_fields on malformed input.
+            self.assertEqual(WeChatDB._pick_column({"local_id", "sort_seq"}, "sort_seq"), "sort_seq")
+            self.assertEqual(WeChatDB._pick_column({"sortSeq"}, "sort_seq"), "sortSeq")
+            from vendor.wechat4_db import _protobuf_fields
+            self.assertEqual(_protobuf_fields(b"\x0a\xff"), [])
+            self.assertEqual(_protobuf_fields(b""), [])
+
 
 if __name__ == "__main__":
     unittest.main()

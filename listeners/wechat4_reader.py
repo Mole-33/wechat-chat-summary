@@ -167,6 +167,8 @@ class EphemeralWeChatDB(WeChatDB):
         if not hasattr(self, "_shard_locks_guard"):
             self._shard_locks_guard = threading.Lock()
             self._shard_locks: Dict[str, threading.Lock] = {}
+        if not hasattr(self, "_tls"):
+            self._tls = threading.local()
 
     def _shard_lock(self, rel: str) -> threading.Lock:
         self._ensure_ephemeral_state()
@@ -183,8 +185,21 @@ class EphemeralWeChatDB(WeChatDB):
     def _save_keys(self) -> None:
         return
 
-    def _invalidate_cache(self) -> None:
+    def _invalidate_cache(self, rel: Optional[str] = None) -> None:
         self._ensure_ephemeral_state()
+        if rel:
+            with self._shard_lock(rel):
+                self._page_tags.pop(rel, None)
+                self._dirty_wal_pages.pop(rel, None)
+                for key in [k for k in self._polled_shard_gen if k[0] == rel]:
+                    self._polled_shard_gen.pop(key, None)
+                dst = os.path.join(self.workdir, rel.replace(os.sep, "__"))
+                for target in (dst, dst + ".stamp", dst + "-wal", dst + "-shm"):
+                    try:
+                        os.remove(target)
+                    except OSError:
+                        pass
+            return
         self._page_tags.clear()
         self._dirty_wal_pages.clear()
         self._polled_shard_gen.clear()
@@ -273,9 +288,13 @@ class EphemeralWeChatDB(WeChatDB):
             return 0.0
 
     def _message_dbs(self) -> List[str]:
-        scoped = getattr(self, "_scoped_message_dbs", None)
+        tls = getattr(self, "_tls", None)
+        scoped = getattr(tls, "scoped_message_dbs", None) if tls is not None else None
         if scoped is not None:
             return list(scoped)
+        legacy_scoped = getattr(self, "_scoped_message_dbs", None)
+        if legacy_scoped is not None:
+            return list(legacy_scoped)
         return super()._message_dbs()
 
     def _snapshot_wal_consistent(self, rel: str, snap_wal: str, expected_main: tuple) -> Optional[tuple]:
@@ -330,7 +349,6 @@ class EphemeralWeChatDB(WeChatDB):
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         stamp_path = Path(dst + ".stamp")
         key = self._keys[rel]
-        current = self._source_generation(rel)
 
         def open_ro() -> sqlite3.Connection:
             conn = sqlite3.connect(_sqlite_ro_uri(dst), uri=True)
@@ -357,6 +375,8 @@ class EphemeralWeChatDB(WeChatDB):
             stamp_path.write_text(stamp_info.serialize(), encoding="ascii")
 
         with self._shard_lock(rel):
+            # Read source generation INSIDE the shard lock so concurrent callers never race on stale metadata.
+            current = self._source_generation(rel)
             # 路径 1 & 2：缓存完全一致（瞬时复用）或仅 WAL 同世代增长（毫秒级增量合并）。
             if os.path.exists(dst) and stamp_path.exists():
                 try:
@@ -534,7 +554,7 @@ class EphemeralWeChatDB(WeChatDB):
                 except sqlite3.DatabaseError as exc:
                     if attempt or "malformed" not in str(exc).lower():
                         raise
-                    self._invalidate_cache()
+                    self._invalidate_cache(rel)
                 finally:
                     if conn is not None:
                         conn.close()
@@ -597,7 +617,7 @@ class EphemeralWeChatDB(WeChatDB):
                 except sqlite3.DatabaseError as exc:
                     if attempt or "malformed" not in str(exc).lower():
                         raise
-                    self._invalidate_cache()
+                    self._invalidate_cache(rel)
                 finally:
                     if conn is not None:
                         conn.close()
@@ -643,14 +663,17 @@ class EphemeralWeChatDB(WeChatDB):
         if len(to_warm) < 2:
             return
         max_workers = min(4, len(to_warm))
+        per_shard_workers = max(1, (os.cpu_count() or 4) // max_workers)
 
         def _warm_one(rel_path: str) -> None:
             conn = None
+            self._tls.decrypt_workers = per_shard_workers
             try:
                 conn = self._open(rel_path)
             except Exception as exc:
                 LOGGER.debug("并行预解密分片 %s 遇错（将由主流程处理）：%s", rel_path, exc)
             finally:
+                self._tls.decrypt_workers = None
                 if conn is not None:
                     try:
                         conn.close()
@@ -685,13 +708,14 @@ class EphemeralWeChatDB(WeChatDB):
             return super().get_messages_in_range(
                 user, start_ts, end_ts, text_only=text_only, max_rows=max_rows,
             )
-        self._scoped_message_dbs = eligible_rels
+        self._ensure_ephemeral_state()
+        self._tls.scoped_message_dbs = eligible_rels
         try:
             return super().get_messages_in_range(
                 user, start_ts, end_ts, text_only=text_only, max_rows=max_rows,
             )
         finally:
-            self._scoped_message_dbs = None
+            self._tls.scoped_message_dbs = None
 
 
 class WeChat4Reader:
