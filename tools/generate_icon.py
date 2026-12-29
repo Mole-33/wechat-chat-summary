@@ -1,4 +1,4 @@
-"""Pure-stdlib generator for the Q-Whale multi-size Windows .ico and PyInstaller version info."""
+"""Pure-stdlib generator for the Whale Girl multi-size Windows .ico and PyInstaller version info."""
 
 from __future__ import annotations
 
@@ -7,7 +7,10 @@ import math
 import struct
 import zlib
 from pathlib import Path
-from typing import Tuple
+from typing import Dict, Optional, Tuple
+
+
+WHALE_GIRL_ICO = Path(__file__).resolve().with_name("whale_girl.ico")
 
 
 def _blend(dst: Tuple[float, float, float, float], src: Tuple[float, float, float, float]):
@@ -119,9 +122,39 @@ def _render_whale_rgba(size: int) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
 
-def write_ico(path: Path, sizes: Tuple[int, ...] = (256, 64, 48, 32, 16)) -> Path:
-    """Write a standard multi-resolution Windows .ico file containing PNG-compressed RGBA frames."""
-    images = [(sz, _render_whale_rgba(sz)) for sz in sizes]
+def _load_ico_frames(source_ico: Path) -> Dict[int, bytes]:
+    """Read PNG-compressed RGBA frames keyed by pixel dimension from a prebaked .ico file."""
+    if not source_ico.is_file():
+        return {}
+    raw = source_ico.read_bytes()
+    if len(raw) < 6:
+        return {}
+    reserved, ico_type, count = struct.unpack_from("<HHH", raw, 0)
+    if reserved != 0 or ico_type != 1 or count <= 0 or len(raw) < 6 + 16 * count:
+        return {}
+    frames: Dict[int, bytes] = {}
+    for idx in range(count):
+        w, h, _colors, _res, _planes, _bpp, size_bytes, offset = struct.unpack_from(
+            "<BBBBHHII", raw, 6 + 16 * idx
+        )
+        dim = 256 if w == 0 else w
+        if dim != (256 if h == 0 else h) or offset + size_bytes > len(raw):
+            continue
+        blob = raw[offset : offset + size_bytes]
+        if blob.startswith(b"\x89PNG\r\n\x1a\n"):
+            frames[dim] = blob
+    return frames
+
+
+def write_ico(
+    path: Path,
+    sizes: Tuple[int, ...] = (256, 128, 64, 48, 32, 16),
+    *,
+    source_ico: Optional[Path] = None,
+) -> Path:
+    """Write a multi-resolution Windows .ico file using the Whale Girl artwork (with procedural fallback)."""
+    prebaked = _load_ico_frames(source_ico if source_ico is not None else WHALE_GIRL_ICO)
+    images = [(sz, prebaked.get(sz) or _render_whale_rgba(sz)) for sz in sizes]
     header = struct.pack("<HHH", 0, 1, len(images))
     entries = bytearray()
     offset = 6 + 16 * len(images)

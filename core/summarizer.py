@@ -20,6 +20,7 @@ from core.models import ChatMessage
 
 CHUNK_TOKEN_LIMIT = 12_000
 CLOUD_LONG_CONTEXT_CHUNK_LIMIT = 24_000
+ASK_DEFAULT_TOKEN_BUDGET = 6_000
 DEFAULT_MAX_WORKERS = 5
 MAX_ALLOWED_WORKERS = 8
 _LONG_CONTEXT_PROVIDER_KINDS = frozenset({
@@ -42,6 +43,17 @@ _ID_CARD_RE = re.compile(r"(?<!\d)(\d{4})\d{10,13}(\d{3}[\dXx])(?!\d)")
 _SECRET_TOKEN_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b")
 _BANK_CARD_RE = re.compile(r"(?<!\d)(\d{4})\d{8,11}(\d{4})(?!\d)")
 _URL_EXTRACT_RE = re.compile(r"https?://[^\s<>\"'\]）】》]+", re.I)
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2060\ufeff]")
+_PUNCT_ONLY_RE = re.compile(r"^[\s.,!?;:~`'\"，。！？；：、～…·\-—_+=()（）【】\[\]]+$")
+_CHAR_FLOOD_RE = re.compile(r"([哈呵嘿呜啊哦嗯呀啦哇!！?？~～.。…\-—_=])\1{5,}")
+_OPAQUE_BLOB_RE = re.compile(r"(?<![/:=&?%A-Za-z0-9_.\-])([A-Za-z0-9+/=_\-]{96,})(?![A-Za-z0-9+/=_\-])")
+_TRIVIAL_SUMMARY_RE = re.compile(r"^(?:本段|该段|当前分段|所选时间)?(?:暂无|无|没有)(?:实质|有效|明显|值得|重要|可总结)?")
+_TRACKING_PARAM_PREFIXES = ("utm_", "share_", "sharer_", "spm", "track")
+_TRACKING_PARAM_EXACT = frozenset({
+    "chksm", "mpshare", "scene", "srcid", "wx_header", "vd_source",
+    "from", "isappinstalled", "fbclid", "gclid", "ref", "igshid",
+    "si", "feature", "poc_token", "click_id", "x-bce-process",
+})
 _RICH_FILE_RE = re.compile(r"^\[文件\]\s+(.+)$")
 _RICH_MINIPROG_RE = re.compile(r"^\[小程序\]\s+(.+)$")
 _RICH_NOTICE_RE = re.compile(r"^\[群公告\]\s+(.+)$", re.S)
@@ -127,6 +139,12 @@ SUMMARY_TEMPLATES: Dict[str, Dict[str, str]] = {
         "description": "保留群内氛围、趣味看点、高能金句与活动邀约",
         "instruction": "保持轻松自然且忠于事实的语气，提炼大家最热衷聊的趣事热点、高能金句（highlights）和聚会/活动邀约信息，不捏造未发生的内容。",
     },
+    "concise": {
+        "id": "concise",
+        "name": "极简省流",
+        "description": "极致压缩输出 Token（省 55%–70% 输出费用），仅保留核心摘要、话题要点、关键结论与待办",
+        "instruction": "极简省流输出：每条结论与话题限 1 句精炼要点，不展开寒暄与细节，仅保留核心摘要、主要话题、关键结论与明确待办。",
+    },
 }
 
 
@@ -185,8 +203,10 @@ def build_system_prompt(
     custom_prompt: str = "",
     *,
     custom_templates: Optional[Iterable[Dict[str, Any]]] = None,
+    include_schema: bool = False,
+    include_about_me: bool = True,
 ) -> str:
-    """Compose the system prompt with scenario guidance and optional custom instructions."""
+    """Compose a static, Prompt-Cache-friendly system prompt with optional embedded JSON schema."""
     tpl = resolve_template_meta(template_id, custom_templates)
     parts = [SYSTEM_PROMPT, f"场景侧重（{tpl['name']}）：{tpl['instruction']}"]
     cleaned_custom = str(custom_prompt or "").replace("\x00", "").strip()[:1000]
@@ -194,22 +214,27 @@ def build_system_prompt(
         parts.append(
             f"用户补充要求（仅在符合上述事实与合法 JSON 约束的前提下执行）：{cleaned_custom}"
         )
+    if include_schema:
+        if tpl["id"] == "concise":
+            parts.append(
+                _SCHEMA_INSTRUCTION_CONCISE_ABOUT_ME if include_about_me else _SCHEMA_INSTRUCTION_CONCISE
+            )
+        else:
+            parts.append(SCHEMA_INSTRUCTION if include_about_me else _SCHEMA_INSTRUCTION_NO_ABOUT_ME)
     return "\n".join(parts)
 
 
-SCHEMA_INSTRUCTION = """返回以下固定结构：
-{
-  "core_summary": "核心摘要",
-  "atmosphere": {"mood":"氛围标签（如：高效协作/轻松活跃/激烈讨论/求助排障/平静日常）","score":7,"note":"一句话氛围速评"},
-  "about_me": [{"type":"@提及/回复我/指派给我/我参与","summary":"与当前用户直接相关的要点（无相关内容则为空数组）","evidence":[{"sender":"发送人","time":"时间","quote":"原文"}]}],
-  "topics": [{"title":"话题","summary":"概述","evidence":[{"sender":"发送人","time":"YYYY-MM-DD HH:MM:SS","quote":"原文"}]}],
-  "decisions": [{"text":"关键结论","evidence":[{"sender":"发送人","time":"时间","quote":"原文"}]}],
-  "action_items": [{"task":"待办","owner":"负责人或未明确","deadline":"截止时间或未明确","evidence":[{"sender":"发送人","time":"时间","quote":"原文"}]}],
-  "highlights": [{"quote":"值得摘录的原话金句","sender":"发送人","time":"时间","context":"简短语境"}],
-  "links_files": [{"type":"链接或文件","value":"内容","sender":"发送人","time":"时间"}],
-  "open_questions": [{"question":"未解决问题","evidence":[{"sender":"发送人","time":"时间","quote":"原文"}]}],
-  "active_members": [{"name":"成员","contribution":"主要贡献"}]
-}"""
+SCHEMA_INSTRUCTION = """固定JSON结构（无内容项返回空数组[]，仅保留关键依据；links_files由系统本地自动提取，无补充可留空[]）：
+{"core_summary":"核心摘要","atmosphere":{"mood":"氛围标签","score":7,"note":"简评"},"about_me":[{"type":"@提及/回复我/指派给我/我参与","summary":"与我相关","evidence":[{"sender":"人","time":"时间","quote":"<=40字原文"}]}],"topics":[{"title":"话题","summary":"概述","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"decisions":[{"text":"结论","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"action_items":[{"task":"待办","owner":"负责人或未明确","deadline":"截止或未明确","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"highlights":[{"quote":"原话金句","sender":"人","time":"时间","context":"语境"}],"links_files":[],"open_questions":[{"question":"未决问题","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"active_members":[{"name":"成员","contribution":"贡献"}]}"""
+
+_SCHEMA_INSTRUCTION_NO_ABOUT_ME = """固定JSON结构（无内容项返回空数组[]，仅保留关键依据；links_files由系统本地自动提取，无补充可留空[]）：
+{"core_summary":"核心摘要","atmosphere":{"mood":"氛围标签","score":7,"note":"简评"},"topics":[{"title":"话题","summary":"概述","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"decisions":[{"text":"结论","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"action_items":[{"task":"待办","owner":"负责人或未明确","deadline":"截止或未明确","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"highlights":[{"quote":"原话金句","sender":"人","time":"时间","context":"语境"}],"links_files":[],"open_questions":[{"question":"未决问题","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"active_members":[{"name":"成员","contribution":"贡献"}]}"""
+
+_SCHEMA_INSTRUCTION_CONCISE = """固定JSON结构（极简省流，无内容项返回空数组[]，省略冗长依据与次要字段）：
+{"core_summary":"2-3句核心摘要","topics":[{"title":"话题","summary":"1句要点"}],"decisions":[{"text":"结论"}],"action_items":[{"task":"待办","owner":"人或未明确","deadline":"时间或未明确"}]}"""
+
+_SCHEMA_INSTRUCTION_CONCISE_ABOUT_ME = """固定JSON结构（极简省流，无内容项返回空数组[]，省略冗长依据与次要字段）：
+{"core_summary":"2-3句核心摘要","about_me":[{"type":"@提及/回复我","summary":"1句要点"}],"topics":[{"title":"话题","summary":"1句要点"}],"decisions":[{"text":"结论"}],"action_items":[{"task":"待办","owner":"人或未明确","deadline":"时间或未明确"}]}"""
 
 
 def estimate_tokens(text: str) -> int:
@@ -379,6 +404,59 @@ def filter_noise_messages(
     return kept
 
 
+def _strip_url_tracking_for_llm(text: str) -> str:
+    """Strip bloated tracking query params from URLs before LLM calls (full URLs are harvested separately)."""
+    if "http" not in text or "?" not in text:
+        return text
+
+    def _clean_url(match: re.Match) -> str:
+        raw_url = match.group(0)
+        if "?" not in raw_url:
+            return raw_url
+        try:
+            parts = urllib.parse.urlsplit(raw_url)
+        except ValueError:
+            return raw_url
+        if not parts.query:
+            return raw_url
+        kept = []
+        for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=False):
+            kl = k.lower()
+            if kl in _TRACKING_PARAM_EXACT or kl.startswith(_TRACKING_PARAM_PREFIXES):
+                continue
+            kept.append((k, v))
+        new_query = urllib.parse.urlencode(kept)
+        if len(new_query) > 90:
+            new_query = new_query[:84] + "…"
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, ""))
+
+    return _URL_EXTRACT_RE.sub(_clean_url, text)
+
+
+def _compact_summary_for_llm(obj: Any, *, max_quote_chars: int = 48) -> Any:
+    """Strip empty lists/dicts/strings from partial summaries before merge/combine to save 25-40% tokens."""
+    if isinstance(obj, dict):
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            if v in (None, "", [], {}):
+                continue
+            if k == "quote" and isinstance(v, str) and len(v) > max_quote_chars:
+                out[k] = v[:max_quote_chars] + "…"
+                continue
+            compacted = _compact_summary_for_llm(v, max_quote_chars=max_quote_chars)
+            if compacted not in (None, "", [], {}):
+                out[k] = compacted
+        return out
+    if isinstance(obj, list):
+        items = []
+        for item in obj:
+            compacted = _compact_summary_for_llm(item, max_quote_chars=max_quote_chars)
+            if compacted not in (None, "", [], {}):
+                items.append(compacted)
+        return items
+    return obj
+
+
 def _normalize_ack_key(text: str) -> str:
     stripped = (text or "").strip()
     if not stripped or len(stripped) > 12 or not _LOW_SIGNAL_ACK_RE.match(stripped):
@@ -402,10 +480,69 @@ def _normalize_media_placeholder_key(text: str) -> str:
     return f"[{head}]"
 
 
+def _jielong_chain_key(text: str) -> str:
+    """Extract canonical chain key for WeChat #接龙 incremental signup snapshots."""
+    stripped = (text or "").lstrip()
+    if not stripped.startswith("#接龙"):
+        return ""
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return ""
+    # Second non-empty line is typically the jielong title or first entry ("1. ...").
+    return lines[1][:36].casefold()
+
+
+def _collapse_jielong_chains(messages: Iterable[ChatMessage]) -> List[ChatMessage]:
+    """Keep only the latest complete snapshot of each #接龙 chain, cutting 50%-95% redundant lines."""
+    msg_list = list(messages)
+    chain_indices: Dict[Tuple[object, str], List[int]] = {}
+    for idx, msg in enumerate(msg_list):
+        key = _jielong_chain_key(msg.content or "")
+        if not key:
+            continue
+        day_key = msg.timestamp.date() if hasattr(msg.timestamp, "date") else ""
+        chain_indices.setdefault((day_key, key), []).append(idx)
+    if not any(len(idxs) >= 2 for idxs in chain_indices.values()):
+        return msg_list
+    drop_indices: set = set()
+    annotated_keep: Dict[int, int] = {}
+    for idxs in chain_indices.values():
+        if len(idxs) < 2:
+            continue
+        # Pick the latest snapshot (breaking ties by longest content) and drop earlier redundant ones.
+        keep_idx = max(idxs, key=lambda i: (len((msg_list[i].content or "").splitlines()), i))
+        for i in idxs:
+            if i != keep_idx:
+                drop_indices.add(i)
+        annotated_keep[keep_idx] = len(idxs)
+    out: List[ChatMessage] = []
+    for idx, msg in enumerate(msg_list):
+        if idx in drop_indices:
+            continue
+        if idx in annotated_keep:
+            updates = annotated_keep[idx]
+            body = (msg.content or "").lstrip()
+            if body.startswith("#接龙"):
+                body = f"#接龙（共更新{updates}次，仅保留最新完整记录）" + body[3:]
+            out.append(ChatMessage(
+                timestamp=msg.timestamp,
+                group_name=msg.group_name,
+                sender_nickname=msg.sender_nickname,
+                content=body,
+                id=msg.id,
+                sender_id=msg.sender_id,
+                msg_type=msg.msg_type,
+            ))
+        else:
+            out.append(msg)
+    return out
+
+
 def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[ChatMessage, int]]:
-    """Collapse back-to-back short duplicates, cross-sender ack pile-ups, and pure media-placeholder bursts."""
+    """Collapse #接龙 snapshots, short duplicates, cross-sender ack pile-ups, media bursts, and rapid bubbles."""
+    deduped_jielong = _collapse_jielong_chains(messages)
     same_sender_collapsed: List[Tuple[ChatMessage, int]] = []
-    for message in messages:
+    for message in deduped_jielong:
         clean = _MULTI_NEWLINE_RE.sub("\n\n", (message.content or "").replace("\x00", "").strip())
         if not clean:
             continue
@@ -499,7 +636,57 @@ def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[Ch
             for j in range(idx, run_end):
                 result.append(same_sender_collapsed[j])
         idx = run_end
-    return result
+
+    # Third pass: merge rapid-fire consecutive plain-text bubbles from the same sender (<=45s, <=220 chars)
+    # to eliminate repeated "[HH:MM:SS] nickname: " prefixes and save 15-28% input tokens.
+    merged: List[Tuple[ChatMessage, int]] = []
+    for msg, cnt in result:
+        clean = _ZERO_WIDTH_RE.sub("", (msg.content or "").replace("\x00", "")).strip()
+        if not clean or _PUNCT_ONLY_RE.match(clean):
+            continue
+        if (
+            merged
+            and cnt == 1
+            and merged[-1][1] == 1
+            and len(clean) <= 100
+            and not clean.startswith("[")
+            and "[引用 " not in clean
+            and "http://" not in clean
+            and "https://" not in clean
+        ):
+            prev_msg, _ = merged[-1]
+            prev_clean = _ZERO_WIDTH_RE.sub("", (prev_msg.content or "").replace("\x00", "")).strip()
+            same_sender = (
+                (msg.sender_id and msg.sender_id == prev_msg.sender_id)
+                or msg.sender_nickname == prev_msg.sender_nickname
+            )
+            try:
+                gap = abs((msg.timestamp - prev_msg.timestamp).total_seconds())
+            except Exception:
+                gap = 9999.0
+            if (
+                same_sender
+                and gap <= 45.0
+                and not prev_clean.startswith("[")
+                and "[引用 " not in prev_clean
+                and "http://" not in prev_clean
+                and "https://" not in prev_clean
+                and len(prev_clean) + len(clean) + 1 <= 220
+                and prev_msg.timestamp.date() == msg.timestamp.date()
+            ):
+                combined_msg = ChatMessage(
+                    timestamp=prev_msg.timestamp,
+                    group_name=prev_msg.group_name,
+                    sender_nickname=prev_msg.sender_nickname,
+                    content=f"{prev_clean}；{clean}",
+                    id=prev_msg.id,
+                    sender_id=prev_msg.sender_id,
+                    msg_type=prev_msg.msg_type,
+                )
+                merged[-1] = (combined_msg, 1)
+                continue
+        merged.append((msg, cnt))
+    return merged
 
 
 def _compress_quotes_in_text(text: str, seen_quotes: set) -> str:
@@ -521,16 +708,97 @@ def _compress_quotes_in_text(text: str, seen_quotes: set) -> str:
     return _QUOTE_BLOCK_RE.sub(_repl, text)
 
 
+def _compress_multiline_repetition(text: str) -> str:
+    """Fold repeated consecutive or high-frequency duplicate lines inside pasted logs/stacktraces."""
+    if "\n" not in text:
+        return text
+    lines = text.splitlines()
+    if len(lines) < 6:
+        return text
+    out: List[str] = []
+    seen_counts: Dict[str, int] = {}
+    dropped = 0
+    idx = 0
+    total = len(lines)
+    while idx < total:
+        line = lines[idx]
+        norm = line.strip()
+        run = 1
+        while idx + run < total and lines[idx + run].strip() == norm:
+            run += 1
+        if run >= 2 and norm:
+            out.append(f"{line} (同上重复×{run})")
+            idx += run
+            continue
+        if len(norm) >= 12:
+            cnt = seen_counts.get(norm, 0) + 1
+            seen_counts[norm] = cnt
+            if cnt > 2:
+                dropped += 1
+                idx += 1
+                continue
+        out.append(line)
+        idx += 1
+    if dropped > 0:
+        out.append(f"[已折叠本条消息内 {dropped} 行重复内容]")
+    return "\n".join(out)
+
+
+def _compress_noise_for_llm(text: str) -> str:
+    """Collapse repeated pasted log lines, character floods, and gigantic opaque Base64/Hex blobs."""
+    if not text:
+        return text
+    cleaned = _compress_multiline_repetition(text)
+    cleaned = _CHAR_FLOOD_RE.sub(r"\1\1\1", cleaned)
+    if len(cleaned) >= 96 and "http://" not in cleaned and "https://" not in cleaned:
+        def _repl_blob(match: re.Match) -> str:
+            token = match.group(1)
+            # Only collapse high-entropy encoded blobs (digits + letters/base64), not normal English prose.
+            has_digit = any(ch.isdigit() for ch in token)
+            has_alpha = any(ch.isalpha() for ch in token)
+            if has_digit and has_alpha:
+                return f"[长编码串已略({len(token)}字)]"
+            return token
+
+        cleaned = _OPAQUE_BLOB_RE.sub(_repl_blob, cleaned)
+    return cleaned
+
+
+def _is_trivial_partial_summary(item: Dict) -> bool:
+    """Return True if a partial chunk summary contains zero structured items and no substantive core summary."""
+    if not isinstance(item, dict):
+        return True
+    for key in ("about_me", "topics", "decisions", "action_items", "highlights", "open_questions"):
+        if item.get(key):
+            return False
+    core = str(item.get("core_summary") or "").strip()
+    if not core or len(core) <= 8:
+        return True
+    return bool(_TRIVIAL_SUMMARY_RE.match(core))
+
+
 def format_message_compact(
     message: ChatMessage,
     *,
     redact_pii: bool = False,
     seen_quotes: Optional[set] = None,
+    seen_long_texts: Optional[set] = None,
+    strip_url_tracking: bool = True,
 ) -> str:
-    """Compact same-day format omitting repeated YYYY-MM-DD prefix to save 12-18% prompt tokens."""
-    clean = _MULTI_NEWLINE_RE.sub("\n\n", message.content.replace("\x00", "").strip())
+    """Compact same-day format omitting repeated YYYY-MM-DD prefix, URL bloat, and repeated long reposts."""
+    clean = _ZERO_WIDTH_RE.sub("", message.content.replace("\x00", ""))
+    clean = _MULTI_NEWLINE_RE.sub("\n\n", clean.strip())
+    if seen_long_texts is not None and len(clean) >= 36:
+        long_key = " ".join(clean.split()).casefold()
+        if long_key in seen_long_texts:
+            preview = clean.replace("\n", " ")[:20]
+            return f"[{message.timestamp:%H:%M:%S}] {message.sender_nickname}: [重复前文，略去{len(clean)}字: {preview}…]"
+        seen_long_texts.add(long_key)
     if redact_pii:
         clean = redact_sensitive_text(clean)
+    if strip_url_tracking:
+        clean = _strip_url_tracking_for_llm(clean)
+    clean = _compress_noise_for_llm(clean)
     if seen_quotes is not None:
         clean = _compress_quotes_in_text(clean, seen_quotes)
     return f"[{message.timestamp:%H:%M:%S}] {message.sender_nickname}: {clean}"
@@ -549,6 +817,7 @@ def chunk_messages(
     current_tokens = 0
     current_day = ""
     chunk_seen_quotes: set = set()
+    chunk_seen_long: set = set()
     recent_tail_lines: List[str] = []
     overlap_budget = min(220, safe_limit // 6) if safe_limit >= 600 else 0
     prepared = (
@@ -566,6 +835,7 @@ def chunk_messages(
             message,
             redact_pii=redact_pii,
             seen_quotes=chunk_seen_quotes if deduplicate_spam else None,
+            seen_long_texts=chunk_seen_long if deduplicate_spam else None,
         )
         if repeat_count > 1:
             formatted = f"{formatted} (连续发送×{repeat_count})"
@@ -578,6 +848,7 @@ def chunk_messages(
                 chunks.append("\n".join(current))
                 current, current_tokens = [], 0
                 chunk_seen_quotes.clear()
+                chunk_seen_long.clear()
                 # Carry up to 2 short trailing lines from the previous chunk as continuity context
                 # (within overlap_budget) to reduce cross-chunk speaker/topic fragmentation.
                 if overlap_budget > 0 and recent_tail_lines:
@@ -1027,6 +1298,16 @@ def _accumulate_usage(target: Dict[str, int], usage: Dict | None) -> None:
     target["prompt_tokens"] += max(0, prompt_tokens)
     target["completion_tokens"] += max(0, completion_tokens)
     target["total_tokens"] += max(0, total_tokens)
+    # Track Prompt Caching hits across DeepSeek (prompt_cache_hit_tokens) & OpenAI/Kimi/Qwen/Gemini.
+    details = usage.get("prompt_tokens_details")
+    cached = int(
+        usage.get("prompt_cache_hit_tokens")
+        or usage.get("cached_tokens")
+        or (details.get("cached_tokens") if isinstance(details, dict) else 0)
+        or 0
+    )
+    if cached > 0:
+        target["cached_tokens"] = target.get("cached_tokens", 0) + cached
 
 
 def _invoke_chat(
@@ -1036,6 +1317,7 @@ def _invoke_chat(
     cancel_event: Optional[threading.Event] = None,
     *,
     prefer_json_mode: bool = False,
+    max_tokens: Optional[int] = None,
 ) -> Dict:
     if cancel_event is not None and cancel_event.is_set():
         raise SummaryCancelledError("总结任务已取消")
@@ -1048,6 +1330,8 @@ def _invoke_chat(
                 kind = str((getattr(client, "profile", {}) or {}).get("kind") or "").strip().lower()
                 if kind in _JSON_MODE_FRIENDLY_KINDS:
                     kwargs["json_mode"] = True
+            if max_tokens is not None and max_tokens > 0:
+                kwargs["max_tokens"] = int(max_tokens)
             return client.chat(system_prompt, user_prompt, **kwargs)
         return client.chat(system_prompt, user_prompt)
     except APIClientCancelledError as exc:
@@ -1062,9 +1346,15 @@ def _call_and_parse(
     cancel_event: Optional[threading.Event] = None,
     *,
     system_prompt: str = SYSTEM_PROMPT,
+    max_tokens: Optional[int] = None,
 ) -> Dict:
     response = _invoke_chat(
-        client, system_prompt, user_prompt, cancel_event=cancel_event, prefer_json_mode=True,
+        client,
+        system_prompt,
+        user_prompt,
+        cancel_event=cancel_event,
+        prefer_json_mode=True,
+        max_tokens=max_tokens,
     )
     with usage_lock:
         _accumulate_usage(usage_totals, response.get("usage"))
@@ -1078,12 +1368,14 @@ def _call_and_parse(
     if not cleaned:
         return parsed
     repair_prompt = (
-        "上一次输出未能解析为合法 JSON。请仅将以下内容修复并转换为符合要求的合法 JSON，"
+        "上一次输出未能解析为合法 JSON。请仅按系统提示中的固定 JSON 结构修复并转换以下内容，"
         "不得新增事实，不要包含解释或 Markdown 代码围栏。\n"
-        f"{SCHEMA_INSTRUCTION}\n\n待修复内容：\n{cleaned[:24_000]}"
+        f"待修复内容：\n{cleaned[:16_000]}"
     )
     try:
-        repair_resp = _invoke_chat(client, system_prompt, repair_prompt, cancel_event=cancel_event)
+        repair_resp = _invoke_chat(
+            client, system_prompt, repair_prompt, cancel_event=cancel_event, prefer_json_mode=True,
+        )
     except APIClientError:
         return parsed
     with usage_lock:
@@ -1094,13 +1386,14 @@ def _call_and_parse(
 
 
 def _group_partials_by_token_limit(partials: List[Dict], limit: int) -> List[List[Dict]]:
-    """Pack partial summaries into token-bounded batches, ensuring strict reduction."""
+    """Pack compacted partial summaries into token-bounded batches, minimizing reduce rounds."""
     safe_limit = max(1_000, int(limit or CHUNK_TOKEN_LIMIT))
     groups: List[List[Dict]] = []
     current: List[Dict] = []
     current_tokens = 0
     for partial in partials:
-        serialized = json.dumps(partial, ensure_ascii=False, separators=(",", ":"))
+        compacted = _compact_summary_for_llm(partial)
+        serialized = json.dumps(compacted, ensure_ascii=False, separators=(",", ":"))
         cost = estimate_tokens(serialized) + 8
         if current and current_tokens + cost > safe_limit:
             groups.append(current)
@@ -1581,8 +1874,13 @@ def summarize_messages(
 
     template_meta = resolve_template_meta(template_id, custom_templates)
     resolved_template_id = template_meta["id"]
+    clean_self_names = [str(n).strip() for n in dict.fromkeys(self_names or []) if str(n or "").strip()]
     effective_system_prompt = build_system_prompt(
-        resolved_template_id, custom_prompt, custom_templates=custom_templates,
+        resolved_template_id,
+        custom_prompt,
+        custom_templates=custom_templates,
+        include_schema=True,
+        include_about_me=bool(clean_self_names),
     )
 
     started_at = time.monotonic()
@@ -1618,6 +1916,8 @@ def summarize_messages(
     det_resources = _extract_deterministic_links_files(non_empty, redact_pii=bool(redact_pii))
     chunks = chunk_messages(non_empty, limit=effective_chunk_limit, redact_pii=bool(redact_pii))
     non_empty = []
+    if not chunks:
+        raise ValueError("所选时间范围内没有有效文字消息")
     total_chunks = len(chunks)
     total_calls = total_chunks + (1 if total_chunks > 1 else 0)
     completed_calls = 0
@@ -1627,7 +1927,6 @@ def summarize_messages(
     cache_lock = chunk_cache_lock or threading.Lock()
     reused_chunks = 0
     model_name = str(profile.get("model") or "").strip()
-    clean_self_names = [str(n).strip() for n in dict.fromkeys(self_names or []) if str(n or "").strip()]
     clean_self_key = "|".join(clean_self_names)
     usage_totals = {
         "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
@@ -1643,6 +1942,8 @@ def summarize_messages(
     def emit_progress(step: int, total: int, text: str) -> None:
         if progress:
             progress(min(step, total), total, text)
+
+    output_max_tokens = 900 if resolved_template_id == "concise" else None
 
     def summarize_chunk(
         index: int, chunk: str, active_cancel: Optional[threading.Event] = None,
@@ -1680,14 +1981,16 @@ def summarize_messages(
             if clean_self_names
             else ""
         )
+        map_hint = "（多段中间提取：仅提炼实质要点，依据≤30字，links_files留空）\n" if total_chunks > 1 else ""
         prompt = (
-            f"群聊：{group_name}\n时间范围：{start:%Y-%m-%d %H:%M:%S} 至 {end:%Y-%m-%d %H:%M:%S}\n"
-            f"总结模板：{template_meta['name']}\n{keyword_note}{self_note}"
-            f"这是第 {index}/{total_chunks} 段消息。\n{SCHEMA_INSTRUCTION}\n\n消息：\n{chunk}"
+            f"群聊：{group_name}\n时间：{start:%Y-%m-%d %H:%M} 至 {end:%Y-%m-%d %H:%M}\n"
+            f"模板：{template_meta['name']}\n{keyword_note}{self_note}{map_hint}"
+            f"这是第 {index}/{total_chunks} 段消息：\n{chunk}"
         )
         parsed = _call_and_parse(
             client, prompt, usage_totals, usage_lock,
             cancel_event=effective_cancel, system_prompt=effective_system_prompt,
+            max_tokens=output_max_tokens,
         )
         if chunk_cache is not None and chunk_key:
             with cache_lock:
@@ -1758,6 +2061,23 @@ def summarize_messages(
             max_failed_chunks=max_allowed_chunk_failures,
         )
 
+    # Zero-LLM fast reduce: if multiple chunks collapse to <=1 substantive partial (others had zero
+    # topics/decisions/tasks/questions and empty/trivial summaries), skip the redundant reduce API call!
+    if len(current_level) > 1:
+        substantive = [p for p in current_level if not _is_trivial_partial_summary(p)]
+        if len(substantive) == 1:
+            primary = copy.deepcopy(substantive[0])
+            for trivial in current_level:
+                if trivial is substantive[0]:
+                    continue
+                if trivial.get("active_members"):
+                    primary["active_members"] = list(primary.get("active_members") or []) + list(trivial["active_members"])
+                if trivial.get("links_files"):
+                    primary["links_files"] = list(primary.get("links_files") or []) + list(trivial["links_files"])
+            current_level = [primary]
+            with progress_lock:
+                emit_progress(total_calls, total_calls, "其余分段无实质讨论，已免调用合并（省 Token）")
+
     # Hierarchical reduce: keep every merge payload within effective_merge_limit.
     round_num = 0
     while len(current_level) > 1:
@@ -1788,18 +2108,17 @@ def summarize_messages(
             )
             with progress_lock:
                 emit_progress(completed_calls, total_calls, label)
+            compact_batch = [_compact_summary_for_llm(item) for item in batch]
             merge_prompt = (
-                f"请将以下 {len(batch)} 份分段结果合并为一份去重后的群聊总结。"
-                "要求：跨段讨论的同一话题必须合并为一条（切勿拆分成多条重复话题），"
-                "按时间演进顺序梳理前因后果与最终结论，去重合并重复的待办、决策与未决问题；"
-                "不得新增分段结果中不存在的事实，保留原文依据。\n"
-                f"群聊：{group_name}\n时间范围：{start:%Y-%m-%d %H:%M:%S} 至 {end:%Y-%m-%d %H:%M:%S}\n"
-                f"{SCHEMA_INSTRUCTION}\n\n分段结果：\n"
-                f"{json.dumps(batch, ensure_ascii=False, separators=(',', ':'))}"
+                f"合并以下 {len(batch)} 份分段总结为去重后的完整群聊总结。"
+                "跨段同一话题须合并为一条并按时间线梳理最终结论，合并重复待办/决策/未决问题，不得新增事实，保留原文依据。\n"
+                f"群聊：{group_name}（{start:%Y-%m-%d %H:%M} 至 {end:%Y-%m-%d %H:%M}）\n"
+                f"分段结果：\n{json.dumps(compact_batch, ensure_ascii=False, separators=(',', ':'))}"
             )
             merged = _call_and_parse(
                 client, merge_prompt, usage_totals, usage_lock,
                 cancel_event=effective_cancel, system_prompt=effective_system_prompt,
+                max_tokens=output_max_tokens,
             )
             done_label = (
                 "分段总结合并完成"
@@ -1890,12 +2209,9 @@ _ASK_SYSTEM_PROMPT = """你是严谨的微信群聊问答助手。只能依据�
 如果聊天记录中没有足够信息回答该问题，请将 found 设为 false，并在 answer 中坦诚说明未在当前时间范围内找到相关讨论。
 只输出合法 JSON，不要使用 Markdown 代码围栏。"""
 
-_ASK_SCHEMA = """返回固定 JSON 结构：
-{
-  "answer": "清晰、直接、分条组织的中文回答",
-  "found": true,
-  "evidence": [{"group": "群名", "sender": "发送人", "time": "YYYY-MM-DD HH:MM:SS", "quote": "不超过50字的原文依据"}]
-}"""
+_ASK_SCHEMA = """固定JSON：{"answer":"清晰分条中文回答","found":true,"evidence":[{"group":"群名","sender":"人","time":"时间","quote":"<=50字原文"}]}"""
+
+_ASK_SYSTEM_PROMPT_WITH_SCHEMA = f"{_ASK_SYSTEM_PROMPT}\n{_ASK_SCHEMA}"
 
 
 def _extract_query_terms(question: str) -> List[str]:
@@ -1915,15 +2231,18 @@ def _extract_query_terms(question: str) -> List[str]:
 def _select_relevant_messages(
     messages: List[ChatMessage], question: str, token_budget: int, *, redact_pii: bool = False,
 ) -> List[ChatMessage]:
-    """Select chronological messages fitting token_budget, prioritizing query matches + neighbor turns."""
-    lines = [format_message(m, redact_pii=redact_pii) for m in messages]
-    costs = [estimate_tokens(line) + 3 for line in lines]
+    """Select compact, denoised chronological context fitting token_budget without padding irrelevant chatter."""
+    prepared = [m for m, _cnt in _collapse_consecutive_spam(messages)] or list(messages)
+    costs = [
+        estimate_tokens(format_message_compact(m, redact_pii=redact_pii)) + 2
+        for m in prepared
+    ]
     if sum(costs) <= token_budget:
-        return messages
+        return prepared
 
     terms = _extract_query_terms(question)
     scored: List[Tuple[int, int]] = []
-    for idx, msg in enumerate(messages):
+    for idx, msg in enumerate(prepared):
         haystack = f"{msg.group_name} {msg.sender_nickname} {msg.content}".casefold()
         score = sum(2 if len(t) >= 3 else 1 for t in terms if t in haystack)
         if score > 0:
@@ -1932,27 +2251,33 @@ def _select_relevant_messages(
 
     chosen_indices: set = set()
     used_tokens = 0
+    hit_cap = int(token_budget * 0.88)
     for _score, idx in scored:
-        for neighbor in range(max(0, idx - 2), min(len(messages), idx + 3)):
+        for neighbor in range(max(0, idx - 2), min(len(prepared), idx + 3)):
             if neighbor in chosen_indices:
                 continue
             if used_tokens + costs[neighbor] > token_budget:
                 continue
             chosen_indices.add(neighbor)
             used_tokens += costs[neighbor]
-        if used_tokens >= token_budget * 0.92:
+        if used_tokens >= hit_cap:
             break
 
-    # Fill remaining budget with newest messages so recency questions still work even without lexical hits.
-    for idx in range(len(messages) - 1, -1, -1):
+    # When lexical hits were found, only append a small recency tail (<=600 tokens) for pronoun
+    # continuity instead of stuffing thousands of tokens of unrelated chatter; otherwise fill budget.
+    if chosen_indices:
+        tail_limit = min(token_budget, used_tokens + min(600, max(120, token_budget // 6)))
+    else:
+        tail_limit = token_budget
+    for idx in range(len(prepared) - 1, -1, -1):
         if idx in chosen_indices:
             continue
-        if used_tokens + costs[idx] > token_budget:
+        if used_tokens + costs[idx] > tail_limit:
             break
         chosen_indices.add(idx)
         used_tokens += costs[idx]
 
-    return [messages[i] for i in sorted(chosen_indices)]
+    return [prepared[i] for i in sorted(chosen_indices)]
 
 
 def ask_group_messages(
@@ -1988,7 +2313,7 @@ def ask_group_messages(
     started_at = time.monotonic()
     profile = getattr(client, "profile", {}) or {}
     budget = _resolve_int_setting(
-        token_budget, profile, "chunk_token_limit", CHUNK_TOKEN_LIMIT, low=1_500, high=200_000
+        token_budget, profile, "ask_token_budget", ASK_DEFAULT_TOKEN_BUDGET, low=1_500, high=60_000
     )
     # Include the latest follow-up history question in retrieval terms so pronouns ("第二点/它") find the right turns.
     retrieval_query = clean_question
@@ -1996,10 +2321,25 @@ def ask_group_messages(
         retrieval_query = f"{clean_history[-1].get('question', '')} {clean_question}".strip()
     selected = _select_relevant_messages(non_empty, retrieval_query, budget, redact_pii=bool(redact_pii))
     multi_group = len({m.group_name for m in selected if m.group_name}) > 1
-    formatted_lines = [
-        (f"[{m.group_name}] " if multi_group else "") + format_message(m, redact_pii=bool(redact_pii))
-        for m in selected
-    ]
+    formatted_lines: List[str] = []
+    cur_day = ""
+    ask_seen_quotes: set = set()
+    ask_seen_long: set = set()
+    for m in selected:
+        d = f"{m.timestamp:%Y-%m-%d}"
+        if d != cur_day:
+            formatted_lines.append(f"--- {d} ---")
+            cur_day = d
+        prefix = f"[{m.group_name}] " if multi_group else ""
+        formatted_lines.append(
+            prefix
+            + format_message_compact(
+                m,
+                redact_pii=bool(redact_pii),
+                seen_quotes=ask_seen_quotes,
+                seen_long_texts=ask_seen_long,
+            )
+        )
     history_block = ""
     if clean_history:
         hist_lines = []
@@ -2010,13 +2350,15 @@ def ask_group_messages(
                 hist_lines.append(f"追问前第 {idx} 轮 A：{h['answer']}")
         history_block = "已有上下文对话（用于理解指代与追问，结论仍须忠于下方聊天原文）：\n" + "\n".join(hist_lines) + "\n\n"
     user_prompt = (
-        f"范围：{scope_label}\n时间：{start:%Y-%m-%d %H:%M:%S} 至 {end:%Y-%m-%d %H:%M:%S}\n"
+        f"范围：{scope_label}（{start:%Y-%m-%d %H:%M} 至 {end:%Y-%m-%d %H:%M}）\n"
         f"{history_block}"
-        f"当前用户问题：{clean_question}\n{_ASK_SCHEMA}\n\n"
-        f"相关聊天记录（共 {len(selected)}/{len(non_empty)} 条）：\n"
+        f"当前用户问题：{clean_question}\n\n"
+        f"相关聊天记录（{len(selected)}/{len(non_empty)} 条）：\n"
         + "\n".join(formatted_lines)
     )
-    response = _invoke_chat(client, _ASK_SYSTEM_PROMPT, user_prompt, cancel_event=cancel_event)
+    response = _invoke_chat(
+        client, _ASK_SYSTEM_PROMPT_WITH_SCHEMA, user_prompt, cancel_event=cancel_event, prefer_json_mode=True,
+    )
     usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "api_calls": 0}
     _accumulate_usage(usage_totals, response.get("usage"))
 
@@ -2118,7 +2460,7 @@ def combine_group_summaries(
         for s in valid
     ]
 
-    sys_prompt = _COMBINE_SYSTEM_PROMPT
+    sys_prompt = f"{_COMBINE_SYSTEM_PROMPT}\n{_SCHEMA_INSTRUCTION_NO_ABOUT_ME}"
     cleaned_custom = str(custom_prompt or "").replace("\x00", "").strip()[:800]
     if cleaned_custom:
         sys_prompt += f"\n用户补充要求（不违背事实与合法 JSON 约束）：{cleaned_custom}"
@@ -2129,11 +2471,11 @@ def combine_group_summaries(
         "api_calls": 0, "repair_calls": 0,
     }
     group_names = [item["group_name"] for item in compact_inputs]
+    compacted_payload = [_compact_summary_for_llm(item) for item in compact_inputs]
     user_prompt = (
         f"以下是 {len(compact_inputs)} 个微信群（{'、'.join(group_names)}）各自独立的总结结果，"
-        f"请合并提炼一份「跨群联合总览」，按重要程度排序，并在各项中保留【群名】归属。\n"
-        f"{SCHEMA_INSTRUCTION}\n\n各群总结：\n"
-        f"{json.dumps(compact_inputs, ensure_ascii=False, separators=(',', ':'))}"
+        f"请合并提炼一份「跨群联合总览」，按重要程度排序，并在各项中保留【群名】归属。\n\n各群总结：\n"
+        f"{json.dumps(compacted_payload, ensure_ascii=False, separators=(',', ':'))}"
     )
     merged = _call_and_parse(
         client,

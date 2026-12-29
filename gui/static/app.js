@@ -19,6 +19,7 @@ const state = {
   checkedTodos: {},
   askHistory: [],
   sessionTokens: 0,
+  sessionCachedTokens: 0,
   countedTokenKeys: new Set(),
   lastResources: [],
   resourceType: "all",
@@ -446,6 +447,7 @@ function templateDisplayName(tplId) {
     info: "资讯情报",
     study: "学习研讨",
     casual: "轻松日常",
+    concise: "极简省流",
   };
   return fallback[tplId] || tplId || "";
 }
@@ -1919,17 +1921,20 @@ function saveCheckedTodoSet(jobId, gid, set) {
   } catch (_) {}
 }
 
-function recordSessionTokens(key, totalTokens) {
+function recordSessionTokens(key, totalTokens, cachedTokens = 0) {
   const n = Number(totalTokens || 0);
+  const c = Math.max(0, Number(cachedTokens || 0));
   if (!n || n <= 0) return;
   if (key) {
     if (state.countedTokenKeys.has(key)) return;
     state.countedTokenKeys.add(key);
   }
   state.sessionTokens += n;
+  state.sessionCachedTokens += c;
   const badge = $("sessionTokenBadge");
   if (badge) {
-    badge.textContent = `会话 ${fmt(state.sessionTokens)} Tokens`;
+    const cacheHint = state.sessionCachedTokens > 0 ? `（缓存命中 ${fmt(state.sessionCachedTokens)}）` : "";
+    badge.textContent = `会话 ${fmt(state.sessionTokens)} Tokens${cacheHint}`;
     badge.classList.remove("hidden");
   }
 }
@@ -2051,8 +2056,10 @@ function renderSummaryResults(job) {
     const s = item.summary || {};
     const isCombined = gid === "__combined__" || !!s.is_combined;
     const usageTotal = s.usage && Number(s.usage.total_tokens) > 0 ? Number(s.usage.total_tokens) : 0;
-    if (usageTotal > 0) recordSessionTokens(`sum:${job.id}:${gid}`, usageTotal);
-    const usageText = usageTotal > 0 ? ` · 消耗 ${fmt(usageTotal)} Tokens` : "";
+    const usageCached = s.usage && Number(s.usage.cached_tokens) > 0 ? Number(s.usage.cached_tokens) : 0;
+    if (usageTotal > 0) recordSessionTokens(`sum:${job.id}:${gid}`, usageTotal, usageCached);
+    const cacheHitNote = usageCached > 0 ? `（缓存命中 ${fmt(usageCached)}）` : "";
+    const usageText = usageTotal > 0 ? ` · 消耗 ${fmt(usageTotal)} Tokens${cacheHitNote}` : "";
     const chunkText = Number(s.chunk_count) > 1 ? ` · 分 ${fmt(s.chunk_count)} 段` : "";
     const elapsedText =
       typeof s.elapsed_seconds === "number" && s.elapsed_seconds > 0 ? ` · 耗时 ${s.elapsed_seconds}s` : "";
@@ -3108,8 +3115,10 @@ async function askGroupChat() {
     const metaParts = [`检索 ${fmt(data.scanned_messages)} 条（精选 ${fmt(data.matched_context)} 条上下文）`];
     if (data.elapsed_seconds) metaParts.push(`耗时 ${data.elapsed_seconds}s`);
     if (data.usage?.total_tokens) {
-      recordSessionTokens("", data.usage.total_tokens);
-      metaParts.push(`${fmt(data.usage.total_tokens)} Tokens`);
+      const qaCached = Number(data.usage.cached_tokens || 0);
+      recordSessionTokens("", data.usage.total_tokens, qaCached);
+      const qaCacheNote = qaCached > 0 ? `（缓存命中 ${fmt(qaCached)}）` : "";
+      metaParts.push(`${fmt(data.usage.total_tokens)} Tokens${qaCacheNote}`);
     }
     state.askHistory = [
       ...(state.askHistory || []).slice(-11),
@@ -3876,6 +3885,7 @@ function bind() {
   }
   if ($("btnExportMsgsMd")) $("btnExportMsgsMd").onclick = () => exportFilteredMessages("md");
   if ($("btnExportMsgsTxt")) $("btnExportMsgsTxt").onclick = () => exportFilteredMessages("txt");
+  if ($("btnExportMsgsCsv")) $("btnExportMsgsCsv").onclick = () => exportFilteredMessages("csv");
   if ($("btnAskChat")) $("btnAskChat").onclick = askGroupChat;
   if ($("btnResetAskHistory")) $("btnResetAskHistory").onclick = resetAskHistory;
   if ($("askInput")) {

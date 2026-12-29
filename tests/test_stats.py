@@ -1498,6 +1498,374 @@ class TestStatsAndPrivacy(unittest.TestCase):
             ):
                 self.assertIn(expected_idx, indexes)
 
+    def test_v111_token_reduction_burst_merge_url_strip_prompt_cache_and_compact_merge(self):
+        import json
+        from core.summarizer import (
+            _compact_summary_for_llm,
+            _strip_url_tracking_for_llm,
+            ask_group_messages,
+            combine_group_summaries,
+            summarize_messages,
+        )
+
+        # 1. Rapid-fire same-sender bubbles (<=45s) merge with "；", while >45s stay separate;
+        #    zero-width chars are stripped and pure punctuation-only messages are dropped.
+        burst_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0, 0), "研发群", "张三", "今晚发版\u200b", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 0, 18), "研发群", "张三", "先跑全量回归", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 0, 35), "研发群", "张三", "再更新发版说明", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 0, 40), "研发群", "李四", "？？？...", sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 10, 2, 0), "研发群", "张三", "超过45秒的新话题", sender_id="u1"),
+        ]
+        chunks = chunk_messages(burst_msgs, limit=4000)
+        self.assertEqual(len(chunks), 1)
+        body = chunks[0]
+        self.assertIn("今晚发版；先跑全量回归；再更新发版说明", body)
+        self.assertNotIn("\u200b", body)
+        self.assertNotIn("？？？", body)
+        self.assertIn("[10:02:00] 张三: 超过45秒的新话题", body)
+
+        # 2. URL tracking params stripped for LLM prompt, while full URL is still harvested deterministically.
+        tracked_url = "https://mp.weixin.qq.com/s/abc123?utm_source=wechat&chksm=99887766&mpshare=1&id=42"
+        cleaned_url_line = _strip_url_tracking_for_llm(f"参考 {tracked_url}")
+        self.assertIn("id=42", cleaned_url_line)
+        self.assertNotIn("utm_source", cleaned_url_line)
+        self.assertNotIn("chksm", cleaned_url_line)
+        self.assertNotIn("mpshare", cleaned_url_line)
+
+        # 3. Prompt-Cache-friendly schema lives in system_prompt (not repeated in user_prompt),
+        #    and about_me schema is omitted when self_names is empty.
+        captured = {}
+
+        class InspectPromptClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat"}
+
+            def chat(self, system, user, **_kw):
+                captured["system"] = system
+                captured["user"] = user
+                return {
+                    "content": json.dumps({
+                        "core_summary": "完成回归并确认发版。",
+                        "answer": "今晚发版并先跑回归。",
+                        "found": True,
+                        "evidence": [{"group": "研发群", "sender": "张三", "time": "2026-09-17 10:00:00", "quote": "今晚发版"}],
+                    }, ensure_ascii=False),
+                    "usage": {"total_tokens": 40},
+                }
+
+        url_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0, 0), "研发群", "张三", f"看看文档 {tracked_url}", sender_id="u1"),
+        ]
+        res = summarize_messages(
+            InspectPromptClient(), "研发群", datetime(2026, 9, 17, 9, 0), datetime(2026, 9, 17, 12, 0), url_msgs,
+        )
+        self.assertIn("固定JSON结构", captured["system"])
+        self.assertNotIn("固定JSON结构", captured["user"])
+        self.assertNotIn('"about_me"', captured["system"])
+        self.assertNotIn("chksm=", captured["user"])
+        self.assertTrue(any("chksm=99887766" in item.get("value", "") for item in res["links_files"]))
+
+        # 4. _compact_summary_for_llm strips empty containers/fields and trims long intermediate quotes.
+        verbose = {
+            "core_summary": "摘要",
+            "topics": [{"title": "话题A", "summary": "内容", "evidence": [{"sender": "张三", "time": "10:00", "quote": "很" * 80}]}],
+            "decisions": [],
+            "action_items": [],
+            "highlights": [],
+            "links_files": [],
+            "open_questions": [],
+            "active_members": [],
+            "note": "",
+        }
+        compacted = _compact_summary_for_llm(verbose)
+        self.assertNotIn("decisions", compacted)
+        self.assertNotIn("note", compacted)
+        self.assertLessEqual(len(compacted["topics"][0]["evidence"][0]["quote"]), 49)
+        self.assertLess(
+            len(json.dumps(compacted, ensure_ascii=False, separators=(",", ":"))),
+            len(json.dumps(verbose, ensure_ascii=False, separators=(",", ":"))),
+        )
+
+        # 5. combine_group_summaries & ask_group_messages embed compact schema in system_prompt.
+        comb_capture = {}
+
+        class CaptureCombineClient:
+            def chat(self, system, user, **_kw):
+                comb_capture["system"] = system
+                comb_capture["user"] = user
+                return {
+                    "content": json.dumps({"core_summary": "跨群合并完成"}, ensure_ascii=False),
+                    "usage": {"total_tokens": 30},
+                }
+
+        combine_group_summaries(CaptureCombineClient(), [
+            {"group_name": "群A", "core_summary": "A结论", "decisions": [], "highlights": []},
+            {"group_name": "群B", "core_summary": "B结论", "decisions": [], "highlights": []},
+        ])
+        self.assertIn("固定JSON结构", comb_capture["system"])
+        self.assertNotIn("固定JSON结构", comb_capture["user"])
+        self.assertNotIn('"decisions":[]', comb_capture["user"])
+
+        qa_capture = {}
+
+        class CaptureAskClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat"}
+
+            def chat(self, system, user, **_kw):
+                qa_capture["system"] = system
+                qa_capture["user"] = user
+                return {
+                    "content": json.dumps({"answer": "今晚发版", "found": True, "evidence": []}, ensure_ascii=False),
+                    "usage": {"total_tokens": 25},
+                }
+
+        ask_group_messages(
+            CaptureAskClient(), "研发群", datetime(2026, 9, 17, 9, 0), datetime(2026, 9, 17, 12, 0),
+            burst_msgs, "什么时候发版？",
+        )
+        self.assertIn("固定JSON：", qa_capture["system"])
+        self.assertNotIn("固定JSON：", qa_capture["user"])
+        self.assertIn("--- 2026-09-17 ---", qa_capture["user"])
+
+    def test_v111_streaming_excel_export_sanitizes_formulas_and_caps_widths(self):
+        import openpyxl
+        from core.reporter import MAX_COL_WIDTH, STREAM_EXCEL_THRESHOLD, ReportGenerator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            total_rows = STREAM_EXCEL_THRESHOLD + 250
+            many_msgs = [
+                ChatMessage(
+                    datetime(2026, 9, 17, 10, i % 60, i % 60),
+                    "万条大群",
+                    "=HYPERLINK(\"http://bad\")" if i == 0 else f"成员{i % 5}",
+                    ("=1+1\x00" + "超长内容" * 40) if i == 0 else f"批量消息 #{i}",
+                )
+                for i in range(total_rows)
+            ]
+            summary = self.engine.compute_daily_summary(many_msgs[:50], "万条大群", "2026-09-17")
+            out_path = ReportGenerator(root).export_to_excel(summary, many_msgs, output_path=root / "stream.xlsx")
+            self.assertTrue(out_path.exists())
+
+            wb = openpyxl.load_workbook(out_path)
+            try:
+                self.assertEqual(wb.sheetnames, ["今日排行与概览", "24小时时段分布", "全天消息明细"])
+                ws3 = wb["全天消息明细"]
+                self.assertEqual(ws3.max_row, total_rows + 1)
+                self.assertTrue(str(ws3["C2"].value).startswith("'="))
+                self.assertTrue(str(ws3["E2"].value).startswith("'="))
+                self.assertNotIn("\x00", str(ws3["E2"].value))
+                for ws in wb.worksheets:
+                    for dim in ws.column_dimensions.values():
+                        if dim.width is not None:
+                            self.assertLessEqual(dim.width, MAX_COL_WIDTH)
+            finally:
+                wb.close()
+
+    def test_v111_wave2_long_repost_dedup_flood_blob_compress_zero_llm_reduce_and_gzip_client(self):
+        import gzip
+        import json
+        from unittest.mock import patch
+        from core.ai_client import CompatibleAIClient
+        from core.summarizer import _accumulate_usage, _compress_noise_for_llm, summarize_messages
+
+        # 1. Identical long reposts (>=36 chars) inside a chunk collapse on repeat;
+        #    character floods and opaque Base64/Hex blobs shrink dramatically.
+        announcement = "【系统公告】本周五晚八点进行数据库主从切换维护，预计影响约十分钟，请各业务线提前做好降级预案并通知值班同事。"
+        long_blob = "aB3dE5fG7hJ9kL2mN4pQ6rS8tU0vW1xY3zA5bC7dE9fG2hJ4kL6mN8pQ0rS2tU4vW6xY8zA0bC2dE4fG6hJ8kL0mN2pQ4rS6tU8vW"
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "运维A", announcement, sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 2), "研发群", "运维B", announcement, sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 10, 3), "研发群", "张三", f"哈哈哈哈哈哈哈哈哈哈 太好了！！！！！！ {long_blob}", sender_id="u3"),
+        ]
+        chunks = chunk_messages(msgs, limit=4000)
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual(chunks[0].count("数据库主从切换维护"), 1)
+        self.assertIn("[重复前文，略去", chunks[0])
+        self.assertIn("哈哈哈", chunks[0])
+        self.assertNotIn("哈哈哈哈哈哈", chunks[0])
+        self.assertIn("[长编码串已略(", chunks[0])
+        self.assertNotIn(long_blob, chunks[0])
+        self.assertIn("https://example.com/" + long_blob, _compress_noise_for_llm("https://example.com/" + long_blob))
+
+        # 2. Zero-LLM fast reduce skips the merge API call when all other chunks are empty/trivial;
+        #    Prompt Cache hit tokens are accumulated across DeepSeek & OpenAI usage shapes.
+        calls = {"n": 0}
+        multi_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 9, i % 60), "研发群", "张三", f"第 {i} 条较长的讨论正文 " * 45, sender_id="u1")
+            for i in range(1, 10)
+        ]
+
+        class OneSubstantiveChunkClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat"}
+
+            def chat(self, _sys, user):
+                calls["n"] += 1
+                if "第 1/" in user:
+                    return {
+                        "content": json.dumps({
+                            "core_summary": "确定周五晚八点维护。",
+                            "topics": [{"title": "主从切换维护", "summary": "周五晚八点执行", "evidence": []}],
+                        }, ensure_ascii=False),
+                        "usage": {"prompt_tokens": 300, "completion_tokens": 50, "prompt_cache_hit_tokens": 180},
+                    }
+                return {
+                    "content": json.dumps({"core_summary": "本段无实质讨论", "topics": []}, ensure_ascii=False),
+                    "usage": {"prompt_tokens": 300, "completion_tokens": 15, "prompt_tokens_details": {"cached_tokens": 220}},
+                }
+
+        res = summarize_messages(
+            OneSubstantiveChunkClient(),
+            "研发群",
+            datetime(2026, 9, 17, 9, 0),
+            datetime(2026, 9, 17, 10, 0),
+            multi_msgs,
+            chunk_token_limit=1000,
+            max_workers=1,
+        )
+        self.assertGreaterEqual(res["chunk_count"], 2)
+        # Exactly chunk_count calls: ZERO extra merge LLM call!
+        self.assertEqual(calls["n"], res["chunk_count"])
+        self.assertEqual(res["topics"][0]["title"], "主从切换维护")
+        self.assertGreaterEqual(res["usage"].get("cached_tokens", 0), 400)
+
+        usage_acc = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "api_calls": 0}
+        _accumulate_usage(usage_acc, {"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 80}})
+        self.assertEqual(usage_acc["cached_tokens"], 80)
+
+        # 3. CompatibleAIClient transparently decompresses gzip API responses.
+        gz_payload = gzip.compress(json.dumps({
+            "choices": [{"message": {"content": '{"core_summary":"ok"}'}}],
+            "usage": {"total_tokens": 12},
+        }).encode("utf-8"))
+
+        class FakeGzipResp:
+            headers = {"Content-Encoding": "gzip"}
+
+            def read(self, _n=-1):
+                return gz_payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        ai_client = CompatibleAIClient({"kind": "deepseek", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat", "api_key": "sk-test"})
+        with patch.object(ai_client.opener, "open", return_value=FakeGzipResp()) as mock_open:
+            out = ai_client.chat("sys", "usr")
+        self.assertEqual(out["content"], '{"core_summary":"ok"}')
+        req_sent = mock_open.call_args.args[0]
+        self.assertIn("gzip", req_sent.get_header("Accept-encoding") or "")
+
+    def test_v111_wave3_ask_token_trimming_system_prefilter_and_assume_filtered(self):
+        from core.summarizer import ASK_DEFAULT_TOKEN_BUDGET, _select_relevant_messages
+
+        # 1. Q&A retrieval stops stuffing thousands of unrelated chatter tokens once lexical hits are found.
+        chatter = [
+            ChatMessage(datetime(2026, 9, 17, 9, i % 60, i % 60), "研发群", f"群友{i % 6}", f"普通日常闲聊第 {i} 条内容用于拉高总字数 " * 5, sender_id=f"u{i % 6}")
+            for i in range(240)
+        ]
+        chatter[50] = ChatMessage(datetime(2026, 9, 17, 10, 0, 0), "研发群", "张三", "本次灰度发布定在周四晚九点由李四负责压测验证", sender_id="u1")
+        selected = _select_relevant_messages(chatter, "灰度发布谁负责压测？", ASK_DEFAULT_TOKEN_BUDGET)
+        self.assertEqual(ASK_DEFAULT_TOKEN_BUDGET, 6_000)
+        self.assertTrue(any("灰度发布定在周四晚九点" in m.content for m in selected))
+        # Must select a tight context window instead of padding all 240 unrelated messages!
+        self.assertLess(len(selected), 40)
+
+        # 2. Fast pre-filter in StatsEngine.is_system_message matches all system patterns with zero regressions.
+        self.assertTrue(self.engine.is_system_message("王五加入了群聊"))
+        self.assertTrue(self.engine.is_system_message('"张三"撤回了一条消息'))
+        self.assertTrue(self.engine.is_system_message('我拍了拍"李四"'))
+        self.assertTrue(self.engine.is_system_message('张三修改群名为“新群名”'))
+        self.assertTrue(self.engine.is_system_message("群主已开启群聊邀请确认"))
+        self.assertFalse(self.engine.is_system_message("今晚八点上线记得测试"))
+
+        # 3. assume_filtered=True produces identical stats without rescanning pre-filtered lists.
+        clean_only = [m for m in self.messages() if not self.engine.is_system_message(m.content, m.msg_type)]
+        s_auto = self.engine.compute_daily_summary(self.messages(), "测试群", "2026-09-17")
+        s_fast = self.engine.compute_daily_summary(clean_only, "测试群", "2026-09-17", assume_filtered=True)
+        self.assertEqual(s_auto.total_messages, s_fast.total_messages)
+        self.assertEqual(s_auto.total_words, s_fast.total_words)
+
+    def test_v111_wave4_jielong_chain_fold_multiline_log_dedup_and_concise_template(self):
+        import json
+        from unittest.mock import patch
+        from core.ai_client import CompatibleAIClient
+        from core.summarizer import SUMMARY_TEMPLATES, build_system_prompt, summarize_messages
+
+        # 1. WeChat #接龙 incremental signup chains collapse to only the latest complete snapshot.
+        jielong_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "团建群", "张三", "#接龙\n周五聚餐报名\n1. 张三", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 1), "团建群", "李四", "#接龙\n周五聚餐报名\n1. 张三\n2. 李四", sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 10, 2), "团建群", "王五", "#接龙\n周五聚餐报名\n1. 张三\n2. 李四\n3. 王五", sender_id="u3"),
+            ChatMessage(datetime(2026, 9, 17, 10, 3), "团建群", "赵六", "#接龙\n周五聚餐报名\n1. 张三\n2. 李四\n3. 王五\n4. 赵六", sender_id="u4"),
+        ]
+        chunks = chunk_messages(jielong_msgs, limit=4000)
+        self.assertEqual(len(chunks), 1)
+        self.assertIn("共更新4次，仅保留最新完整记录", chunks[0])
+        self.assertEqual(chunks[0].count("周五聚餐报名"), 1)
+        self.assertIn("4. 赵六", chunks[0])
+
+        # 2. Pasted multi-line error logs fold consecutive & high-frequency duplicate lines cleanly.
+        noisy_log = "\n".join([
+            "Traceback (most recent call last):",
+            "  File app.py, line 42, in handle",
+            "  File app.py, line 42, in handle",
+            "  File app.py, line 42, in handle",
+            "  File app.py, line 42, in handle",
+            "TimeoutError: upstream gateway timeout on shard 1",
+            "TimeoutError: upstream gateway timeout on shard 1",
+            "TimeoutError: upstream gateway timeout on shard 1",
+        ])
+        log_chunks = chunk_messages(
+            [ChatMessage(datetime(2026, 9, 17, 11, 0), "研发群", "运维", noisy_log, sender_id="u9")],
+            limit=4000,
+        )
+        self.assertIn("同上重复×4", log_chunks[0])
+        self.assertIn("同上重复×3", log_chunks[0])
+
+        # 3. Built-in 'concise' template omits verbose secondary fields and passes max_tokens on non-reasoning models.
+        self.assertIn("concise", SUMMARY_TEMPLATES)
+        sys_concise = build_system_prompt("concise", include_schema=True, include_about_me=False)
+        self.assertIn("极简省流", sys_concise)
+        self.assertNotIn('"highlights"', sys_concise)
+        self.assertNotIn('"atmosphere"', sys_concise)
+
+        captured_bodies = []
+
+        class MockOkResp:
+            headers = {}
+
+            def read(self, _n=-1):
+                return json.dumps({
+                    "choices": [{"message": {"content": '{"core_summary":"四人报名周五聚餐"}'}}],
+                    "usage": {"total_tokens": 35},
+                }).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        ai_client = CompatibleAIClient({
+            "kind": "deepseek", "base_url": "https://api.deepseek.com/v1",
+            "model": "deepseek-chat", "api_key": "sk-test",
+        })
+
+        def fake_open(req, timeout=30):
+            captured_bodies.append(json.loads(req.data.decode("utf-8")))
+            return MockOkResp()
+
+        with patch.object(ai_client.opener, "open", side_effect=fake_open):
+            res = summarize_messages(
+                ai_client, "团建群", datetime(2026, 9, 17, 9, 0), datetime(2026, 9, 17, 12, 0),
+                jielong_msgs, template_id="concise",
+            )
+        self.assertEqual(res["template_id"], "concise")
+        self.assertEqual(captured_bodies[0].get("max_tokens"), 900)
+
 
 if __name__ == "__main__":
     unittest.main()

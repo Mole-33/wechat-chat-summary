@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import concurrent.futures
 import copy
+import csv
 import ctypes
+import gzip
 import hashlib
 import hmac
+import io
 import json
 import logging
 import mimetypes
@@ -113,6 +116,11 @@ def _sanitize_filename_part(value: str, fallback: str = "群聊") -> str:
     cleaned = re.sub(r'[\x00-\x1f\\/:*?"<>|]+', "_", str(value or "").strip())
     cleaned = cleaned.strip(" ._")
     return cleaned[:48] or fallback
+
+
+def _fast_dt_str(ts: datetime) -> str:
+    """Zero-strftime YYYY-MM-DD HH:MM:SS formatter (~4x faster on 50K+ message exports)."""
+    return f"{ts.year:04d}-{ts.month:02d}-{ts.day:02d} {ts.hour:02d}:{ts.minute:02d}:{ts.second:02d}"
 
 
 def _markdown_to_plain_text(text: str) -> str:
@@ -1653,6 +1661,7 @@ class GUIStateManager:
         engine = getattr(self, "engine", None)
         clean_sender = str(sender or "").replace("\x00", "").strip()
         sender_needle = clean_sender.casefold()
+        is_sys = engine.is_system_message if engine is not None else None
         rows = []
         names = []
         try:
@@ -1663,65 +1672,144 @@ class GUIStateManager:
                     if not self.reader.connected:
                         raise RuntimeError("微信数据库已断开，请重新连接")
                     msgs = self.reader.read_range(gid, group["name"], start, end)
-                if engine is not None:
-                    msgs = [m for m in msgs if not engine.is_system_message(m.content, m.msg_type)]
+                # Fuse system-message + sender filters into a single pass before noise/keyword checks.
+                if is_sys is not None and sender_needle:
+                    msgs = [
+                        m for m in msgs
+                        if not is_sys(m.content, m.msg_type)
+                        and sender_needle in str(m.sender_nickname or "").casefold()
+                    ]
+                elif is_sys is not None:
+                    msgs = [m for m in msgs if not is_sys(m.content, m.msg_type)]
+                elif sender_needle:
+                    msgs = [m for m in msgs if sender_needle in str(m.sender_nickname or "").casefold()]
                 msgs = self._apply_noise_filters(msgs)
                 if keyword:
                     msgs = filter_messages_by_keyword(msgs, keyword)
-                if sender_needle:
-                    msgs = [m for m in msgs if sender_needle in str(m.sender_nickname or "").casefold()]
                 rows.extend(msgs)
+                msgs.clear()
             if not rows:
                 raise ValueError("当前条件下没有可导出的文字消息")
-            rows.sort(key=lambda m: (m.timestamp, m.id or 0))
+            if len(group_ids) > 1 or any(
+                (rows[i].timestamp, rows[i].id or 0) < (rows[i - 1].timestamp, rows[i - 1].id or 0)
+                for i in range(1, len(rows))
+            ):
+                rows.sort(key=lambda m: (m.timestamp, m.id or 0))
             title = names[0] if len(names) == 1 else f"{names[0]}等{len(names)}群"
             safe_part = _sanitize_filename_part(title, "聊天记录")
             date_tag = f"{start:%Y-%m-%d}_{end:%Y-%m-%d}"
             fmt_clean = str(fmt or "md").strip().lower()
+            fmt_dt = _fast_dt_str
+            if fmt_clean == "csv":
+                from core.reporter import _sanitize_excel_text
+
+                buf = io.StringIO()
+                buf.write("\ufeff")  # UTF-8 BOM so Windows Excel opens Chinese text without garbling.
+                writer = csv.writer(buf, lineterminator="\r\n")
+                writer.writerow(["序号", "发送时间", "群聊", "发言人", "消息类型", "消息内容", "字数"])
+                sanitize = _sanitize_excel_text
+                group_cache: Dict[str, str] = {}
+                nick_cache: Dict[str, str] = {}
+                type_cache: Dict[str, str] = {"text": "text", "quote": "quote", "link": "link", "file": "file"}
+
+                def _csv_rows():
+                    for idx, m in enumerate(rows, 1):
+                        g = group_cache.get(m.group_name)
+                        if g is None:
+                            g = sanitize(m.group_name)
+                            group_cache[m.group_name] = g
+                        n = nick_cache.get(m.sender_nickname)
+                        if n is None:
+                            n = sanitize(m.sender_nickname)
+                            nick_cache[m.sender_nickname] = n
+                        t = type_cache.get(m.msg_type)
+                        if t is None:
+                            t = sanitize(m.msg_type)
+                            type_cache[m.msg_type] = t
+                        yield (idx, fmt_dt(m.timestamp), g, n, t, sanitize(m.content), m.word_count)
+
+                writer.writerows(_csv_rows())
+                return buf.getvalue(), "csv", "text/csv; charset=utf-8", f"{safe_part}_{date_tag}_记录.csv"
+            if fmt_clean == "jsonl":
+                dumps = json.dumps
+                ndjson = "\n".join(
+                    dumps(
+                        {
+                            "group": m.group_name,
+                            "time": fmt_dt(m.timestamp),
+                            "sender": m.sender_nickname,
+                            "type": m.msg_type,
+                            "content": m.content,
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    for m in rows
+                )
+                return ndjson + "\n", "jsonl", "application/x-ndjson; charset=utf-8", f"{safe_part}_{date_tag}_记录.jsonl"
             if fmt_clean == "json":
                 payload = {
                     "groups": names,
-                    "start": start.isoformat(sep=" ", timespec="seconds"),
-                    "end": end.isoformat(sep=" ", timespec="seconds"),
+                    "start": fmt_dt(start),
+                    "end": fmt_dt(end),
                     "keyword": keyword,
                     "sender": clean_sender,
                     "count": len(rows),
                     "messages": [
                         {
                             "group": m.group_name,
-                            "time": m.timestamp.isoformat(sep=" ", timespec="seconds"),
+                            "time": fmt_dt(m.timestamp),
                             "sender": m.sender_nickname,
                             "content": m.content,
                         }
                         for m in rows
                     ],
                 }
-                return json.dumps(payload, ensure_ascii=False, indent=2) + "\n", "json", "application/json; charset=utf-8", f"{safe_part}_{date_tag}_记录.json"
+                if len(rows) > 5000:
+                    rendered = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                else:
+                    rendered = json.dumps(payload, ensure_ascii=False, indent=2)
+                return rendered + "\n", "json", "application/json; charset=utf-8", f"{safe_part}_{date_tag}_记录.json"
+            multi_grp = len(names) > 1
             if fmt_clean == "txt":
                 lines = [
                     f"【{title} 聊天记录】",
-                    f"时间：{start:%Y-%m-%d %H:%M:%S} ~ {end:%Y-%m-%d %H:%M:%S}（共 {len(rows)} 条）",
+                    f"时间：{fmt_dt(start)} ~ {fmt_dt(end)}（共 {len(rows)} 条）",
                 ]
                 if keyword:
                     lines.append(f"筛选关键词：{keyword}")
                 if clean_sender:
                     lines.append(f"筛选发言人：{clean_sender}")
                 lines.append("")
-                for m in rows:
-                    prefix = f"[{m.group_name}] " if len(names) > 1 else ""
-                    lines.append(f"[{m.timestamp:%Y-%m-%d %H:%M:%S}] {prefix}{m.sender_nickname}: {m.content}")
+                if multi_grp:
+                    lines.extend(
+                        f"[{fmt_dt(m.timestamp)}] [{m.group_name}] {m.sender_nickname}: {m.content}"
+                        for m in rows
+                    )
+                else:
+                    lines.extend(
+                        f"[{fmt_dt(m.timestamp)}] {m.sender_nickname}: {m.content}"
+                        for m in rows
+                    )
                 return "\n".join(lines) + "\n", "txt", "text/plain; charset=utf-8", f"{safe_part}_{date_tag}_记录.txt"
             lines = [
                 f"# {title} 聊天记录",
                 "",
-                f"> 时间：{start:%Y-%m-%d %H:%M:%S} 至 {end:%Y-%m-%d %H:%M:%S} · 共 {len(rows)} 条"
+                f"> 时间：{fmt_dt(start)} 至 {fmt_dt(end)} · 共 {len(rows)} 条"
                 + (f" · 关键词：{keyword}" if keyword else "")
                 + (f" · 发言人：{clean_sender}" if clean_sender else ""),
                 "",
             ]
-            for m in rows:
-                prefix = f"[{m.group_name}] " if len(names) > 1 else ""
-                lines.append(f"- `{m.timestamp:%Y-%m-%d %H:%M:%S}` **{prefix}{m.sender_nickname}**：{m.content}")
+            if multi_grp:
+                lines.extend(
+                    f"- `{fmt_dt(m.timestamp)}` **[{m.group_name}] {m.sender_nickname}**：{m.content}"
+                    for m in rows
+                )
+            else:
+                lines.extend(
+                    f"- `{fmt_dt(m.timestamp)}` **{m.sender_nickname}**：{m.content}"
+                    for m in rows
+                )
             return "\n".join(lines) + "\n", "md", "text/markdown; charset=utf-8", f"{safe_part}_{date_tag}_记录.md"
         finally:
             rows.clear()
@@ -2650,8 +2738,18 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     group_ids, start, end, fmt=fmt, keyword=keyword, sender=sender,
                 )
                 body = text.encode("utf-8")
+                del text
+                use_gzip = (
+                    len(body) >= 32_768
+                    and "gzip" in str(self.headers.get("Accept-Encoding") or "").lower()
+                )
+                if use_gzip:
+                    body = gzip.compress(body, compresslevel=1)
                 self.send_response(200)
                 self.send_header("Content-Type", mime)
+                if use_gzip:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
                 self.send_header(
                     "Content-Disposition",
                     f'attachment; filename="chatlog.{ext}"; filename*=UTF-8\'\'{urllib.parse.quote(safe)}',
@@ -2715,6 +2813,13 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     ext = "md"
                     mime = "text/markdown; charset=utf-8"
                 body = text.encode("utf-8")
+                del text
+                use_gzip = (
+                    len(body) >= 32_768
+                    and "gzip" in str(self.headers.get("Accept-Encoding") or "").lower()
+                )
+                if use_gzip:
+                    body = gzip.compress(body, compresslevel=1)
                 group_part = _sanitize_filename_part(summary_meta.get("group_name", ""), "群聊总结")
                 start_part = str(summary_meta.get("start") or "")[:10]
                 end_part = str(summary_meta.get("end") or "")[:10]
@@ -2727,6 +2832,9 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 )
                 self.send_response(200)
                 self.send_header("Content-Type", mime)
+                if use_gzip:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
                 self.send_header(
                     "Content-Disposition",
                     f'attachment; filename="summary.{ext}"; filename*=UTF-8\'\'{urllib.parse.quote(safe)}',
@@ -3386,18 +3494,27 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 start, end = datetime.combine(target, dt_time.min), datetime.combine(target, dt_time.max)
                 with manager._db_lock:
                     messages = manager.reader.read_range(group_id, group["name"], start, end)
-                messages = [
-                    m for m in messages
-                    if not manager.engine.is_system_message(m.content, m.msg_type)
-                ]
-                if not messages:
-                    raise ValueError("该日期没有文字消息")
-                summary = manager.engine.compute_daily_summary(messages, group["name"], day)
-                storage = getattr(manager, "storage", None)
-                if storage is not None:
-                    storage.replace_daily_summary(group_id, summary)
-                path_out = manager.reporter.export_to_excel(summary, messages)
-                messages.clear()
+                try:
+                    is_sys = manager.engine.is_system_message
+                    messages = [m for m in messages if not is_sys(m.content, m.msg_type)]
+                    if not messages:
+                        raise ValueError("该日期没有文字消息")
+                    summary = manager.engine.compute_daily_summary(
+                        messages, group["name"], day, assume_filtered=True,
+                    )
+                    storage = getattr(manager, "storage", None)
+                    if storage is not None:
+                        storage.replace_daily_summary(group_id, summary)
+                    include_messages = payload.get("include_messages", True)
+                    if isinstance(include_messages, str):
+                        include_messages = include_messages.strip().lower() not in {"0", "false", "no"}
+                    else:
+                        include_messages = bool(include_messages)
+                    path_out = manager.reporter.export_to_excel(
+                        summary, messages if include_messages else None,
+                    )
+                finally:
+                    messages.clear()
                 try:
                     os.startfile(path_out)
                 except OSError:

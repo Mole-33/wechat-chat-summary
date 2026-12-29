@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import email.utils
+import gzip
 import http.client
+import io
 import ipaddress
 import json
 import random
@@ -296,6 +298,7 @@ class CompatibleAIClient:
         body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {
             "Accept": "application/json",
+            "Accept-Encoding": "gzip",
             "User-Agent": f"WeChat-AI-Summary/{APP_VERSION}",
         }
         if self.api_key:
@@ -320,6 +323,18 @@ class CompatibleAIClient:
                         raw_bytes = response.read()
                     if len(raw_bytes) > MAX_RESPONSE_BYTES:
                         raise APIClientError("AI 平台响应内容过大，已中止读取")
+                    resp_headers = getattr(response, "headers", None) or {}
+                    content_encoding = str(resp_headers.get("Content-Encoding") or "").strip().lower()
+                    if "gzip" in content_encoding and raw_bytes:
+                        try:
+                            with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes)) as gz:
+                                raw_bytes = gz.read(MAX_RESPONSE_BYTES + 1)
+                            if len(raw_bytes) > MAX_RESPONSE_BYTES:
+                                raise APIClientError("AI 平台响应内容过大，已中止读取")
+                        except APIClientError:
+                            raise
+                        except OSError:
+                            pass
                     raw = raw_bytes.decode("utf-8", errors="replace")
                 if cancel_event is not None and cancel_event.is_set():
                     raise APIClientCancelledError("请求已取消")
@@ -460,6 +475,7 @@ class CompatibleAIClient:
         *,
         temperature: float | None = None,
         json_mode: bool = False,
+        max_tokens: int | None = None,
         timeout: int | None = None,
         max_attempts: int = 4,
         cancel_event: Optional[threading.Event] = None,
@@ -481,6 +497,8 @@ class CompatibleAIClient:
             body["temperature"] = resolved_temp
         if json_mode or self.profile.get("json_mode"):
             body["response_format"] = {"type": "json_object"}
+        if max_tokens is not None and int(max_tokens) > 0 and not _is_reasoning_model(model):
+            body["max_tokens"] = int(max_tokens)
         if self.profile.get("kind") == "openai":
             body["store"] = False
         if self.profile.get("kind") == "minimax" and model.lower().startswith("minimax-m3"):
@@ -513,6 +531,9 @@ class CompatibleAIClient:
                     stripped = True
                 if "store" in request_body and "store" in msg:
                     request_body.pop("store", None)
+                    stripped = True
+                if "max_tokens" in request_body and "max_tokens" in msg:
+                    request_body.pop("max_tokens", None)
                     stripped = True
                 if not stripped:
                     raise

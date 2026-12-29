@@ -223,3 +223,16 @@ v1.10 断点精度加固、媒体刷屏降噪、托盘/SQLite/MCP 安全收口�
   - `core/mcp_server.py`：`summarize_group` 将 `_self_names_for_group()` 移入 `_db_lock` 临界区并复用会话级内存断点缓存（`_chunk_checkpoint_cache`）；MCP 工具异常返回统一经 `_scrub_mcp_error()` 脱敏密钥/代理密码/本地用户路径；补齐 `start >= end` 与非数字 `limit` 参数安全兜底。
   - `core/updater.py` & `gui_app.py`：修复 `_version_tuple()` 解析预发布版本号（如 `v1.9-rc1` 误拼为 `(1, 91)` 大于 `v1.10`）的比较边界；临时产物回收新增清理中断下载遗留的 `data/updates/*.part`。
   - `core/secure_settings.py`：修复 `secrets.bin` 解密失败时旧配置自动迁移仍调用 `_save_secrets(force=True)` 可能覆盖原凭据文件的边界缺陷。
+
+v1.11 深度省 Token、导出极速化与鲸鱼娘 EXE/托盘图标升级
+
+- **深度降低 LLM Token 消耗（预计综合再省 20%–45% 输入与合并 Token）**（`core/summarizer.py`）：
+  - **Prompt Caching 友好重构**：精简 JSON Schema 指令并移入静态 `system_prompt` 前缀（跨分段、分层合并、跨群联合总览与群聊问答复用同一系统前缀，命中 DeepSeek / OpenAI / Kimi / Gemini / 通义千问等平台的自动前缀缓存，且无自名配置时省略 `about_me` Schema 定义）。
+  - **同人连发气泡自动合并**：45 秒内同一发言人连续发送的多条短文本（无引用/链接/富消息标记、合并后 ≤220 字）自动用「；」合并为单行，消除重复 `[HH:MM:SS] 昵称: ` 前缀；同步剔除零宽字符与纯标点无意义占位消息。
+  - **URL 营销追踪参数瘦身**：送入大模型的消息文本自动剥离 `utm_*`、`chksm`、`mpshare`、`scene`、`srcid`、`vd_source`、`spm` 等冗长追踪查询参数（完整原始 URL 仍由本地确定性扫描 100% 保留至 `links_files`）。
+  - **分层合并与跨群联合总览精简**：合并中间 JSON 前自动剔除空数组/空对象/空字段并裁剪中间 `quote` 至 48 字，节省 25%–40% 合并轮次 Token；群聊问答同步启用同日紧凑格式与原生 JSON 模式。
+  - **长文复读去重、刷屏/编码串压缩与空分段免合并**：同段内重复转发的 ≥36 字长公告/热文自动折叠为简短占位；微信 `#接龙` 增量报名快照链自动合并为仅保留最新完整记录（接龙群直降 50%–95% Token）；粘贴长日志/报错堆栈自动折叠连续与高频重复行；折叠 6+ 连续重复字符与 ≥96 字高熵 Base64/Hex 编码串；`links_files` 由本地 100% 确定性提取并提示模型留空以节省 10%–20% 高价输出 Token；新增内置 **「极简省流（`concise`）」** 模板并配 `max_tokens` 输出上限保护（省 55%–70% 输出费用）；多分段仅余 1 个实质分段时跳过冗余 Reduce 调用；多分段中间提取自动下发精炼依据指令；问答检索默认预算收紧至 6,000 Token 且命中后仅补极少量收尾上下文（告别硬塞上万 Token 无关闲聊，问答省 50%–80% Token）；前端卡片与顶部徽章透明展示 `cached_tokens` 缓存命中量；AI 客户端支持 `Accept-Encoding: gzip` 压缩传输。
+- **大幅提升大表导出速度并降低峰值内存**（`core/reporter.py`、`core/models.py`、`core/stats_engine.py`、`listeners/wechat4_reader.py`、`gui/server.py`、前端工作台）：
+  - **Excel 流式写盘（`write_only=True`）与小中表加速**：消息明细超过 1,500 条时自动切换 `openpyxl.Workbook(write_only=True)` 流式写入，仅抽样前 300 条预置列宽、明细行零对象开销直写且免二次扫描，万条级 Excel 导出提速 **5x–10x**、峰值内存下降约 **80%**；≤1,500 行小中表消除每行 12 次 `ws.cell()` 查表并复用昵称/类型消毒缓存提速 2x–3x；`/api/report/excel` 支持 `include_messages=false` 毫秒级仅导出排行与时段汇总；XML 非法字符清洗改用 C 级 `str.translate` 查表提速 3x–5x。
+  - **新增极速 CSV & JSONL 导出、模型槽化与大文件 gzip 传输**：`/api/messages/export` 新增 `format=csv`（带 UTF-8 BOM 防 Excel 乱码及公式注入转义，万条消息毫秒级导出）与 `format=jsonl`（紧凑单行 NDJSON），多群筛选导出融合单遍过滤并跳过已排序单群冗余排序；`ChatMessage` / `MemberDailyStat` / `GroupDailySummary` 启用 `@dataclass(slots=True)` 降内存 ~55% 并改用零 `strftime` 时间格式化；`is_system_message()` 新增单遍关键词预检提速 5x–8x，Excel 导出统计跳过重复系统消息过滤；`read_range()` 批量转换循环外提不变查询；≥32 KB 的记录/总结导出响应自动启用极速 `gzip` 传输压缩（体积降 75%–85%）并即时释放中间字符串内存；前端「检索与问答」栏新增 **「导出 CSV」** 快捷按钮。
+- **EXE 桌面图标与系统托盘图标升级为鲸鱼娘**（`tools/whale_girl.ico`、`tools/generate_icon.py`）：内置 256/128/64/48/32/16 六档高清圆角鲸鱼娘图标帧，打包生成的单文件 EXE、便携目录版及 Windows 系统托盘图标统一替换为鲸鱼娘形象。

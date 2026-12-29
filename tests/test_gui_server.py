@@ -2489,6 +2489,115 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         tray.stop()
         self.assertTrue(tray._stopped.is_set())
 
+    def test_v111_fast_csv_and_jsonl_message_export_and_ui_hook(self):
+        import csv
+        import io
+        from core.models import ChatMessage
+
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "研发群", "member_count": 3}
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda _gid, gname, _s, _e, progress=None: [
+                ChatMessage(datetime(2026, 9, 17, 10, 0, 1), gname, "=恶意昵称", "=SUM(A1:A9)\x00", sender_id="u1"),
+                ChatMessage(datetime(2026, 9, 17, 10, 1, 2), gname, "李四", "普通消息,带逗号\"引号\"", sender_id="u2"),
+            ],
+            self_display_names=lambda _gid: [],
+        )
+        auth = {"X-Session-Token": self.token}
+
+        # 1. Fast CSV export emits UTF-8 BOM, valid RFC-4180 CSV, and formula-injection neutralization.
+        st_csv, hdr_csv, body_csv = self._raw_request(
+            "GET",
+            "/api/messages/export?group_id=g1@chatroom&start=2026-09-17T00:00&end=2026-09-17T23:59&format=csv",
+            headers=auth,
+        )
+        self.assertEqual(st_csv, 200)
+        self.assertIn("text/csv", hdr_csv.get("Content-Type", ""))
+        self.assertTrue(body_csv.startswith(b"\xef\xbb\xbf"))
+        parsed_rows = list(csv.reader(io.StringIO(body_csv.decode("utf-8-sig"))))
+        self.assertEqual(len(parsed_rows), 3)
+        self.assertEqual(parsed_rows[1][3], "'=恶意昵称")
+        self.assertEqual(parsed_rows[1][5], "'=SUM(A1:A9)")
+        self.assertEqual(parsed_rows[2][5], '普通消息,带逗号"引号"')
+
+        # 2. Compact JSONL export outputs one valid JSON record per line.
+        st_jl, hdr_jl, body_jl = self._raw_request(
+            "GET",
+            "/api/messages/export?group_id=g1@chatroom&start=2026-09-17T00:00&end=2026-09-17T23:59&format=jsonl",
+            headers=auth,
+        )
+        self.assertEqual(st_jl, 200)
+        self.assertIn("application/x-ndjson", hdr_jl.get("Content-Type", ""))
+        lines = [ln for ln in body_jl.decode("utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 2)
+        first_rec = json.loads(lines[0])
+        self.assertEqual(first_rec["group"], "研发群")
+        self.assertEqual(first_rec["sender"], "=恶意昵称")
+
+        # 3. Dashboard HTML & JS expose the CSV fast-export button cleanly.
+        _, _, html_b = self._raw_request("GET", "/")
+        self.assertIn('id="btnExportMsgsCsv"', html_b.decode("utf-8"))
+        _, _, js_b = self._raw_request("GET", "/app.js")
+        self.assertIn('exportFilteredMessages("csv")', js_b.decode("utf-8"))
+
+        # 4. Prebaked Whale Girl EXE/tray .ico contains all 6 standard Windows sizes and is used by write_ico().
+        import tempfile
+        from pathlib import Path
+        from tools.generate_icon import WHALE_GIRL_ICO, _load_ico_frames, write_ico
+
+        self.assertTrue(WHALE_GIRL_ICO.is_file())
+        prebaked = _load_ico_frames(WHALE_GIRL_ICO)
+        for sz in (256, 128, 64, 48, 32, 16):
+            self.assertIn(sz, prebaked)
+            self.assertTrue(prebaked[sz].startswith(b"\x89PNG\r\n\x1a\n"))
+        with tempfile.TemporaryDirectory() as tmp:
+            built_ico = Path(tmp) / "app.ico"
+            write_ico(built_ico, sizes=(256, 64, 32, 16))
+            rebuilt_frames = _load_ico_frames(built_ico)
+            self.assertEqual(set(rebuilt_frames.keys()), {256, 64, 32, 16})
+            self.assertEqual(rebuilt_frames[64], prebaked[64])
+
+        # 5. Large message export (>=32KB) uses fast gzip transfer when client advertises Accept-Encoding: gzip,
+        #    and ChatMessage uses __slots__ + zero-strftime formatting for low RAM / fast serialization.
+        import gzip
+        from core.models import GroupDailySummary, MemberDailyStat
+
+        self.assertTrue(hasattr(ChatMessage, "__slots__"))
+        self.assertTrue(hasattr(MemberDailyStat, "__slots__"))
+        self.assertTrue(hasattr(GroupDailySummary, "__slots__"))
+        sample_m = ChatMessage(datetime(2026, 9, 17, 8, 5, 9), "研发群", "张三", "hi")
+        self.assertEqual(sample_m.date_str, "2026-09-17")
+        self.assertEqual(sample_m.time_str, "08:05:09")
+
+        big_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, i % 60, i % 60), "研发群", f"成员{i % 5}", "这是一条用于验证大表极速压缩导出的测试消息内容 " * 4, sender_id=f"u{i % 5}")
+            for i in range(600)
+        ]
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda _gid, _gname, _s, _e, progress=None: list(big_msgs),
+            self_display_names=lambda _gid: [],
+        )
+        st_gz, hdr_gz, body_gz = self._raw_request(
+            "GET",
+            "/api/messages/export?group_id=g1@chatroom&start=2026-09-17T00:00&end=2026-09-17T23:59&format=csv",
+            headers={**auth, "Accept-Encoding": "gzip"},
+        )
+        self.assertEqual(st_gz, 200)
+        self.assertEqual(hdr_gz.get("Content-Encoding"), "gzip")
+        decompressed = gzip.decompress(body_gz)
+        self.assertLess(len(body_gz), len(decompressed) // 2)
+        self.assertTrue(decompressed.startswith(b"\xef\xbb\xbf"))
+
+        # 6. Frontend displays Prompt Caching hit counts when usage.cached_tokens > 0 and exposes concise template.
+        _, _, html_b2 = self._raw_request("GET", "/")
+        self.assertIn('value="concise"', html_b2.decode("utf-8"))
+        _, _, js_b2 = self._raw_request("GET", "/app.js")
+        js_t2 = js_b2.decode("utf-8")
+        self.assertIn("sessionCachedTokens", js_t2)
+        self.assertIn("缓存命中", js_t2)
+        self.assertIn('concise: "极简省流"', js_t2)
+
 
 if __name__ == "__main__":
     unittest.main()

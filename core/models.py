@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import List, Dict, Optional
 
 
-@dataclass
+@dataclass(slots=True)
 class ChatMessage:
     """单个聊天消息数据模型"""
     timestamp: datetime
@@ -16,11 +16,13 @@ class ChatMessage:
 
     @property
     def date_str(self) -> str:
-        return self.timestamp.strftime("%Y-%m-%d")
+        t = self.timestamp
+        return f"{t.year:04d}-{t.month:02d}-{t.day:02d}"
 
     @property
     def time_str(self) -> str:
-        return self.timestamp.strftime("%H:%M:%S")
+        t = self.timestamp
+        return f"{t.hour:02d}:{t.minute:02d}:{t.second:02d}"
 
     @property
     def hour(self) -> int:
@@ -38,7 +40,7 @@ class ChatMessage:
         return 0
 
 
-@dataclass
+@dataclass(slots=True)
 class MemberDailyStat:
     """单个群员一天的聊天统计数据"""
     nickname: str
@@ -57,7 +59,7 @@ class MemberDailyStat:
         return round(self.total_words / self.message_count, 1)
 
 
-@dataclass
+@dataclass(slots=True)
 class GroupDailySummary:
     """某一个群某一天的整体统计汇总"""
     group_name: str
