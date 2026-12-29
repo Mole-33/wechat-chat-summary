@@ -22,6 +22,7 @@ from vendor.wechat4_db import (
     STAMP_VERSION,
     WeChatDB,
     _MSG_DB_RE,
+    _md5_hex,
     _sqlite_ro_uri,
     _sqlite_text_factory,
     auto_detect_db_dir,
@@ -53,6 +54,79 @@ _IGNORED_SYSTEM_SESSIONS = frozenset({
 _PROCESS_CACHE_LOCK = threading.Lock()
 _PROCESS_CACHE_VALUE: Optional[bool] = None
 _PROCESS_CACHE_TS: float = 0.0
+
+
+class _ShardRWLock:
+    """Lightweight reader-writer lock protecting an immutable=1 decrypted shard against concurrent writes."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._readers = 0
+        self._writer = False
+        self._waiting_writers = 0
+
+    def acquire_read(self) -> None:
+        with self._cond:
+            while self._writer or self._waiting_writers > 0:
+                self._cond.wait()
+            self._readers += 1
+
+    def release_read(self) -> None:
+        with self._cond:
+            if self._readers > 0:
+                self._readers -= 1
+                if self._readers == 0:
+                    self._cond.notify_all()
+
+    def acquire_write(self) -> None:
+        with self._cond:
+            self._waiting_writers += 1
+            try:
+                while self._writer or self._readers > 0:
+                    self._cond.wait()
+                self._writer = True
+            finally:
+                self._waiting_writers -= 1
+
+    def downgrade_write_to_read(self) -> None:
+        """Atomically release exclusive write access while retaining a shared reader slot."""
+        with self._cond:
+            self._writer = False
+            self._readers += 1
+            self._cond.notify_all()
+
+    def release_write(self) -> None:
+        with self._cond:
+            self._writer = False
+            self._cond.notify_all()
+
+
+class _TrackedShardConnection(sqlite3.Connection):
+    """Read-only SQLite connection that releases its shard RWLock read slot upon close()."""
+
+    _shard_rwlock: Optional[_ShardRWLock] = None
+    _rwlock_released: bool = True
+
+    def attach_shard_rwlock(self, rwlock: _ShardRWLock) -> None:
+        self._shard_rwlock = rwlock
+        self._rwlock_released = False
+
+    def _release_shard_rwlock(self) -> None:
+        if not self._rwlock_released:
+            self._rwlock_released = True
+            rw = self._shard_rwlock
+            self._shard_rwlock = None
+            if rw is not None:
+                rw.release_read()
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            self._release_shard_rwlock()
+
+    def __del__(self) -> None:
+        self._release_shard_rwlock()
 
 
 @dataclass(frozen=True)
@@ -164,18 +238,22 @@ class EphemeralWeChatDB(WeChatDB):
             self._dirty_wal_pages: Dict[str, Set[int]] = {}
         if not hasattr(self, "_polled_shard_gen"):
             self._polled_shard_gen: Dict[Tuple[str, str], tuple] = {}
+        if not hasattr(self, "_stamp_cache"):
+            self._stamp_cache: Dict[str, Tuple[tuple, int]] = {}
+        if not hasattr(self, "_shard_tables_cache"):
+            self._shard_tables_cache: Dict[str, Tuple[tuple, frozenset]] = {}
         if not hasattr(self, "_shard_locks_guard"):
             self._shard_locks_guard = threading.Lock()
-            self._shard_locks: Dict[str, threading.Lock] = {}
+            self._shard_locks: Dict[str, _ShardRWLock] = {}
         if not hasattr(self, "_tls"):
             self._tls = threading.local()
 
-    def _shard_lock(self, rel: str) -> threading.Lock:
+    def _shard_rwlock(self, rel: str) -> _ShardRWLock:
         self._ensure_ephemeral_state()
         with self._shard_locks_guard:
             lock = self._shard_locks.get(rel)
-            if lock is None:
-                lock = threading.Lock()
+            if not isinstance(lock, _ShardRWLock):
+                lock = _ShardRWLock()
                 self._shard_locks[rel] = lock
             return lock
 
@@ -188,9 +266,13 @@ class EphemeralWeChatDB(WeChatDB):
     def _invalidate_cache(self, rel: Optional[str] = None) -> None:
         self._ensure_ephemeral_state()
         if rel:
-            with self._shard_lock(rel):
+            rw = self._shard_rwlock(rel)
+            rw.acquire_write()
+            try:
                 self._page_tags.pop(rel, None)
                 self._dirty_wal_pages.pop(rel, None)
+                self._stamp_cache.pop(rel, None)
+                self._shard_tables_cache.pop(rel, None)
                 for key in [k for k in self._polled_shard_gen if k[0] == rel]:
                     self._polled_shard_gen.pop(key, None)
                 dst = os.path.join(self.workdir, rel.replace(os.sep, "__"))
@@ -199,10 +281,14 @@ class EphemeralWeChatDB(WeChatDB):
                         os.remove(target)
                     except OSError:
                         pass
+            finally:
+                rw.release_write()
             return
         self._page_tags.clear()
         self._dirty_wal_pages.clear()
         self._polled_shard_gen.clear()
+        self._stamp_cache.clear()
+        self._shard_tables_cache.clear()
         super()._invalidate_cache()
 
     def _required_key_rels(self) -> List[str]:
@@ -349,18 +435,32 @@ class EphemeralWeChatDB(WeChatDB):
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         stamp_path = Path(dst + ".stamp")
         key = self._keys[rel]
+        rw = self._shard_rwlock(rel)
 
-        def open_ro() -> sqlite3.Connection:
-            conn = sqlite3.connect(_sqlite_ro_uri(dst), uri=True)
-            conn.row_factory = sqlite3.Row
-            conn.text_factory = _sqlite_text_factory
+        def open_ro_holding_read(gen_key: Optional[tuple] = None) -> sqlite3.Connection:
             try:
-                conn.execute("PRAGMA query_only = ON")
-                conn.execute("PRAGMA temp_store = MEMORY")
-                conn.execute("PRAGMA cache_size = -16384")
-            except sqlite3.Error:
-                pass
-            return conn
+                conn = sqlite3.connect(
+                    _sqlite_ro_uri(dst), uri=True, factory=_TrackedShardConnection,
+                )
+                conn.row_factory = sqlite3.Row
+                conn.text_factory = _sqlite_text_factory
+                try:
+                    conn.execute("PRAGMA query_only = ON")
+                    conn.execute("PRAGMA temp_store = MEMORY")
+                    conn.execute("PRAGMA cache_size = -16384")
+                except sqlite3.Error:
+                    pass
+                if (
+                    gen_key is not None
+                    and _MSG_DB_RE.match(rel.replace(os.sep, "/"))
+                    and (self._shard_tables_cache.get(rel) or (None,))[0] != gen_key
+                ):
+                    self._record_shard_tables(rel, conn, gen_key)
+                conn.attach_shard_rwlock(rw)
+                return conn
+            except Exception:
+                rw.release_read()
+                raise
 
         def write_stamp(gen: tuple, applied: int) -> None:
             stamp_info = _StampInfo(
@@ -373,13 +473,34 @@ class EphemeralWeChatDB(WeChatDB):
                 wal_salt=gen[4].hex(),
             )
             stamp_path.write_text(stamp_info.serialize(), encoding="ascii")
+            self._stamp_cache[rel] = (gen[:5], applied)
+            self._shard_tables_cache.pop(rel, None)
 
-        with self._shard_lock(rel):
-            # Read source generation INSIDE the shard lock so concurrent callers never race on stale metadata.
+        # Fast-path: shared read lock when in-memory nanosecond generation matches cached decrypted copy!
+        rw.acquire_read()
+        try:
+            cached_entry = self._stamp_cache.get(rel)
+            if cached_entry is not None and os.path.exists(dst):
+                current_fast = self._source_generation(rel)
+                if current_fast[:5] == cached_entry[0]:
+                    return open_ro_holding_read(current_fast[:5])
+        except OSError:
+            pass
+        rw.release_read()
+
+        # Exclusive write lock for decrypt / delta-sync / WAL merge, then atomically downgrade to read lock.
+        rw.acquire_write()
+        handed_off = False
+        try:
             current = self._source_generation(rel)
             # 路径 1 & 2：缓存完全一致（瞬时复用）或仅 WAL 同世代增长（毫秒级增量合并）。
             if os.path.exists(dst) and stamp_path.exists():
                 try:
+                    cached_entry = self._stamp_cache.get(rel)
+                    if cached_entry is not None and current[:5] == cached_entry[0]:
+                        rw.downgrade_write_to_read()
+                        handed_off = True
+                        return open_ro_holding_read(current[:5])
                     info = _StampInfo.parse(stamp_path.read_text(encoding="ascii"))
                     current_salt_hex = current[4].hex()
                     if (
@@ -389,8 +510,15 @@ class EphemeralWeChatDB(WeChatDB):
                         and info.src_size == current[1]
                         and info.wal_salt == current_salt_hex
                     ):
-                        if info.wal_mtime == current[6] and info.wal_size == current[3]:
-                            return open_ro()
+                        if (
+                            info.wal_mtime == current[6]
+                            and info.wal_size == current[3]
+                            and (cached_entry is None or cached_entry[0] == current[:5])
+                        ):
+                            self._stamp_cache[rel] = (current[:5], info.applied)
+                            rw.downgrade_write_to_read()
+                            handed_off = True
+                            return open_ro_holding_read(current[:5])
                         if current[3] >= info.wal_size and current[3] > self.WAL_HEADER_SZ:
                             snap_wal = f"{dst}.wal.{os.getpid()}.{threading.get_ident()}.tmp"
                             try:
@@ -402,13 +530,15 @@ class EphemeralWeChatDB(WeChatDB):
                                     )
                                     if self._check_merged(dst):
                                         write_stamp(wal_gen, applied)
-                                        return open_ro()
+                                        rw.downgrade_write_to_read()
+                                        handed_off = True
+                                        return open_ro_holding_read(wal_gen[:5])
                             finally:
                                 try:
                                     os.remove(snap_wal)
                                 except OSError:
                                     pass
-                except (OSError, sqlite3.Error) as exc:
+                except (OSError, sqlite3.Error, UnicodeDecodeError) as exc:
                     LOGGER.debug("读取或增量合并缓存失败（%s）：%s", rel, exc)
 
             # 路径 3 & 4：增量页同步（已有指纹）或单遍流式解密（首次打开），绝不做多 GB 冗余拷贝。
@@ -467,7 +597,9 @@ class EphemeralWeChatDB(WeChatDB):
 
                     if wal_merged_ok and self._check_merged(dst):
                         write_stamp(final_gen, applied)
-                        return open_ro()
+                        rw.downgrade_write_to_read()
+                        handed_off = True
+                        return open_ro_holding_read(final_gen[:5])
 
                     if attempt == 1:
                         if not wal_merged_ok:
@@ -496,8 +628,11 @@ class EphemeralWeChatDB(WeChatDB):
                         self._decrypt_file(src, dst, key)
                     if self._check_merged(dst):
                         LOGGER.warning("数据库 %s 的 WAL 快照并发竞争，已回退至主文件只读快照", rel)
-                        write_stamp(self._source_generation(rel), 0)
-                        return open_ro()
+                        fb_gen = self._source_generation(rel)
+                        write_stamp(fb_gen, 0)
+                        rw.downgrade_write_to_read()
+                        handed_off = True
+                        return open_ro_holding_read(fb_gen[:5])
                     last_error = RuntimeError(f"数据库校验失败: {rel}")
                 except OSError as exc:
                     last_error = exc
@@ -509,6 +644,9 @@ class EphemeralWeChatDB(WeChatDB):
                     except OSError:
                         pass
             raise last_error or RuntimeError(f"无法打开数据库: {rel}")
+        finally:
+            if not handed_off:
+                rw.release_write()
 
     def get_latest_messages_fast(self, user: str, limit: int = 50) -> List[dict]:
         """Read latest messages newest-shard-first, skipping older untouched shards.
@@ -685,11 +823,35 @@ class EphemeralWeChatDB(WeChatDB):
             for fut in futs:
                 fut.result()
 
+    def _shard_has_msg_table(self, rel: str, target_table: str) -> Optional[bool]:
+        """Return cached True/False if shard's current generation table index is known, else None."""
+        self._ensure_ephemeral_state()
+        entry = self._shard_tables_cache.get(rel)
+        if entry is None:
+            return None
+        try:
+            cur_gen = self._source_generation(rel)[:5]
+        except OSError:
+            return None
+        if entry[0] != cur_gen:
+            return None
+        return target_table in entry[1]
+
+    def _record_shard_tables(self, rel: str, conn: sqlite3.Connection, gen_key: tuple) -> None:
+        self._ensure_ephemeral_state()
+        try:
+            rows = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'"
+            ).fetchall()
+            self._shard_tables_cache[rel] = (gen_key, frozenset(str(r[0]) for r in rows))
+        except sqlite3.Error:
+            pass
+
     def get_messages_in_range(
         self, user: str, start_ts: int, end_ts: int,
         text_only: bool = False, max_rows: int = 250_001,
     ) -> List[dict]:
-        """Range query that skips sealed historical shards untouched for >24h before start_ts."""
+        """Range query skipping untouched historical shards & shards known not to hold Msg_<md5>."""
         start_ts, end_ts = int(start_ts), int(end_ts)
         if end_ts < start_ts:
             raise ValueError("end_ts must be greater than or equal to start_ts")
@@ -698,13 +860,20 @@ class EphemeralWeChatDB(WeChatDB):
                 user, start_ts, end_ts, text_only=text_only, max_rows=max_rows,
             )
         all_rels = self._message_dbs()
-        eligible_rels = [
+        mtime_rels = [
             rel for rel in all_rels
             if (mtime := self._shard_last_mtime(rel)) <= 0 or mtime >= (start_ts - 86400)
         ]
-        target_rels = eligible_rels if eligible_rels else all_rels
-        self._prewarm_shards_parallel(target_rels)
-        if not eligible_rels or len(eligible_rels) == len(all_rels):
+        candidate_rels = mtime_rels if mtime_rels else all_rels
+        target_table = "Msg_" + _md5_hex(str(user).encode("utf-8"))
+        eligible_rels = [
+            rel for rel in candidate_rels
+            if self._shard_has_msg_table(rel, target_table) is not False
+        ]
+        if not eligible_rels:
+            return []
+        self._prewarm_shards_parallel(eligible_rels)
+        if len(eligible_rels) == len(all_rels):
             return super().get_messages_in_range(
                 user, start_ts, end_ts, text_only=text_only, max_rows=max_rows,
             )
@@ -836,7 +1005,7 @@ class WeChat4Reader:
             if self.db is not None:
                 self.db._keys.clear()
                 self.db.master_key = None
-                for attr in ("_page_tags", "_dirty_wal_pages", "_polled_shard_gen"):
+                for attr in ("_page_tags", "_dirty_wal_pages", "_polled_shard_gen", "_stamp_cache", "_shard_tables_cache"):
                     mapping = getattr(self.db, attr, None)
                     if isinstance(mapping, dict):
                         mapping.clear()

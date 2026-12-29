@@ -1645,10 +1645,38 @@ class WeChatDB:
     def _find_bytes_multi(
         h, read, needles: List[bytes], *, fallback_non_private: bool = True,
     ) -> Dict[bytes, List[int]]:
-        """Scan process memory once and collect hit addresses for all needles."""
+        """Scan process memory in bounded 8 MiB streaming chunks with O(Heap) common-suffix fast path."""
         unique = list(dict.fromkeys(n for n in needles if n))
         if not unique:
             return {}
+
+        max_len = max(len(n) for n in unique)
+        overlap = max(0, max_len - 1)
+        chunk_sz = 8 * 1024 * 1024
+        # Fast-path for Pass 2: all needles are 16-byte (ptr_u64 + fixed_len_u64) sharing the same 8-byte suffix.
+        # Scanning once for the shared suffix + O(1) prefix lookup turns O(N_needles * Heap) into O(Heap).
+        shared_suffix = None
+        prefix_to_needle: Dict[bytes, bytes] = {}
+        if len(unique) >= 4 and all(len(n) == 16 for n in unique):
+            cand_suffix = unique[0][8:]
+            if all(n[8:] == cand_suffix for n in unique):
+                shared_suffix = cand_suffix
+                prefix_to_needle = {n[:8]: n for n in unique}
+
+        # Reuse one 8 MiB scratch buffer for ReadProcessMemory to avoid 256-512 MB per-region allocations.
+        scratch = bytearray(chunk_sz) if h else None
+
+        def _read_chunk(addr: int, size: int):
+            if scratch is not None and size <= chunk_sz:
+                br = ctypes.c_size_t(0)
+                cbuf = (ctypes.c_char * size).from_buffer(scratch)
+                if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), cbuf, size, ctypes.byref(br)) and br.value:
+                    return scratch, int(br.value)
+                return None, 0
+            data = read(addr, size)
+            if not data:
+                return None, 0
+            return data, len(data)
 
         def scan(private_only: bool) -> Dict[bytes, List[int]]:
             hits: Dict[bytes, List[int]] = {n: [] for n in unique}
@@ -1660,26 +1688,52 @@ class WeChatDB:
                 )
                 if r == 0 or mbi.RegionSize <= 0:
                     break
+                region_base = mbi.BaseAddress or 0
+                region_size = mbi.RegionSize
                 if (
                     mbi.State == 0x1000
                     and (not private_only or mbi.Type == 0x20000)  # MEM_PRIVATE
                     and (mbi.Protect & 0xFF) & 0xE6
                     and not (mbi.Protect & 0x100)
-                    and 0 < mbi.RegionSize < 0x10000000
+                    and 0 < region_size < 0x10000000
                 ):
-                    buf = read(mbi.BaseAddress or 0, mbi.RegionSize)
-                    if buf:
-                        base = mbi.BaseAddress or 0
-                        for needle in unique:
-                            pos = 0
-                            bucket = hits[needle]
+                    offset = 0
+                    while offset < region_size:
+                        to_read = min(chunk_sz, region_size - offset)
+                        buf, nread = _read_chunk(region_base + offset, to_read)
+                        if not buf or nread <= 0:
+                            offset += to_read
+                            continue
+                        chunk_base = region_base + offset
+                        # Avoid double-reporting hits that fall inside the overlap prefix already scanned.
+                        min_pos = overlap if offset > 0 else 0
+                        if shared_suffix is not None:
+                            pos = max(8, min_pos + 8)
                             while True:
-                                pos = buf.find(needle, pos)
+                                pos = buf.find(shared_suffix, pos, nread)
                                 if pos < 0:
                                     break
-                                bucket.append(base + pos)
+                                hit_pos = pos - 8
+                                if hit_pos >= min_pos:
+                                    matched = prefix_to_needle.get(bytes(buf[hit_pos:pos]))
+                                    if matched is not None:
+                                        hits[matched].append(chunk_base + hit_pos)
                                 pos += 1
-                addr = (mbi.BaseAddress or 0) + mbi.RegionSize
+                        else:
+                            for needle in unique:
+                                pos = min_pos
+                                bucket = hits[needle]
+                                while True:
+                                    pos = buf.find(needle, pos, nread)
+                                    if pos < 0:
+                                        break
+                                    bucket.append(chunk_base + pos)
+                                    pos += 1
+                        if offset + to_read >= region_size:
+                            break
+                        step = max(1, to_read - overlap)
+                        offset += step
+                addr = region_base + region_size
             return hits
 
         private_hits = scan(private_only=True)

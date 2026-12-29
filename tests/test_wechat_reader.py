@@ -1635,6 +1635,51 @@ class RangeQueryTests(unittest.TestCase):
             self.assertEqual(_protobuf_fields(b"\x0a\xff"), [])
             self.assertEqual(_protobuf_fields(b""), [])
 
+    def test_v112_wave16_shard_rwlock_tracked_conn_and_table_routing_cache(self):
+        import threading
+        from listeners.wechat4_reader import _ShardRWLock, _TrackedShardConnection
+
+        # 1. _ShardRWLock allows concurrent readers and blocks writers until all readers release.
+        rw = _ShardRWLock()
+        rw.acquire_read()
+        rw.acquire_read()
+        writer_entered = threading.Event()
+
+        def _writer():
+            rw.acquire_write()
+            writer_entered.set()
+            rw.release_write()
+
+        t = threading.Thread(target=_writer, daemon=True)
+        t.start()
+        self.assertFalse(writer_entered.wait(0.03))
+        rw.release_read()
+        self.assertFalse(writer_entered.wait(0.03))
+        rw.release_read()
+        self.assertTrue(writer_entered.wait(1.0))
+        t.join(timeout=1.0)
+
+        # 2. _TrackedShardConnection releases read lock on close() idempotently.
+        rw.acquire_read()
+        conn = sqlite3.connect(":memory:", factory=_TrackedShardConnection)
+        conn.attach_shard_rwlock(rw)
+        conn.close()
+        conn.close()  # idempotent second close must not underflow
+        rw.acquire_write()
+        rw.release_write()
+
+        # 3. EphemeralWeChatDB._shard_has_msg_table caches known Msg_* tables per generation.
+        db = EphemeralWeChatDB.__new__(EphemeralWeChatDB)
+        db._ensure_ephemeral_state()
+        gen = (100, 4096, 0, 0, b"")
+        db._source_generation = lambda _rel: (*gen, 1.0, 0.0)
+        db._shard_tables_cache["message/message_0.db"] = (gen, frozenset({"Msg_aaa"}))
+        self.assertTrue(db._shard_has_msg_table("message/message_0.db", "Msg_aaa"))
+        self.assertFalse(db._shard_has_msg_table("message/message_0.db", "Msg_bbb"))
+        # Generation change invalidates cached table routing automatically.
+        db._source_generation = lambda _rel: (101, 4096, 0, 0, b"")
+        self.assertIsNone(db._shard_has_msg_table("message/message_0.db", "Msg_aaa"))
+
 
 if __name__ == "__main__":
     unittest.main()
