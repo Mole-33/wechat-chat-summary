@@ -2186,21 +2186,21 @@ function renderSummaryResults(job) {
     card.dataset.cardIndex = String(cardIndex);
     card.innerHTML = `<header><div><h3>${isCombined ? "🐳 " : ""}${escapeHtml(s.group_name)}${modelBadge}${dedupBadge}${savingsBadge}${partialBadge}${tplBadge}${moodBadge}${kwBadge}</h3><p>${escapeHtml(s.start)} 至 ${escapeHtml(
       s.end
-    )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button type="button" class="btn btn-tonal btn-xs ask-about-summary" title="带上此总结作为上下文继续向群聊追问细节">🔍 追问</button><button type="button" class="btn btn-tonal btn-xs copy-wechat" title="无星号纯文本排版，适合直接粘贴发到微信群">复制微信纯文本</button><button type="button" class="btn btn-tonal btn-xs copy-anon-wechat" title="将真实昵称替换为成员A/B并遮蔽手机号/密钥后复制到剪贴板，适合对外安全分享">🛡 复制脱敏版</button><button type="button" class="btn btn-tonal btn-xs copy-poster" title="渲染 2x 高清长图海报并复制到剪贴板，可直接 Ctrl+V 发群">复制长图</button><button type="button" class="btn btn-secondary btn-xs save-poster" title="保存 2x 高清 PNG 长图海报">保存长图</button><button type="button" class="btn btn-secondary btn-xs push-webhook" title="推送此总结到已配置的企业微信 / 钉钉 / 飞书 Webhook">推送 Webhook</button><button type="button" class="btn btn-secondary btn-xs save-vault" title="归档为带 YAML 属性的 Obsidian Markdown 笔记">归档笔记库</button><button type="button" class="btn btn-secondary btn-xs copy-summary">复制 MD</button><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
+    )} · ${fmt(s.message_count)} 条${escapeHtml(chunkText)}${escapeHtml(usageText)}${escapeHtml(elapsedText)}</p></div><div class="summary-tools"><button type="button" class="btn btn-tonal btn-xs copy-wechat" title="无星号纯文本排版，适合直接粘贴发到微信群">复制微信纯文本</button><button type="button" class="btn btn-tonal btn-xs copy-poster" title="渲染高清长图海报并复制到剪贴板，可直接 Ctrl+V 发群">复制长图</button><button type="button" class="btn btn-tonal btn-xs ask-about-summary" title="带上此总结作为上下文继续向群聊追问细节">🔍 追问</button><button type="button" class="btn btn-secondary btn-xs push-webhook" title="推送此总结到已配置的企业微信 / 钉钉 / 飞书 Webhook">推送 Webhook</button><details class="export-dropdown"><summary class="btn btn-secondary btn-xs">导出 / 脱敏 ▾</summary><div class="export-menu"><button type="button" class="btn btn-tonal btn-xs copy-anon-wechat" title="将真实昵称替换为成员A/B并遮蔽手机号/密钥后复制到剪贴板，适合对外安全分享">🛡 复制脱敏版</button><button type="button" class="btn btn-secondary btn-xs copy-summary">复制 MD</button><button type="button" class="btn btn-secondary btn-xs save-poster" title="保存高清 PNG 长图海报">保存长图 PNG</button><button type="button" class="btn btn-secondary btn-xs save-vault" title="归档为带 YAML 属性的 Obsidian Markdown 笔记">归档笔记库</button><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
-    )}&group_id=${encodeURIComponent(gid)}&format=md">MD</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
+    )}&group_id=${encodeURIComponent(gid)}&format=md">下载 MD</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
-    )}&group_id=${encodeURIComponent(gid)}&format=md&anonymize=1" title="将真实群员昵称替换为成员A/B并遮蔽手机号/邮箱/密钥后下载 Markdown">🛡 脱敏MD</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
+    )}&group_id=${encodeURIComponent(gid)}&format=html">下载 HTML</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
-    )}&group_id=${encodeURIComponent(gid)}&format=html&anonymize=1" title="将真实群员昵称替换为成员A/B并遮蔽手机号/邮箱/密钥后下载 HTML">🛡 脱敏HTML</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
+    )}&group_id=${encodeURIComponent(gid)}&format=md&anonymize=1" title="将真实群员昵称替换为成员A/B并遮蔽手机号/邮箱/密钥后下载 Markdown">🛡 脱敏 MD</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
+      job.id
+    )}&group_id=${encodeURIComponent(gid)}&format=html&anonymize=1" title="将真实群员昵称替换为成员A/B并遮蔽手机号/邮箱/密钥后下载 HTML">🛡 脱敏 HTML</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
     )}&group_id=${encodeURIComponent(gid)}&format=obsidian" title="下载带 YAML Frontmatter 和任务复选框的 Obsidian Markdown">Obsidian</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
-    )}&group_id=${encodeURIComponent(gid)}&format=html">HTML</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
-      job.id
     )}&group_id=${encodeURIComponent(gid)}&format=wechat">纯文本</a><a class="btn btn-secondary btn-xs" href="/api/summary/download?id=${encodeURIComponent(
       job.id
-    )}&group_id=${encodeURIComponent(gid)}&format=json">JSON</a><button type="button" class="btn btn-secondary btn-xs toggle-summary-card" aria-expanded="true">收起</button></div></header><div class="summary-content"><h4>核心摘要</h4><p class="summary-hero">${escapeHtml(
+    )}&group_id=${encodeURIComponent(gid)}&format=json">JSON</a></div></details><button type="button" class="btn btn-secondary btn-xs toggle-summary-card" aria-expanded="true">收起</button></div></header><div class="summary-content"><h4>核心摘要</h4><p class="summary-hero">${escapeHtml(
       s.core_summary || "暂无"
     )}</p>${moodNoteHtml}${aboutMeBlock}<h4>主要话题</h4>${listHtml(
       s.topics,
@@ -2395,36 +2395,36 @@ function renderSummaryPosterCanvas(summary) {
   const themes = {
     deepseek: isLight
       ? {
-          bg: "#f4f7fe",
+          bg: "#eef5fc",
           card: "#ffffff",
-          line: "#dce5f8",
-          ink: "#151d30",
-          soft: "#3f4d6b",
-          muted: "#6b7999",
-          blue: "#4d6bfe",
-          headerA: "#4d6bfe",
-          headerB: "#2563eb",
+          line: "#d4e3f5",
+          ink: "#152238",
+          soft: "#334b6e",
+          muted: "#647a99",
+          blue: "#0b6fb8",
+          headerA: "#0b6fb8",
+          headerB: "#2596e0",
           headerInk: "#ffffff",
-          headerSub: "rgba(255,255,255,0.88)",
+          headerSub: "rgba(255,255,255,0.90)",
           font: '"Microsoft YaHei UI","PingFang SC","Segoe UI",sans-serif',
           radius: 18,
-          footer: "🐳 微信群聊 AI 总结助手 · 本地只读微信 4.x · 隐私零落盘",
+          footer: "🐳 鲸鱼娘 AI 群聊总结助手 · 本地只读微信 4.x · 隐私零落盘",
         }
       : {
-          bg: "#0b0f19",
-          card: "#141a2b",
-          line: "#273352",
-          ink: "#f1f5ff",
-          soft: "#c7d3ee",
-          muted: "#8998bd",
-          blue: "#6d89ff",
-          headerA: "#3756f5",
-          headerB: "#1e3a8a",
+          bg: "#0a1428",
+          card: "#0f1d38",
+          line: "#233d6b",
+          ink: "#e8f1ff",
+          soft: "#c5d8f4",
+          muted: "#9fb4d4",
+          blue: "#5fc8ff",
+          headerA: "#1462ba",
+          headerB: "#2896e4",
           headerInk: "#ffffff",
-          headerSub: "rgba(255,255,255,0.88)",
+          headerSub: "rgba(255,255,255,0.90)",
           font: '"Microsoft YaHei UI","PingFang SC","Segoe UI",sans-serif',
           radius: 18,
-          footer: "🐳 微信群聊 AI 总结助手 · 本地只读微信 4.x · 隐私零落盘",
+          footer: "🐳 鲸鱼娘 AI 群聊总结助手 · 本地只读微信 4.x · 隐私零落盘",
         },
     newspaper: {
       bg: "#f6f1e7",
@@ -4043,6 +4043,7 @@ function bind() {
   if ($("btnLiveAlertsOnly")) {
     $("btnLiveAlertsOnly").onclick = () => {
       state.liveAlertsOnly = !state.liveAlertsOnly;
+      state.livePageLimit = LIST_PAGE_SIZE;
       renderLiveFeed();
     };
   }
@@ -4077,6 +4078,9 @@ function bind() {
   if ($("btnClearWebhook")) $("btnClearWebhook").onclick = clearWebhook;
   document.addEventListener("click", (event) => {
     if (!$("groupSelect").contains(event.target)) toggleGroupDropdown(false);
+    document.querySelectorAll("details.export-dropdown[open]").forEach((menu) => {
+      if (!menu.contains(event.target)) menu.removeAttribute("open");
+    });
   });
   document.addEventListener("keydown", (event) => {
     if (event.key==="Escape" && !$("groupDropdown").classList.contains("hidden")) {

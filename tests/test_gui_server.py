@@ -2857,6 +2857,15 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         build_ps1 = (Path(__file__).resolve().parent.parent / "tools" / "build_portable.ps1").read_text(encoding="utf-8")
         self.assertIn('"--optimize", "2"', build_ps1)
 
+        # 11. Wave 17: de-cluttered .export-dropdown menu & diagnostics https_pool_reused_count telemetry.
+        _, _, js_b5 = self._raw_request("GET", "/app.js")
+        js_t5 = js_b5.decode("utf-8")
+        self.assertIn('details class="export-dropdown"', js_t5)
+        self.assertIn("导出 / 脱敏", js_t5)
+        _, _, diag_b = self._raw_request("GET", "/api/diagnostics", headers={"X-Session-Token": self.token})
+        diag_json = json.loads(diag_b.decode("utf-8"))
+        self.assertIn("https_pool_reused_count", diag_json)
+
 
 if __name__ == "__main__":
     unittest.main()

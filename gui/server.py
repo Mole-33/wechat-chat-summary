@@ -2956,6 +2956,12 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 with manager._lock:
                     groups_loaded = len(manager.groups)
                     live_buffered = len(manager.live_messages)
+                try:
+                    import core.ai_client as _ai_mod
+                    _pool = getattr(_ai_mod, "_SHARED_HTTPS_POOL", None)
+                    https_reused = int(getattr(_pool, "reused_count", 0) or 0)
+                except Exception:
+                    https_reused = 0
                 return self._json({
                     "app_name": APP_NAME,
                     "app_version": APP_VERSION,
@@ -2982,6 +2988,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     "summary_jobs_in_memory": jobs_count,
                     "chunk_checkpoint_entries": chunk_cache_count,
                     "dedup_cache_entries": dedup_count,
+                    "https_pool_reused_count": https_reused,
                     "storage": storage_info,
                 })
             if path == "/api/settings/export":
