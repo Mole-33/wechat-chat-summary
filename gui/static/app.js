@@ -18,6 +18,8 @@ const state = {
   liveAlertsOnly: false,
   statusInFlight: false,
   liveInFlight: false,
+  askInFlight: false,
+  startingSummary: false,
   initialized: false,
   currentJob: null,
   checkedTodos: {},
@@ -515,9 +517,32 @@ function updateBookmarkButtonState() {
   const btn = $("btnPresetBookmark");
   if (!btn) return;
   const stamp = latestBookmarkForSelected();
-  btn.title = stamp
-    ? `从上次总结截止时间（${stamp.replace("T", " ").slice(0, 16)}）继续增量总结`
-    : "完成任意一次总结后，可一键接续上次截止时间";
+  if (stamp) {
+    const clean = stamp.replace("T", " ");
+    const shortTs = clean.slice(0, 10) === todayDateStr() ? clean.slice(11, 16) : clean.slice(5, 16);
+    btn.textContent = `🔖 接上次 · ${shortTs}`;
+    btn.title = `从上次总结截止时间（${clean.slice(0, 16)}）继续增量总结`;
+    btn.style.opacity = "";
+  } else {
+    btn.textContent = "🔖 接上次总结";
+    btn.title = "完成任意一次总结后，可一键接续上次截止时间";
+    btn.style.opacity = "0.72";
+  }
+}
+
+function resetConnectedCaches() {
+  state.liveVisibleItems = [];
+  state.lastSearchResults = [];
+  state.lastSearchKeyword = "";
+  state.lastResources = [];
+  if ($("msgSearchResults")) {
+    $("msgSearchResults").innerHTML = "";
+    $("msgSearchResults").classList.add("hidden");
+  }
+  if ($("resourceResults")) {
+    $("resourceResults").innerHTML = "";
+    $("resourceResults").classList.add("hidden");
+  }
 }
 
 async function syncGroupsFromServer() {
@@ -633,13 +658,16 @@ async function refreshStatus() {
       state.groups = [];
       state.liveMessages = [];
       state.liveVersion = -1;
+      resetConnectedCaches();
       $("liveCount").textContent = "0";
       toggleGroupDropdown(false);
       renderGroups();
       renderLiveFeed();
     }
     const resumableJob = state.status.active_summary_job_id || state.status.latest_summary_job_id;
-    if (resumableJob && !state.jobId && resumableJob !== state.lastJobId) resumeActiveJob(resumableJob);
+    if (resumableJob && !state.jobId && !state.startingSummary && resumableJob !== state.lastJobId) {
+      resumeActiveJob(resumableJob);
+    }
     syncOnboardingGuide();
   } catch (_) {} finally {
     state.statusInFlight = false;
@@ -703,6 +731,7 @@ async function disconnectWechat() {
     state.groups = [];
     state.liveMessages = [];
     state.liveVersion = -1;
+    resetConnectedCaches();
     state.status = { ...state.status, connected: false, is_monitoring: false, account: {}, monitor_error: "" };
     $("liveCount").textContent = "0";
     toggleGroupDropdown(false);
@@ -736,11 +765,7 @@ function renderGroups(refreshSelects = true, showAll = false) {
     const cb = document.createElement("input");
     cb.type = "checkbox";
     cb.checked = state.selected.has(g.id);
-    cb.onchange = () => {
-      cb.checked ? state.selected.add(g.id) : state.selected.delete(g.id);
-      updateGroupCount();
-      updateGroupTemplateHint();
-    };
+    cb.dataset.gid = g.id;
     const name = document.createElement("span");
     name.textContent = g.is_private ? `[私聊] ${g.name}` : g.name;
     const right = document.createElement("small");
@@ -907,6 +932,7 @@ function renderLiveFeed() {
   const box = $("liveFeed");
   box.innerHTML = "";
   if (!filtered.length) {
+    state.liveVisibleItems = [];
     const emptyMsg = state.liveAlertsOnly
       ? "暂无命中监控关键词的实时消息"
       : q
@@ -1308,6 +1334,7 @@ async function loadStatsTrend(groupId, activeDay) {
       item.className = `trend-bar-btn${p.date === activeDay ? " is-active" : ""}`;
       item.dataset.date = p.date;
       item.dataset.tip = `${p.date} · ${fmt(cnt)} 条 / ${fmt(p.total_members)} 人`;
+      item.setAttribute("aria-label", item.dataset.tip);
       item.innerHTML = `<span class="trend-bar-track"><i style="height:${h}%"></i></span><small>${escapeHtml(
         p.date.slice(5)
       )}</small>`;
@@ -1673,6 +1700,7 @@ async function runSummary() {
   }
 
   const btn = $("btnRunSummary");
+  state.startingSummary = true;
   setSummaryRunningUI(true);
   btn.textContent = "正在启动…";
   $("jobProgress").classList.remove("hidden");
@@ -1707,11 +1735,13 @@ async function runSummary() {
       }),
     });
     state.jobId = data.job_id;
+    state.startingSummary = false;
     state.jobPollFailures = 0;
     startElapsedTicker();
     btn.textContent = "总结进行中";
     pollJob();
   } catch (e) {
+    state.startingSummary = false;
     setSummaryStatusBadge("failed", "启动失败");
     $("progressText").textContent = e.message;
     setSummaryRunningUI(false);
@@ -2067,6 +2097,37 @@ function renderSummaryResults(job) {
     box.appendChild(bar);
     const jumpBar = document.createElement("div");
     jumpBar.className = "summary-jump-bar";
+    if (entries.length >= 4) {
+      const filterInput = document.createElement("input");
+      filterInput.type = "search";
+      filterInput.className = "form-control summary-jump-filter";
+      filterInput.placeholder = "筛选群名或关键词…";
+      filterInput.setAttribute("aria-label", "筛选多群总结卡片");
+      const todoToggle = document.createElement("button");
+      todoToggle.type = "button";
+      todoToggle.className = "preset-chip";
+      todoToggle.dataset.onlyTodo = "false";
+      todoToggle.textContent = "📌 仅看有待办";
+      const applyCardFilter = () => {
+        const kw = filterInput.value.trim().toLowerCase();
+        const onlyTodo = todoToggle.dataset.onlyTodo === "true";
+        box.querySelectorAll(".summary-card").forEach((cardEl) => {
+          const hasTodo = !!cardEl.querySelector(".todo-item");
+          const matchText = !kw || (cardEl.textContent || "").toLowerCase().includes(kw);
+          const show = matchText && (!onlyTodo || hasTodo);
+          cardEl.classList.toggle("hidden", !show);
+        });
+      };
+      filterInput.oninput = debounce(applyCardFilter, 100);
+      todoToggle.onclick = () => {
+        const next = todoToggle.dataset.onlyTodo !== "true";
+        todoToggle.dataset.onlyTodo = String(next);
+        todoToggle.classList.toggle("preset-active", next);
+        applyCardFilter();
+      };
+      jumpBar.appendChild(filterInput);
+      jumpBar.appendChild(todoToggle);
+    }
     entries.forEach(([gid, item], idx) => {
       const s = item.summary || {};
       const pill = document.createElement("button");
@@ -2076,7 +2137,18 @@ function renderSummaryResults(job) {
       pill.textContent = label;
       pill.onclick = () => {
         const target = box.querySelector(`[data-card-index="${idx}"]`);
-        target?.scrollIntoView({ behavior: "smooth", block: "start" });
+        if (!target) return;
+        target.classList.remove("hidden");
+        const content = target.querySelector(".summary-content");
+        const btn = target.querySelector(".toggle-summary-card");
+        if (content && content.classList.contains("hidden")) {
+          content.classList.remove("hidden");
+          if (btn) {
+            btn.textContent = "收起";
+            btn.setAttribute("aria-expanded", "true");
+          }
+        }
+        target.scrollIntoView({ behavior: "smooth", block: "start" });
       };
       jumpBar.appendChild(pill);
     });
@@ -2664,20 +2736,28 @@ function renderSummaryPosterCanvas(summary) {
   return canvas;
 }
 
+function _downloadBlobFile(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.download = filename;
+  link.href = url;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+function _posterFilename(summary) {
+  const safeGroup = String(summary.group_name || "群聊").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 32);
+  const dayPart = String(summary.end || summary.start || "").slice(0, 10) || todayDateStr();
+  return `${safeGroup}_${dayPart}_总结海报.png`;
+}
+
 async function downloadSummaryPosterPng(summary) {
   let canvas = null;
   try {
     canvas = renderSummaryPosterCanvas(summary);
     const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
     if (!blob) throw new Error("无法生成 PNG 图片");
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    const safeGroup = String(summary.group_name || "群聊").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 32);
-    const dayPart = String(summary.end || summary.start || "").slice(0, 10) || todayDateStr();
-    link.download = `${safeGroup}_${dayPart}_总结海报.png`;
-    link.href = url;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    _downloadBlobFile(blob, _posterFilename(summary));
     toast("已保存高清总结海报长图", "success");
   } catch (err) {
     toast(err.message || "生成海报失败", "error");
@@ -2690,20 +2770,31 @@ async function downloadSummaryPosterPng(summary) {
 }
 
 async function copySummaryPosterPng(summary) {
+  let canvas = null;
+  let blob = null;
   try {
-    const canvas = renderSummaryPosterCanvas(summary);
+    canvas = renderSummaryPosterCanvas(summary);
+    blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    if (!blob) throw new Error("无法生成 PNG 图片");
     if (!navigator.clipboard || typeof ClipboardItem === "undefined") {
-      downloadSummaryPosterPng(summary);
+      _downloadBlobFile(blob, _posterFilename(summary));
       toast("当前浏览器不支持直接复制图片，已改为下载 PNG 长图", "success");
       return;
     }
-    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
-    if (!blob) throw new Error("无法生成 PNG 图片");
     await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
     toast("已复制高清总结长图，可在微信中直接 Ctrl+V 发送", "success");
   } catch (_) {
-    downloadSummaryPosterPng(summary);
-    toast("剪贴板写入图片受限，已改为自动下载 PNG 长图", "success");
+    if (blob) {
+      _downloadBlobFile(blob, _posterFilename(summary));
+      toast("剪贴板写入图片受限，已改为自动下载 PNG 长图", "success");
+    } else {
+      toast("生成海报失败", "error");
+    }
+  } finally {
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
   }
 }
 
@@ -2767,9 +2858,10 @@ function renderResourceResults(data) {
   const frag = document.createDocumentFragment();
   const limit = state.resourcePageLimit || LIST_PAGE_SIZE;
   const visible = list.slice(0, limit);
-  visible.forEach((item) => {
+  visible.forEach((item, idx) => {
     const el = document.createElement("div");
     el.className = "live-item resource-item";
+    el.dataset.resIdx = String(idx);
     const domainTag = item.domain ? `<span class="resource-domain">${escapeHtml(item.domain)}</span>` : "";
     const valHtml =
       item.type === "link"
@@ -2781,29 +2873,17 @@ function renderResourceResults(data) {
         : "";
     el.innerHTML = `<header><strong><span class="resource-type-pill">${escapeHtml(
       item.label || item.type
-    )}</span> ${escapeHtml(item.sender)} · ${escapeHtml(item.group)}</strong><span class="live-item-right">${domainTag}<button type="button" class="live-copy-btn">复制</button><time>${escapeHtml(
+    )}</span> ${escapeHtml(item.sender)} · ${escapeHtml(item.group)}</strong><span class="live-item-right">${domainTag}<button type="button" class="live-copy-btn" data-res-action="copy">复制</button><time>${escapeHtml(
       item.time
     )}</time></span></header>${titleLine}<p>${valHtml}</p>`;
-    el.querySelector(".live-copy-btn").onclick = async () => {
-      try {
-        const txt = item.title && item.title !== item.value ? `${item.title} ${item.value}` : item.value;
-        await copyText(txt);
-        toast("已复制该资源条目", "success");
-      } catch (err) {
-        toast(err.message || "复制失败", "error");
-      }
-    };
     frag.appendChild(el);
   });
   if (list.length > visible.length) {
     const moreBtn = document.createElement("button");
     moreBtn.type = "button";
     moreBtn.className = "btn btn-secondary btn-xs load-more-btn";
+    moreBtn.dataset.resAction = "more";
     moreBtn.textContent = `加载更多资源（已显示 ${visible.length} / ${list.length} 项）`;
-    moreBtn.onclick = () => {
-      state.resourcePageLimit = limit + LIST_PAGE_SIZE;
-      renderResourceResults(data);
-    };
     frag.appendChild(moreBtn);
   }
   box.appendChild(frag);
@@ -3172,6 +3252,7 @@ function seedFollowupAskFromSummary(summary) {
 }
 
 async function askGroupChat() {
+  if (state.askInFlight) return;
   const question = ($("askInput")?.value || "").trim();
   if (!question) return toast("请输入想问的问题", "error");
   const groups = selectedGroups();
@@ -3182,9 +3263,11 @@ async function askGroupChat() {
   const end = $("summaryEnd").value;
   if (!start || !end) return toast("请先选择时间范围", "error");
 
+  state.askInFlight = true;
   const btn = $("btnAskChat");
   btn.disabled = true;
   btn.textContent = "思考中…";
+  document.querySelectorAll(".ask-chip").forEach((c) => { c.disabled = true; });
   renderAskThread(question);
   const historyPayload = (state.askHistory || []).slice(-6).map((t) => ({
     question: t.question,
@@ -3228,8 +3311,10 @@ async function askGroupChat() {
     renderAskThread();
     toast(e.message, "error");
   } finally {
+    state.askInFlight = false;
     btn.disabled = false;
     btn.textContent = "向群聊提问";
+    document.querySelectorAll(".ask-chip").forEach((c) => { c.disabled = false; });
   }
 }
 
@@ -3263,42 +3348,23 @@ function renderSearchResultsPage() {
   const frag = document.createDocumentFragment();
   const limit = state.searchPageLimit || LIST_PAGE_SIZE;
   const visible = list.slice(0, limit);
-  visible.forEach((m) => {
+  visible.forEach((m, idx) => {
     const el = document.createElement("div");
     el.className = `live-item${m.is_self ? " is-self" : ""}`;
-    el.innerHTML = `<header><strong title="点击按此发言人筛选">${escapeHtml(m.sender)} · ${escapeHtml(
+    el.dataset.searchIdx = String(idx);
+    el.innerHTML = `<header><strong data-search-action="filter" title="点击按此发言人筛选">${escapeHtml(m.sender)} · ${escapeHtml(
       m.group
-    )}</strong><span class="live-item-right"><button type="button" class="live-copy-btn">复制</button><time>${escapeHtml(
+    )}</strong><span class="live-item-right"><button type="button" class="live-copy-btn" data-search-action="copy">复制</button><time>${escapeHtml(
       m.time
     )}</time></span></header><p>${highlightKeywordHtml(m.content, keyword)}</p>`;
-    const senderStrong = el.querySelector("strong");
-    if (senderStrong) {
-      senderStrong.onclick = () => {
-        if ($("msgSearchSender")) {
-          $("msgSearchSender").value = m.sender || "";
-          searchLocalMessages();
-        }
-      };
-    }
-    el.querySelector(".live-copy-btn").onclick = async () => {
-      try {
-        await copyText(`[${m.time}] ${m.sender} (${m.group}): ${m.content}`);
-        toast("已复制命中消息", "success");
-      } catch (err) {
-        toast(err.message || "复制失败", "error");
-      }
-    };
     frag.appendChild(el);
   });
   if (list.length > visible.length) {
     const moreBtn = document.createElement("button");
     moreBtn.type = "button";
     moreBtn.className = "btn btn-secondary btn-xs load-more-btn";
+    moreBtn.dataset.searchAction = "more";
     moreBtn.textContent = `加载更多命中消息（已显示 ${visible.length} / ${list.length} 条）`;
-    moreBtn.onclick = () => {
-      state.searchPageLimit = limit + LIST_PAGE_SIZE;
-      renderSearchResultsPage();
-    };
     frag.appendChild(moreBtn);
   }
   box.appendChild(frag);
@@ -3954,10 +4020,73 @@ function bind() {
   if ($("summaryHistorySelect")) $("summaryHistorySelect").onchange = (e) => viewSummaryHistoryJob(e.target.value);
   if ($("btnMsgSearch")) $("btnMsgSearch").onclick = searchLocalMessages;
   if ($("btnSearchTopicHistory")) $("btnSearchTopicHistory").onclick = searchOfflineTopicHistory;
+  if ($("groupPicker")) {
+    $("groupPicker").addEventListener("change", (ev) => {
+      const cb = ev.target;
+      if (cb && cb.type === "checkbox" && cb.dataset.gid) {
+        cb.checked ? state.selected.add(cb.dataset.gid) : state.selected.delete(cb.dataset.gid);
+        updateGroupCount();
+        updateGroupTemplateHint();
+        updateBookmarkButtonState();
+      }
+    });
+  }
+  if ($("msgSearchResults")) {
+    $("msgSearchResults").addEventListener("click", async (ev) => {
+      const act = ev.target.closest("[data-search-action]");
+      if (!act) return;
+      const action = act.dataset.searchAction;
+      if (action === "more") {
+        state.searchPageLimit = (state.searchPageLimit || LIST_PAGE_SIZE) + LIST_PAGE_SIZE;
+        renderSearchResultsPage();
+        return;
+      }
+      const itemEl = act.closest(".live-item");
+      const idx = itemEl ? Number(itemEl.dataset.searchIdx) : -1;
+      const m = Number.isInteger(idx) && idx >= 0 ? (state.lastSearchResults || [])[idx] : null;
+      if (!m) return;
+      if (action === "filter" && $("msgSearchSender")) {
+        $("msgSearchSender").value = m.sender || "";
+        searchLocalMessages();
+      } else if (action === "copy") {
+        try {
+          await copyText(`[${m.time}] ${m.sender} (${m.group}): ${m.content}`);
+          toast("已复制命中消息", "success");
+        } catch (err) {
+          toast(err.message || "复制失败", "error");
+        }
+      }
+    });
+  }
+  if ($("resourceResults")) {
+    $("resourceResults").addEventListener("click", async (ev) => {
+      const act = ev.target.closest("[data-res-action]");
+      if (!act) return;
+      const action = act.dataset.resAction;
+      if (action === "more") {
+        state.resourcePageLimit = (state.resourcePageLimit || LIST_PAGE_SIZE) + LIST_PAGE_SIZE;
+        renderResourceResults({ resources: state.lastResources || [], counts: {} });
+        return;
+      }
+      const itemEl = act.closest(".resource-item");
+      const idx = itemEl ? Number(itemEl.dataset.resIdx) : -1;
+      const item = Number.isInteger(idx) && idx >= 0 ? (state.lastResources || [])[idx] : null;
+      if (!item) return;
+      if (action === "copy") {
+        try {
+          const txt = item.title && item.title !== item.value ? `${item.title} ${item.value}` : item.value;
+          await copyText(txt);
+          toast("已复制该资源条目", "success");
+        } catch (err) {
+          toast(err.message || "复制失败", "error");
+        }
+      }
+    });
+  }
   ["msgSearchInput", "msgSearchSender"].forEach((id) => {
     if ($(id)) {
       $(id).addEventListener("keydown", (e) => {
-        if (e.key === "Enter") {
+        if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
           e.preventDefault();
           searchLocalMessages();
         }
@@ -3966,7 +4095,7 @@ function bind() {
   });
   if ($("topicHistoryInput")) {
     $("topicHistoryInput").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
+      if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
         searchOfflineTopicHistory();
       }
@@ -4027,7 +4156,7 @@ function bind() {
   if ($("btnResetAskHistory")) $("btnResetAskHistory").onclick = resetAskHistory;
   if ($("askInput")) {
     $("askInput").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
+      if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
         askGroupChat();
       }
@@ -4062,7 +4191,7 @@ function bind() {
   if ($("btnSaveWatchKeywords")) $("btnSaveWatchKeywords").onclick = saveWatchKeywords;
   if ($("watchKeywordsInput")) {
     $("watchKeywordsInput").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
+      if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
         saveWatchKeywords();
       }
@@ -4079,7 +4208,9 @@ function bind() {
   document.addEventListener("click", (event) => {
     if (!$("groupSelect").contains(event.target)) toggleGroupDropdown(false);
     document.querySelectorAll("details.export-dropdown[open]").forEach((menu) => {
-      if (!menu.contains(event.target)) menu.removeAttribute("open");
+      if (!menu.contains(event.target) || event.target.closest(".export-menu button, .export-menu a")) {
+        menu.removeAttribute("open");
+      }
     });
   });
   document.addEventListener("keydown", (event) => {
@@ -4088,11 +4219,21 @@ function bind() {
       $("groupToggle").focus();
       return;
     }
+    if (event.key === "Escape") {
+      const openMenus = document.querySelectorAll("details.export-dropdown[open]");
+      if (openMenus.length) {
+        const firstSummary = openMenus[0].querySelector("summary");
+        openMenus.forEach((m) => m.removeAttribute("open"));
+        firstSummary?.focus();
+        return;
+      }
+    }
     if (
       event.key === "/" &&
       !event.ctrlKey &&
       !event.metaKey &&
       !event.altKey &&
+      !document.activeElement?.isContentEditable &&
       !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName || "") &&
       !$("settingsDialog")?.open
     ) {

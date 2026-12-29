@@ -262,6 +262,29 @@ class TestMCPServer(unittest.TestCase):
         self.assertEqual(calls["n"], 1)
         self.assertIn("完成发布确认", r2["result"]["content"][0]["text"])
 
+    def test_v113_mcp_date_only_end_notifications_and_days_clamping(self):
+        mgr = self._make_manager()
+        # 1. Any JSON-RPC 2.0 notification without id returns None (no -32601 error).
+        self.assertIsNone(handle_mcp_request(mgr, {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {}}))
+
+        # 2. Date-only start/end ("2026-09-17" to "2026-09-17") expands end to 23:59:59 instead of failing.
+        r_day = handle_mcp_request(mgr, {
+            "jsonrpc": "2.0", "id": 310, "method": "tools/call",
+            "params": {
+                "name": "get_recent_messages",
+                "arguments": {"group_id": "g1@chatroom", "start": "2026-09-17", "end": "2026-09-17"},
+            },
+        })
+        self.assertFalse(r_day["result"].get("isError"))
+
+        # 3. get_period_stats clamps out-of-range days into [2, 90].
+        r_clamp = handle_mcp_request(mgr, {
+            "jsonrpc": "2.0", "id": 311, "method": "tools/call",
+            "params": {"name": "get_period_stats", "arguments": {"group_id": "g1@chatroom", "days": 999}},
+        })
+        payload_c = json.loads(r_clamp["result"]["content"][0]["text"])
+        self.assertEqual(payload_c["days"], 90)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1680,6 +1680,21 @@ class RangeQueryTests(unittest.TestCase):
         db._source_generation = lambda _rel: (101, 4096, 0, 0, b"")
         self.assertIsNone(db._shard_has_msg_table("message/message_0.db", "Msg_aaa"))
 
+        # 4. Wave 21: _message_projection(include_media_cols=False) skips bulky source/packed_info_data columns.
+        mconn = sqlite3.connect(":memory:")
+        mconn.execute(
+            "CREATE TABLE Msg_demo (local_id INT, local_type INT, real_sender_id INT, "
+            "create_time INT, message_content TEXT, source TEXT, packed_info_data BLOB, "
+            "compress_content BLOB, server_id INT, sort_seq INT)"
+        )
+        proj_lean = WeChatDB._message_projection(mconn, "Msg_demo", include_media_cols=False)
+        proj_full = WeChatDB._message_projection(mconn, "Msg_demo", include_media_cols=True)
+        mconn.close()
+        self.assertIn("NULL AS source", proj_lean)
+        self.assertIn("NULL AS packed_info_data", proj_lean)
+        self.assertIn('"source" AS source', proj_full)
+        self.assertIn('"packed_info_data" AS packed_info_data', proj_full)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -284,12 +284,25 @@ class EphemeralWeChatDB(WeChatDB):
             finally:
                 rw.release_write()
             return
-        self._page_tags.clear()
-        self._dirty_wal_pages.clear()
-        self._polled_shard_gen.clear()
-        self._stamp_cache.clear()
-        self._shard_tables_cache.clear()
-        super()._invalidate_cache()
+        # Acquire all known shard write locks in deterministic sorted order before wiping workdir cache.
+        with self._shard_locks_guard:
+            ordered_locks = [
+                self._shard_locks[k]
+                for k in sorted(self._shard_locks)
+                if isinstance(self._shard_locks[k], _ShardRWLock)
+            ]
+        for rw in ordered_locks:
+            rw.acquire_write()
+        try:
+            self._page_tags.clear()
+            self._dirty_wal_pages.clear()
+            self._polled_shard_gen.clear()
+            self._stamp_cache.clear()
+            self._shard_tables_cache.clear()
+            super()._invalidate_cache()
+        finally:
+            for rw in reversed(ordered_locks):
+                rw.release_write()
 
     def _required_key_rels(self) -> List[str]:
         """Return DBs actually needed by this app so key scanning can stop early."""
@@ -343,18 +356,12 @@ class EphemeralWeChatDB(WeChatDB):
         """Read lightweight (src_mtime_ns, src_size, wal_mtime_ns, wal_size, wal_salt, src_mtime, wal_mtime)."""
         src = self._db_path(rel)
         src_stat = os.stat(src)
-        wal = self._wal_path(rel)
-        if not wal:
-            return (
-                src_stat.st_mtime_ns, src_stat.st_size,
-                0, 0, b"", src_stat.st_mtime, 0.0,
-            )
+        wal = src + "-wal"
         try:
-            wal_stat = os.stat(wal)
             with open(wal, "rb") as handle:
+                wal_stat = os.fstat(handle.fileno())
                 salt = handle.read(24)[16:24]
         except OSError:
-            # A checkpoint can remove the WAL after _wal_path observed it.
             return (
                 src_stat.st_mtime_ns, src_stat.st_size,
                 0, 0, b"", src_stat.st_mtime, 0.0,
@@ -678,6 +685,7 @@ class EphemeralWeChatDB(WeChatDB):
                     if found:
                         shard_rows = self._shard_rows(
                             found, "", order_ext=self._MSG_ORDER_DESC, per_shard_limit=limit,
+                            include_media_cols=False,
                         )
                         rows.extend(shard_rows)
                         for r in shard_rows:
@@ -746,6 +754,7 @@ class EphemeralWeChatDB(WeChatDB):
                             self._shard_rows(
                                 tables, "WHERE sort_seq > ?", (clean[user],),
                                 order_ext=self._MSG_ORDER_ASC, strict=True,
+                                include_media_cols=False,
                             )
                         )
                     if gen_key:
@@ -769,7 +778,9 @@ class EphemeralWeChatDB(WeChatDB):
             self._polled_shard_gen[(rel, user)] = gen_key
         return result
 
-    def _prewarm_shards_parallel(self, rels: List[str]) -> None:
+    def _prewarm_shards_parallel(
+        self, rels: List[str], *, precomputed_gens: Optional[Dict[str, tuple]] = None,
+    ) -> None:
         """Decrypt or delta-sync multiple uncached/stale WeChat message shards in parallel across CPU cores."""
         self._ensure_ephemeral_state()
         if len(rels) < 2 or not getattr(self, "_keys", None):
@@ -779,14 +790,31 @@ class EphemeralWeChatDB(WeChatDB):
             if rel not in self._keys:
                 continue
             dst = os.path.join(self.workdir, rel.replace(os.sep, "__"))
-            stamp_file = dst + ".stamp"
-            if not (os.path.exists(dst) and os.path.exists(stamp_file)):
+            if not os.path.exists(dst):
                 to_warm.append(rel)
                 continue
-            # Also parallelize delta-sync when a cached shard's source DB or WAL has changed since stamp.
+            try:
+                cur = (
+                    precomputed_gens[rel]
+                    if precomputed_gens is not None and rel in precomputed_gens
+                    else self._source_generation(rel)
+                )
+            except OSError:
+                to_warm.append(rel)
+                continue
+            # Fast-path: check in-memory nanosecond _stamp_cache before touching disk .stamp.
+            cached_stamp = self._stamp_cache.get(rel)
+            if cached_stamp is not None:
+                if cur[:5] != cached_stamp[0]:
+                    to_warm.append(rel)
+                continue
+            stamp_file = dst + ".stamp"
+            if not os.path.exists(stamp_file):
+                to_warm.append(rel)
+                continue
+            # Cold fallback: parse disk .stamp including wal_salt check.
             try:
                 info = _StampInfo.parse(Path(stamp_file).read_text(encoding="ascii"))
-                cur = self._source_generation(rel)
                 if (
                     info is None
                     or info.version != STAMP_VERSION
@@ -794,6 +822,7 @@ class EphemeralWeChatDB(WeChatDB):
                     or info.src_size != cur[1]
                     or info.wal_mtime != cur[6]
                     or info.wal_size != cur[3]
+                    or info.wal_salt != cur[4].hex()
                 ):
                     to_warm.append(rel)
             except (OSError, UnicodeDecodeError):
@@ -823,16 +852,19 @@ class EphemeralWeChatDB(WeChatDB):
             for fut in futs:
                 fut.result()
 
-    def _shard_has_msg_table(self, rel: str, target_table: str) -> Optional[bool]:
+    def _shard_has_msg_table(
+        self, rel: str, target_table: str, *, cur_gen: Optional[tuple] = None,
+    ) -> Optional[bool]:
         """Return cached True/False if shard's current generation table index is known, else None."""
         self._ensure_ephemeral_state()
         entry = self._shard_tables_cache.get(rel)
         if entry is None:
             return None
-        try:
-            cur_gen = self._source_generation(rel)[:5]
-        except OSError:
-            return None
+        if cur_gen is None:
+            try:
+                cur_gen = self._source_generation(rel)[:5]
+            except OSError:
+                return None
         if entry[0] != cur_gen:
             return None
         return target_table in entry[1]
@@ -860,19 +892,29 @@ class EphemeralWeChatDB(WeChatDB):
                 user, start_ts, end_ts, text_only=text_only, max_rows=max_rows,
             )
         all_rels = self._message_dbs()
-        mtime_rels = [
-            rel for rel in all_rels
-            if (mtime := self._shard_last_mtime(rel)) <= 0 or mtime >= (start_ts - 86400)
-        ]
+        # Stat each shard ONCE per range query (reused for mtime filter, table routing & parallel prewarm).
+        gens: Dict[str, tuple] = {}
+        mtime_rels: List[str] = []
+        for rel in all_rels:
+            try:
+                g = self._source_generation(rel)
+                gens[rel] = g
+                mtime = max(float(g[5]), float(g[6]))
+            except OSError:
+                mtime = 0.0
+            if mtime <= 0 or mtime >= (start_ts - 86400):
+                mtime_rels.append(rel)
         candidate_rels = mtime_rels if mtime_rels else all_rels
         target_table = "Msg_" + _md5_hex(str(user).encode("utf-8"))
         eligible_rels = [
             rel for rel in candidate_rels
-            if self._shard_has_msg_table(rel, target_table) is not False
+            if self._shard_has_msg_table(
+                rel, target_table, cur_gen=(gens[rel][:5] if rel in gens else None),
+            ) is not False
         ]
         if not eligible_rels:
             return []
-        self._prewarm_shards_parallel(eligible_rels)
+        self._prewarm_shards_parallel(eligible_rels, precomputed_gens=gens)
         if len(eligible_rels) == len(all_rels):
             return super().get_messages_in_range(
                 user, start_ts, end_ts, text_only=text_only, max_rows=max_rows,
