@@ -522,12 +522,24 @@ class ReportGenerator:
             ])
             sanitize = _sanitize_excel_text
             append_row = ws3.append
+            nick_cache: dict[str, str] = {}
+            type_cache: dict[str, str] = {"text": "text", "quote": "quote", "link": "link", "file": "file"}
             for idx, msg in enumerate(messages, 1):
+                raw_nick = msg.sender_nickname
+                clean_nick = nick_cache.get(raw_nick)
+                if clean_nick is None:
+                    clean_nick = sanitize(raw_nick)
+                    nick_cache[raw_nick] = clean_nick
+                raw_type = msg.msg_type
+                clean_type = type_cache.get(raw_type)
+                if clean_type is None:
+                    clean_type = sanitize(raw_type)
+                    type_cache[raw_type] = clean_type
                 append_row([
                     idx,
                     msg.time_str,
-                    sanitize(msg.sender_nickname),
-                    sanitize(msg.msg_type),
+                    clean_nick,
+                    clean_type,
                     sanitize(msg.content),
                     msg.word_count,
                 ])

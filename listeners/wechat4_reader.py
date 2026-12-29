@@ -918,14 +918,19 @@ class WeChat4Reader:
         group_name: str,
         row: dict,
         members: Optional[Dict[str, str]] = None,
+        *,
+        db: Optional[EphemeralWeChatDB] = None,
+        is_private: Optional[bool] = None,
+        self_identity: Optional[Tuple[str, str]] = None,
     ) -> ChatMessage:
-        db = self._require_db()
+        if db is None:
+            db = self._require_db()
         if members is None:
             members = self._members(group_id)
         if row.get("is_self") or row.get("sender_id") in (2, "2", 3, "3"):
-            sender_id, self_nickname = self._self_identity(db)
+            sender_id, self_nickname = self_identity if self_identity is not None else self._self_identity(db)
             sender = members.get(sender_id) or self_nickname or "我"
-        elif group_id in getattr(self, "_private_chat_ids", ()):
+        elif (is_private if is_private is not None else (group_id in getattr(self, "_private_chat_ids", ()))) :
             # 1-on-1 private chat incoming message belongs to the peer contact.
             sender_id = str(row.get("sender_username") or group_id or "")
             sender = group_name or self._clean_name(db.get_nickname(sender_id)) or sender_id
@@ -996,13 +1001,29 @@ class WeChat4Reader:
             raise RuntimeError("所选范围超过 25 万条文字消息，请缩短时间范围")
         if progress:
             progress(70, f"已定位 {len(rows)} 条文字消息，正在解析群成员")
-        messages: List[ChatMessage] = []
         members = self._members_for_rows(group_id, rows)
+        is_private = group_id in getattr(self, "_private_chat_ids", ())
+        self_ident = self._self_identity(db)
         total = max(len(rows), 1)
-        for index, row in enumerate(rows, 1):
-            messages.append(self._convert(group_id, group_name, row, members))
-            if progress and (index == total or index % 1000 == 0):
-                progress(70 + round(index / total * 30), f"正在解析聊天记录 {index}/{len(rows)}")
+        convert = self._convert
+        if progress:
+            messages: List[ChatMessage] = []
+            append_msg = messages.append
+            for index, row in enumerate(rows, 1):
+                append_msg(convert(
+                    group_id, group_name, row, members,
+                    db=db, is_private=is_private, self_identity=self_ident,
+                ))
+                if index == total or index % 1000 == 0:
+                    progress(70 + round(index / total * 30), f"正在解析聊天记录 {index}/{len(rows)}")
+        else:
+            messages = [
+                convert(
+                    group_id, group_name, row, members,
+                    db=db, is_private=is_private, self_identity=self_ident,
+                )
+                for row in rows
+            ]
         rows.clear()
         return messages
 

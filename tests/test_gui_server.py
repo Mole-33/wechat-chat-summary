@@ -2557,6 +2557,38 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
             self.assertEqual(set(rebuilt_frames.keys()), {256, 64, 32, 16})
             self.assertEqual(rebuilt_frames[64], prebaked[64])
 
+        # 5. Large message export (>=32KB) uses fast gzip transfer when client advertises Accept-Encoding: gzip,
+        #    and ChatMessage uses __slots__ + zero-strftime formatting for low RAM / fast serialization.
+        import gzip
+        from core.models import GroupDailySummary, MemberDailyStat
+
+        self.assertTrue(hasattr(ChatMessage, "__slots__"))
+        self.assertTrue(hasattr(MemberDailyStat, "__slots__"))
+        self.assertTrue(hasattr(GroupDailySummary, "__slots__"))
+        sample_m = ChatMessage(datetime(2026, 9, 17, 8, 5, 9), "研发群", "张三", "hi")
+        self.assertEqual(sample_m.date_str, "2026-09-17")
+        self.assertEqual(sample_m.time_str, "08:05:09")
+
+        big_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, i % 60, i % 60), "研发群", f"成员{i % 5}", "这是一条用于验证大表极速压缩导出的测试消息内容 " * 4, sender_id=f"u{i % 5}")
+            for i in range(600)
+        ]
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda _gid, _gname, _s, _e, progress=None: list(big_msgs),
+            self_display_names=lambda _gid: [],
+        )
+        st_gz, hdr_gz, body_gz = self._raw_request(
+            "GET",
+            "/api/messages/export?group_id=g1@chatroom&start=2026-09-17T00:00&end=2026-09-17T23:59&format=csv",
+            headers={**auth, "Accept-Encoding": "gzip"},
+        )
+        self.assertEqual(st_gz, 200)
+        self.assertEqual(hdr_gz.get("Content-Encoding"), "gzip")
+        decompressed = gzip.decompress(body_gz)
+        self.assertLess(len(body_gz), len(decompressed) // 2)
+        self.assertTrue(decompressed.startswith(b"\xef\xbb\xbf"))
+
 
 if __name__ == "__main__":
     unittest.main()
