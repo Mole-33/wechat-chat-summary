@@ -58,6 +58,19 @@
       </div>
     </div>
 
+    <div id="onboardingBar" class="onboarding-bar glass-card hidden" role="region" aria-label="首次使用引导">
+      <div class="onboarding-steps">
+        <strong class="onboarding-title">快速上手</strong>
+        <span id="guideStepWechat" class="guide-chip">1. 连接微信账号</span>
+        <span id="guideStepGroups" class="guide-chip">2. 选择并保存群聊</span>
+        <span id="guideStepProvider" class="guide-chip">3. 配置 AI 平台与 Key</span>
+      </div>
+      <div class="onboarding-actions">
+        <button id="btnGuideOpenSettings" type="button" class="btn btn-tonal btn-xs">⚙️ 配置 AI Key</button>
+        <button id="btnGuideTestProvider" type="button" class="btn btn-secondary btn-xs">🔌 一键测试连接</button>
+      </div>
+    </div>
+
     <section id="setupSection" class="setup-grid">
       <article class="panel glass-card">
         <div class="panel-header">
@@ -228,6 +241,7 @@
               <span class="stage-step" data-stage="merging"><i>3</i>合并生成</span>
               <span class="stage-step" data-stage="exporting"><i>4</i>完成/推送</span>
             </div>
+            <div id="rateLimitNotice" class="rate-limit-pill hidden">⏳ 触发接口限流（429/503），正在自动退避降低并发…</div>
           </div>
           <div id="summaryResults" class="summary-results">
             <div class="empty-state whale-empty">
