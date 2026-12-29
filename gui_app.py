@@ -91,13 +91,13 @@ def cleanup_stale_temp_artifacts(
     removed_files = 0
     removed_dirs = 0
 
-    for folder in (data_dir, logs_dir):
+    for folder, suffix in ((data_dir, ".tmp"), (logs_dir, ".tmp"), (Path(data_dir) / "updates", ".part")):
         try:
             p = Path(folder)
             if not p.exists() or not p.is_dir():
                 continue
             for entry in p.iterdir():
-                if not entry.is_file() or entry.suffix.lower() != ".tmp":
+                if not entry.is_file() or entry.suffix.lower() != suffix:
                     continue
                 try:
                     if max_age_seconds <= 0 or entry.stat().st_mtime <= cutoff:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
@@ -17,6 +18,30 @@ from core.summarizer import (
 
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
+_MCP_SCRUB_PATTERNS = (
+    (re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b"), "[已脱敏密钥]"),
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-~+/=]{8,}"), r"\1[已脱敏令牌]"),
+    (re.compile(r"(?i)(/hook/)[A-Za-z0-9._\-]{8,}"), r"\1[已脱敏令牌]"),
+    (re.compile(r"(?i)([?&](?:token|key|sign|access_token|secret)=)[^&\s\"']+"), r"\1[已脱敏]"),
+    (re.compile(r"(https?://)([^:@\s/]+):([^@\s/]+)@"), r"\1\2:[已脱敏]@"),
+    (re.compile(r"(?i)[A-Za-z]:\\Users\\[^\\/\s\"']+"), "%USERPROFILE%"),
+    (re.compile(r"(?i)(?:/Users|/home)/[^/\s\"']+"), "~"),
+)
+
+
+def _scrub_mcp_error(exc: Any) -> str:
+    text = str(exc or "")
+    for pat, repl in _MCP_SCRUB_PATTERNS:
+        text = pat.sub(repl, text)
+    return text
+
+
+def _clamp_int_arg(value: Any, default: int, *, low: int, high: int) -> int:
+    try:
+        parsed = int(value) if value not in (None, "") else default
+    except (TypeError, ValueError):
+        parsed = default
+    return max(low, min(parsed, high))
 
 MCP_TOOLS: List[Dict[str, Any]] = [
     {
@@ -165,11 +190,14 @@ MCP_PROMPTS: List[Dict[str, Any]] = [
 ]
 
 
-def _parse_iso_or_default(value: Any, fallback: datetime) -> datetime:
+def _parse_iso_or_default(value: Any, fallback: datetime, *, field_name: str = "时间") -> datetime:
     raw = str(value or "").strip()
     if not raw:
         return fallback
-    parsed = datetime.fromisoformat(raw)
+    try:
+        parsed = datetime.fromisoformat(raw.replace("/", "-"))
+    except ValueError:
+        raise ValueError(f"参数 {field_name} 格式无效，请使用 ISO 格式（如 2026-09-17T09:00:00）") from None
     if parsed.tzinfo is not None:
         parsed = parsed.astimezone().replace(tzinfo=None)
     return parsed
@@ -234,7 +262,7 @@ def handle_mcp_request(
         data = _dispatch_tool(manager, tool_name, args, redact_pii=bool(redact_pii))
         return _rpc_result(req_id, _tool_text(data))
     except Exception as exc:
-        return _rpc_result(req_id, _tool_text(f"Error: {exc}", is_error=True))
+        return _rpc_result(req_id, _tool_text(f"Error: {_scrub_mcp_error(exc)}", is_error=True))
 
 
 def _handle_prompt_get(req_id: Any, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -336,10 +364,14 @@ def _dispatch_tool(
         if not gid:
             raise ValueError("缺少必填参数 group_id")
         group = manager._group(gid)
-        end = _parse_iso_or_default(args.get("end"), now)
-        start = _parse_iso_or_default(args.get("start"), end - timedelta(hours=24))
-        limit = max(1, min(int(args.get("limit") or 100), 300))
+        end = _parse_iso_or_default(args.get("end"), now, field_name="end")
+        start = _parse_iso_or_default(args.get("start"), end - timedelta(hours=24), field_name="start")
+        if end <= start:
+            raise ValueError("结束时间必须晚于开始时间")
+        limit = _clamp_int_arg(args.get("limit"), 100, low=1, high=300)
         with manager._db_lock:
+            if not getattr(manager.reader, "connected", False):
+                raise RuntimeError("请先在看板中连接微信账号")
             msgs = manager.reader.read_range(gid, group["name"], start, end)
         try:
             engine = getattr(manager, "engine", None)
@@ -372,9 +404,11 @@ def _dispatch_tool(
         keyword = str(args.get("keyword") or "").strip()
         sender = str(args.get("sender") or "").strip()
         group_ids = _resolve_group_ids(manager, args.get("group_ids"))
-        end = _parse_iso_or_default(args.get("end"), now)
-        start = _parse_iso_or_default(args.get("start"), end - timedelta(days=7))
-        limit = max(1, min(int(args.get("limit") or 50), 200))
+        end = _parse_iso_or_default(args.get("end"), now, field_name="end")
+        start = _parse_iso_or_default(args.get("start"), end - timedelta(days=7), field_name="start")
+        if end <= start:
+            raise ValueError("结束时间必须晚于开始时间")
+        limit = _clamp_int_arg(args.get("limit"), 50, low=1, high=200)
         try:
             res = manager.search_messages(group_ids, start, end, keyword, sender=sender, limit=limit)
         except TypeError:
@@ -418,11 +452,17 @@ def _dispatch_tool(
         group = manager._group(gid)
         provider_id = str(manager.settings.get("active_provider_id", "") or "").strip()
         client = manager._client(provider_id, require_model=True)
-        end = _parse_iso_or_default(args.get("end"), now)
-        start = _parse_iso_or_default(args.get("start"), datetime.combine(end.date(), datetime.min.time()))
+        end = _parse_iso_or_default(args.get("end"), now, field_name="end")
+        start = _parse_iso_or_default(args.get("start"), datetime.combine(end.date(), datetime.min.time()), field_name="start")
+        if end <= start:
+            raise ValueError("结束时间必须晚于开始时间")
         tpl = str(args.get("template_id") or manager.settings.get("summary_template", "general") or "general")
         with manager._db_lock:
+            if not getattr(manager.reader, "connected", False):
+                raise RuntimeError("请先在看板中连接微信账号")
             msgs = manager.reader.read_range(gid, group["name"], start, end)
+            self_names_fn = getattr(manager, "_self_names_for_group", None)
+            self_names = self_names_fn(gid) if callable(self_names_fn) else []
         try:
             engine = getattr(manager, "engine", None)
             if engine is not None:
@@ -432,6 +472,9 @@ def _dispatch_tool(
                 msgs = noise_filter(msgs)
             custom_tpls_fn = getattr(manager, "_custom_templates", None)
             custom_tpls = custom_tpls_fn() if callable(custom_tpls_fn) else None
+            ensure_state = getattr(manager, "_ensure_summary_job_state", None)
+            if callable(ensure_state):
+                ensure_state()
             result = summarize_messages(
                 client,
                 group["name"],
@@ -440,8 +483,10 @@ def _dispatch_tool(
                 msgs,
                 template_id=tpl,
                 redact_pii=redact_pii,
-                self_names=manager._self_names_for_group(gid),
+                self_names=self_names,
                 custom_templates=custom_tpls,
+                chunk_cache=getattr(manager, "_chunk_checkpoint_cache", None),
+                chunk_cache_lock=getattr(manager, "_chunk_checkpoint_lock", None),
             )
             if bool(args.get("anonymize", False)):
                 result = anonymize_summary(result)
@@ -452,7 +497,7 @@ def _dispatch_tool(
     if tool_name == "search_topic_history":
         q = str(args.get("query") or "").strip()
         gid = str(args.get("group_id") or "").strip()
-        limit = max(1, min(int(args.get("limit") or 30), 100))
+        limit = _clamp_int_arg(args.get("limit"), 30, low=1, high=100)
         storage = getattr(manager, "storage", None)
         rows = (
             storage.search_topic_history(q, group_id=gid, limit=limit)
@@ -463,10 +508,12 @@ def _dispatch_tool(
 
     if tool_name == "extract_resources":
         group_ids = _resolve_group_ids(manager, args.get("group_ids"))
-        end = _parse_iso_or_default(args.get("end"), now)
-        start = _parse_iso_or_default(args.get("start"), end - timedelta(days=7))
+        end = _parse_iso_or_default(args.get("end"), now, field_name="end")
+        start = _parse_iso_or_default(args.get("start"), end - timedelta(days=7), field_name="start")
+        if end <= start:
+            raise ValueError("结束时间必须晚于开始时间")
         rtype = str(args.get("resource_type") or "all").strip().lower()
-        limit = max(1, min(int(args.get("limit") or 100), 300))
+        limit = _clamp_int_arg(args.get("limit"), 100, low=1, high=300)
         extractor = getattr(manager, "extract_resources", None)
         if callable(extractor):
             return extractor(group_ids, start, end, resource_type=rtype, limit=limit, redact_pii=redact_pii)

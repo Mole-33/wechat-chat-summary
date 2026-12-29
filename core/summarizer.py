@@ -49,6 +49,9 @@ _RICH_FORWARD_RE = re.compile(r"^\[转发聊天记录\]\s+(.+)$")
 _RICH_LINK_RE = re.compile(r"^\[链接\]\s+(.+?)\s+\((https?://[^)\s]+)\)$", re.I)
 _ASK_TOKEN_RE = re.compile(r"[A-Za-z0-9_.\-]{2,}|[\u4e00-\u9fff]{2,}")
 _QUOTE_BLOCK_RE = re.compile(r"\[引用\s+([^:\]\n]{1,40}):\s*([^\]]+)\]")
+_MEDIA_PLACEHOLDER_ONLY_RE = re.compile(
+    r"^\[(?:图片|动画表情|表情|语音|视频|位置|红包|转账|通话)(?:\s*[^\]]{0,16})?\]$"
+)
 _LOW_SIGNAL_ACK_RE = re.compile(
     r"^(?:"
     r"[+＋]1|收到|好的|好|好滴|好哒|好嘞|ok|okay|copy|roger|noted|"
@@ -390,8 +393,17 @@ def _normalize_ack_key(text: str) -> str:
     return core
 
 
+def _normalize_media_placeholder_key(text: str) -> str:
+    """Return canonical media-only placeholder tag (e.g. '[动画表情]') if the message has no other text."""
+    stripped = (text or "").strip()
+    if not stripped or len(stripped) > 24 or not _MEDIA_PLACEHOLDER_ONLY_RE.match(stripped):
+        return ""
+    head = stripped[1:-1].split()[0]
+    return f"[{head}]"
+
+
 def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[ChatMessage, int]]:
-    """Collapse back-to-back short duplicates (same sender <=120s) and cross-sender ack pile-ups (<=600s)."""
+    """Collapse back-to-back short duplicates, cross-sender ack pile-ups, and pure media-placeholder bursts."""
     same_sender_collapsed: List[Tuple[ChatMessage, int]] = []
     for message in messages:
         clean = _MULTI_NEWLINE_RE.sub("\n\n", (message.content or "").replace("\x00", "").strip())
@@ -415,7 +427,8 @@ def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[Ch
                 continue
         same_sender_collapsed.append((message, 1))
 
-    # Second pass: fold cross-sender pile-ups of identical low-signal acks ("+1", "收到", "好的", etc.).
+    # Second pass: fold cross-sender pile-ups of identical low-signal acks ("+1", "收到", "好的", etc.)
+    # and pure media-placeholder bursts (consecutive [图片]/[动画表情]/[语音] with no accompanying text).
     result: List[Tuple[ChatMessage, int]] = []
     idx = 0
     total = len(same_sender_collapsed)
@@ -423,7 +436,9 @@ def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[Ch
         msg, cnt = same_sender_collapsed[idx]
         clean = _MULTI_NEWLINE_RE.sub("\n\n", (msg.content or "").replace("\x00", "").strip())
         ack_key = _normalize_ack_key(clean)
-        if not ack_key:
+        media_key = "" if ack_key else _normalize_media_placeholder_key(clean)
+        group_key = ack_key or media_key
+        if not group_key:
             result.append((msg, cnt))
             idx += 1
             continue
@@ -436,7 +451,8 @@ def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[Ch
             next_clean = _MULTI_NEWLINE_RE.sub(
                 "\n\n", (next_msg.content or "").replace("\x00", "").strip()
             )
-            if _normalize_ack_key(next_clean) != ack_key:
+            next_key = _normalize_ack_key(next_clean) if ack_key else _normalize_media_placeholder_key(next_clean)
+            if next_key != group_key:
                 break
             try:
                 gap = abs((next_msg.timestamp - last_ts).total_seconds())
@@ -450,7 +466,7 @@ def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[Ch
             total_hits += next_cnt
             last_ts = next_msg.timestamp
             run_end += 1
-        if run_end - idx >= 2 and len(senders) >= 2:
+        if ack_key and run_end - idx >= 2 and len(senders) >= 2:
             head_names = "、".join(senders[:2])
             group_sender = f"{head_names} 等 {len(senders)} 人"
             display_ack = re.sub(r"[!！。.~～、，,\s]+$", "", clean) or clean
@@ -464,8 +480,24 @@ def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[Ch
                 msg_type=msg.msg_type,
             )
             result.append((folded_msg, 1))
+        elif media_key and total_hits >= 3:
+            if len(senders) >= 2:
+                group_sender = f"{'、'.join(senders[:2])} 等 {len(senders)} 人"
+            else:
+                group_sender = senders[0]
+            folded_msg = ChatMessage(
+                timestamp=msg.timestamp,
+                group_name=msg.group_name,
+                sender_nickname=group_sender,
+                content=f"{media_key}×{total_hits}",
+                id=msg.id,
+                sender_id=msg.sender_id,
+                msg_type=msg.msg_type,
+            )
+            result.append((folded_msg, 1))
         else:
-            result.append((msg, cnt))
+            for j in range(idx, run_end):
+                result.append(same_sender_collapsed[j])
         idx = run_end
     return result
 
@@ -517,6 +549,8 @@ def chunk_messages(
     current_tokens = 0
     current_day = ""
     chunk_seen_quotes: set = set()
+    recent_tail_lines: List[str] = []
+    overlap_budget = min(220, safe_limit // 6) if safe_limit >= 600 else 0
     prepared = (
         _collapse_consecutive_spam(messages)
         if deduplicate_spam
@@ -544,6 +578,18 @@ def chunk_messages(
                 chunks.append("\n".join(current))
                 current, current_tokens = [], 0
                 chunk_seen_quotes.clear()
+                # Carry up to 2 short trailing lines from the previous chunk as continuity context
+                # (within overlap_budget) to reduce cross-chunk speaker/topic fragmentation.
+                if overlap_budget > 0 and recent_tail_lines:
+                    ctx_lines = [
+                        (ln[:48] + "…") if len(ln) > 48 else ln
+                        for ln in recent_tail_lines[-2:]
+                    ]
+                    ctx_block = "[前段衔接上下文，仅承接指代勿重复总结]\n" + "\n".join(ctx_lines) + "\n[本段正文开始]"
+                    ctx_cost = estimate_tokens(ctx_block) + 2
+                    if ctx_cost <= overlap_budget and ctx_cost + cost + 14 <= safe_limit:
+                        current.append(ctx_block)
+                        current_tokens += ctx_cost
                 # Re-emit date banner at the top of the new chunk so every chunk is self-contained.
                 day_header = f"--- {msg_day} ---"
                 header_cost = estimate_tokens(day_header) + 2
@@ -553,6 +599,9 @@ def chunk_messages(
                 current_day = msg_day
             current.append(line)
             current_tokens += cost
+            recent_tail_lines.append(line)
+            if len(recent_tail_lines) > 2:
+                recent_tail_lines.pop(0)
     if current:
         chunks.append("\n".join(current))
     return chunks
@@ -1512,6 +1561,7 @@ def summarize_messages(
     custom_templates: Optional[Iterable[Dict[str, Any]]] = None,
     chunk_cache: Optional[Dict[str, Dict]] = None,
     chunk_cache_lock: Optional[threading.Lock] = None,
+    bypass_chunk_cache_read: bool = False,
     tolerate_partial_failures: bool = True,
 ) -> Dict:
     non_empty = [m for m in (messages or []) if (m.content or "").replace("\x00", "").strip()]
@@ -1603,22 +1653,25 @@ def summarize_messages(
         chunk_key = ""
         if chunk_cache is not None:
             chunk_key = hashlib.sha256(
-                f"{resolved_template_id}\0{custom_prompt}\0{model_name}\0{clean_keyword}\0{clean_self_key}\0{chunk}".encode(
-                    "utf-8", errors="replace"
-                )
+                (
+                    f"{group_name}\0{resolved_template_id}\0{custom_prompt}\0{model_name}\0"
+                    f"{clean_keyword}\0{clean_self_key}\0{int(bool(redact_pii))}\0{index}/{total_chunks}\0{chunk}"
+                ).encode("utf-8", errors="replace")
             ).hexdigest()
-            with cache_lock:
-                cached = chunk_cache.get(chunk_key)
-            if isinstance(cached, dict):
-                with progress_lock:
-                    reused_chunks += 1
-                    completed_calls += 1
-                    emit_progress(
-                        completed_calls,
-                        total_calls,
-                        f"已断点复用第 {index}/{total_chunks} 段（免重复计费）",
-                    )
-                return index - 1, copy.deepcopy(cached)
+            if not bypass_chunk_cache_read:
+                with cache_lock:
+                    cached = chunk_cache.get(chunk_key)
+                if isinstance(cached, dict):
+                    with progress_lock:
+                        reused_chunks += 1
+                        completed_calls += 1
+                        remaining = max(0, total_chunks - completed_calls)
+                        emit_progress(
+                            completed_calls,
+                            total_calls,
+                            f"已断点复用第 {index}/{total_chunks} 段（剩余约 {remaining} 段，免重复计费）",
+                        )
+                    return index - 1, copy.deepcopy(cached)
         with progress_lock:
             emit_progress(completed_calls, total_calls, f"正在调用 AI 总结第 {index}/{total_chunks} 段")
         keyword_note = f"关键词聚焦：{clean_keyword}\n" if clean_keyword else ""
@@ -1644,7 +1697,13 @@ def summarize_messages(
                     chunk_cache.pop(oldest_key, None)
         with progress_lock:
             completed_calls += 1
-            emit_progress(completed_calls, total_calls, f"已完成第 {index}/{total_chunks} 段")
+            remaining = max(0, total_chunks - completed_calls)
+            emit_progress(
+                completed_calls,
+                total_calls,
+                f"已完成第 {index}/{total_chunks} 段"
+                + (f"（还剩 {remaining} 段）" if remaining > 0 else ""),
+            )
         return index - 1, parsed
 
     partial_failures: List[Dict[str, Any]] = []

@@ -2451,6 +2451,44 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         for mod in ("unittest", "pydoc", "doctest", "pdb", "xmlrpc", "pip", "setuptools", "test"):
             self.assertIn(f'"{mod}"', build_ps1)
 
+    def test_v110_onboarding_rate_limit_ui_restrained_css_and_tray_early_stop(self):
+        from core.tray import WindowsTrayIcon
+
+        # 1. Frontend UI includes first-run onboarding guide, 1-click test CTA, rate-limit notice,
+        #    overflow guards, and restrained zero-blur aura styling.
+        _, _, html_b = self._raw_request("GET", "/")
+        html_t = html_b.decode("utf-8")
+        for needle in (
+            'id="onboardingBar"',
+            'id="btnGuideOpenSettings"',
+            'id="btnGuideTestProvider"',
+            'id="rateLimitNotice"',
+        ):
+            self.assertIn(needle, html_t)
+
+        _, _, css_b = self._raw_request("GET", "/style.css")
+        css_t = css_b.decode("utf-8")
+        self.assertNotIn("filter:blur(135px)", css_t)
+        self.assertIn("overflow-wrap:anywhere", css_t)
+        self.assertIn(".onboarding-bar", css_t)
+        self.assertIn(".rate-limit-pill", css_t)
+
+        _, _, js_b = self._raw_request("GET", "/app.js")
+        js_t = js_b.decode("utf-8")
+        for needle in (
+            "syncOnboardingGuide",
+            "quickTestActiveProvider",
+            "syncRateLimitNotice",
+            "断点补全中",
+            "Array.isArray(data?.accounts)",
+        ):
+            self.assertIn(needle, js_t)
+
+        # 2. WindowsTrayIcon.stop() before window creation is safe and never raises or leaks.
+        tray = WindowsTrayIcon("test", on_open=lambda: None, on_exit=lambda: None)
+        tray.stop()
+        self.assertTrue(tray._stopped.is_set())
+
 
 if __name__ == "__main__":
     unittest.main()

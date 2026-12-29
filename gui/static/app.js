@@ -175,12 +175,24 @@ async function api(path, options = {}) {
     if (err && err.name === "AbortError") {
       throw new Error("请求超时，请检查网络或代理设置后重试");
     }
+    if (err instanceof TypeError) {
+      throw new Error("无法连接本地服务，请确认应用仍在运行后刷新页面");
+    }
     throw err;
   } finally {
     if (timer) clearTimeout(timer);
   }
   const type = response.headers.get("content-type") || "";
-  const data = type.includes("json") ? await response.json() : await response.text();
+  let data;
+  if (type.includes("json")) {
+    try {
+      data = await response.json();
+    } catch (_) {
+      data = { message: `接口返回格式异常 (${response.status})` };
+    }
+  } else {
+    data = await response.text();
+  }
   if (!response.ok) {
     const msg = (typeof data === "object" && data?.message) || `请求失败 (${response.status})`;
     if (response.status === 403 && !state.sessionExpired) {
@@ -253,10 +265,11 @@ async function loadAccounts() {
   if (btn) btn.disabled = true;
   try {
     const data = await api("/api/accounts");
+    const accounts = Array.isArray(data?.accounts) ? data.accounts : [];
     const select = $("accountSelect");
     select.innerHTML = "";
-    if (!data.accounts.length) select.add(new Option("未发现微信 4.x 数据目录", ""));
-    data.accounts.forEach((a) =>
+    if (!accounts.length) select.add(new Option("未发现微信 4.x 数据目录", ""));
+    accounts.forEach((a) =>
       select.add(new Option(`${a.wxid} · ${new Date(a.last_activity * 1000).toLocaleString()}`, a.account))
     );
     const saved = state.settings.selected_account;
@@ -264,10 +277,70 @@ async function loadAccounts() {
       select.value = saved;
     }
     syncConnectButtonState();
+    syncOnboardingGuide();
   } catch (e) {
     toast(e.message, "error");
   } finally {
     if (btn) btn.disabled = false;
+  }
+}
+
+function syncOnboardingGuide() {
+  const bar = $("onboardingBar");
+  if (!bar) return;
+  const connected = !!state.status.connected;
+  const hasGroups = state.selected.size > 0 || (state.settings.selected_groups || []).length > 0;
+  const activeId = $("summaryProvider")?.value || state.settings.active_provider_id || "";
+  const activeProfile =
+    state.providers.find((p) => p.id === activeId) ||
+    state.providers.find((p) => (p.api_key_saved || isLocalKeylessProvider(p)) && p.model);
+  const providerReady = !!(
+    activeProfile &&
+    (activeProfile.api_key_saved || isLocalKeylessProvider(activeProfile)) &&
+    activeProfile.model
+  );
+
+  const setChip = (id, done, next, labelDone, labelTodo) => {
+    const el = $(id);
+    if (!el) return;
+    el.classList.toggle("is-done", done);
+    el.classList.toggle("is-next", !done && next);
+    el.textContent = done ? `✓ ${labelDone}` : labelTodo;
+  };
+  setChip("guideStepWechat", connected, !connected, "已连接微信", "1. 连接微信账号");
+  setChip("guideStepGroups", hasGroups, connected && !hasGroups, "已选群聊", "2. 选择并保存群聊");
+  setChip("guideStepProvider", providerReady, connected && hasGroups && !providerReady, "AI 平台就绪", "3. 配置 AI 平台与 Key");
+
+  const testBtn = $("btnGuideTestProvider");
+  if (testBtn) testBtn.classList.toggle("hidden", !activeProfile);
+  bar.classList.toggle("hidden", connected && hasGroups && providerReady);
+}
+
+async function quickTestActiveProvider() {
+  const btn = $("btnGuideTestProvider");
+  const activeId = $("summaryProvider")?.value || state.settings.active_provider_id || state.providers[0]?.id || "";
+  if (!activeId) {
+    $("settingsDialog")?.showModal();
+    return toast("请先新建并保存一个 AI 平台配置", "error");
+  }
+  const original = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "测试连接中…";
+  }
+  try {
+    const res = await api("/api/providers/test", {
+      method: "POST",
+      body: JSON.stringify({ id: activeId }),
+    });
+    toast(res.message || "AI 平台连接测试成功", "success");
+  } catch (e) {
+    toast(e.message || "连接测试失败，请检查 Key 或代理设置", "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = original;
+    }
   }
 }
 
@@ -360,6 +433,7 @@ async function loadSettings() {
   }
   renderProviders();
   refreshGroupSelects();
+  syncOnboardingGuide();
 }
 
 function templateDisplayName(tplId) {
@@ -552,6 +626,7 @@ async function refreshStatus() {
     }
     const resumableJob = state.status.active_summary_job_id || state.status.latest_summary_job_id;
     if (resumableJob && !state.jobId && resumableJob !== state.lastJobId) resumeActiveJob(resumableJob);
+    syncOnboardingGuide();
   } catch (_) {}
 }
 
@@ -1585,6 +1660,7 @@ async function runSummary() {
   $("progressText").textContent = "正在创建总结任务";
   $("progressPercent").textContent = "0%";
   $("progressBar").style.width = "0%";
+  if ($("rateLimitNotice")) $("rateLimitNotice").classList.add("hidden");
   updateProgressStages("reading_db", "queued");
   setSummaryStatusBadge("queued", "准备中");
   $("summaryResults").innerHTML = '<div class="empty-state whale-empty"><p><strong>鲸鱼娘正在潜海提炼</strong> · 正在读取聊天记录并调用 AI 生成结构化总结…</p></div>';
@@ -1698,6 +1774,7 @@ async function viewSummaryHistoryJob(jobId) {
     $("progressPercent").textContent = `${job.progress || 0}%`;
     $("progressBar").style.width = `${job.progress || 0}%`;
     updateProgressStages(job.stage, job.status);
+    syncRateLimitNotice(job);
     const labels = {
       queued: "准备中",
       running: "总结中",
@@ -1717,6 +1794,22 @@ async function viewSummaryHistoryJob(jobId) {
   }
 }
 
+function syncRateLimitNotice(job) {
+  const pill = $("rateLimitNotice");
+  if (!pill) return;
+  const active = ["queued", "running"].includes(job?.status || "");
+  const hits = Number(job?.rate_limit_hits || 0);
+  const limited = !!job?.rate_limited;
+  if (active && (limited || hits > 0)) {
+    pill.textContent = limited
+      ? `⏳ 触发平台限流（429/503，已命中 ${hits} 次），正在自动退避降低并发…`
+      : `ℹ️ 本次任务已自动消化 ${hits} 次平台限流退避，正在平稳恢复并发`;
+    pill.classList.remove("hidden");
+  } else {
+    pill.classList.add("hidden");
+  }
+}
+
 async function pollJob() {
   const jobId = state.jobId;
   if (!jobId) return;
@@ -1731,6 +1824,7 @@ async function pollJob() {
     $("progressPercent").textContent = `${job.progress}%`;
     $("progressBar").style.width = `${job.progress}%`;
     updateProgressStages(job.stage, job.status);
+    syncRateLimitNotice(job);
     const labels = {
       queued: "准备中",
       running: "总结中",
@@ -2194,14 +2288,26 @@ function renderSummaryResults(job) {
     const textSpan = document.createElement("span");
     textSpan.textContent = `${groupName}：${msg}`;
     e.appendChild(textSpan);
+    const errActions = document.createElement("div");
+    errActions.className = "inline-controls compact";
     if (gid !== "_global" && job.id && job.start && job.end) {
       const retryBtn = document.createElement("button");
       retryBtn.type = "button";
       retryBtn.className = "btn btn-secondary btn-xs retry-failed-group";
       retryBtn.textContent = "🔄 仅重试此群";
       retryBtn.onclick = () => retrySummaryGroup(job.id, gid, retryBtn);
-      e.appendChild(retryBtn);
+      errActions.appendChild(retryBtn);
     }
+    const cfgBtn = document.createElement("button");
+    cfgBtn.type = "button";
+    cfgBtn.className = "btn btn-tonal btn-xs";
+    cfgBtn.textContent = "⚙️ 检查 AI 设置";
+    cfgBtn.onclick = () => {
+      $("settingsDialog")?.showModal();
+      loadDiagnosticsSummary();
+    };
+    errActions.appendChild(cfgBtn);
+    e.appendChild(errActions);
     box.appendChild(e);
   });
   if (!box.children.length) box.innerHTML = '<div class="empty-state">没有生成可用结果</div>';
@@ -2691,9 +2797,10 @@ async function copyResourcesMarkdown() {
 
 async function retrySummaryGroup(jobId, groupId, btn) {
   const original = btn ? btn.textContent : "";
+  const isPartialResume = !!(btn && btn.classList.contains("resume-partial-group"));
   if (btn) {
     btn.disabled = true;
-    btn.textContent = "正在重试…";
+    btn.textContent = isPartialResume ? "断点补全中…" : "正在重试…";
   }
   try {
     const res = await api("/api/summary/retry-group", {
@@ -2705,7 +2812,7 @@ async function retrySummaryGroup(jobId, groupId, btn) {
       loadSummaryHistory(jobId);
       loadSummaryBookmarks();
     }
-    toast("该群总结重试成功", "success");
+    toast(isPartialResume ? "断点补全成功（已复用已完成分段）" : "该群总结重试成功", "success");
   } catch (e) {
     toast(e.message, "error");
     if (btn) {
@@ -3863,6 +3970,19 @@ function bind() {
     $("settingsDialog").showModal();
     loadDiagnosticsSummary();
   };
+  if ($("btnGuideOpenSettings")) {
+    $("btnGuideOpenSettings").onclick = () => {
+      $("settingsDialog")?.showModal();
+      loadDiagnosticsSummary();
+      const activeId = $("summaryProvider")?.value || state.settings.active_provider_id || "";
+      if (activeId && $("providerProfile")) {
+        $("providerProfile").value = activeId;
+        loadProviderForm(activeId);
+      }
+      setTimeout(() => $("providerApiKey")?.focus(), 80);
+    };
+  }
+  if ($("btnGuideTestProvider")) $("btnGuideTestProvider").onclick = quickTestActiveProvider;
   if ($("btnCloseSettings")) $("btnCloseSettings").onclick = () => $("settingsDialog").close();
   if ($("settingsDialog")) {
     $("settingsDialog").addEventListener("click", (e) => {

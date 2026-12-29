@@ -305,7 +305,7 @@ class SettingsStore:
             settings_changed, secrets_changed = self._repair_provider_settings()
             if settings_changed:
                 self._save_settings()
-            if secrets_changed:
+            if secrets_changed and not self._secrets_load_failed:
                 self._save_secrets(force=True)
 
     def _backup_corrupted_secrets(self) -> None:

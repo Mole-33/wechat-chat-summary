@@ -688,8 +688,17 @@ class GUIStateManager:
         self.stop_monitoring()
         with self._lock:
             self._conn_generation = getattr(self, "_conn_generation", 0) + 1
+            monitor_thread = getattr(self, "_monitor_thread", None)
+        if (
+            monitor_thread is not None
+            and monitor_thread is not threading.current_thread()
+            and monitor_thread.is_alive()
+        ):
+            monitor_thread.join(timeout=1.5)
         with self._db_lock:
-            self.reader.close()
+            close_fn = getattr(getattr(self, "reader", None), "close", None)
+            if callable(close_fn):
+                close_fn()
         with self._lock:
             self.account_info = {}
             self.groups = {}
@@ -1931,6 +1940,21 @@ class GUIStateManager:
                     def progress(call_index, total_calls, text):
                         call_ratio = max(0.0, min(call_index / max(total_calls, 1), 1.0))
                         next_stage = "merging" if "合并" in str(text or "") else "summarizing"
+                        gate = getattr(client, "_concurrency_gate", None)
+                        rate_hits = 0
+                        in_cooldown = False
+                        if gate is not None and callable(getattr(gate, "snapshot", None)):
+                            snap = gate.snapshot()
+                            rate_hits = int(snap.get("rate_limit_hits") or 0)
+                            in_cooldown = bool(
+                                rate_hits > 0 and int(snap.get("current_limit") or 1) < int(snap.get("max_limit") or 1)
+                            )
+                        with self._summary_job_lock:
+                            job["completed_steps"] = int(call_index)
+                            job["total_steps"] = int(total_calls)
+                            if rate_hits > 0:
+                                job["rate_limit_hits"] = max(int(job.get("rate_limit_hits") or 0), rate_hits)
+                            job["rate_limited"] = in_cooldown
                         update_overall_progress(
                             group_id,
                             0.25 + call_ratio * 0.70,
@@ -1980,8 +2004,9 @@ class GUIStateManager:
                             redact_pii=effective_redact,
                             self_names=self_names,
                             custom_templates=custom_tpls,
-                            chunk_cache=None if force_refresh else self._chunk_checkpoint_cache,
+                            chunk_cache=self._chunk_checkpoint_cache,
                             chunk_cache_lock=self._chunk_checkpoint_lock,
+                            bypass_chunk_cache_read=bool(force_refresh),
                         )
                         fresh_entry = {
                             "summary": result,
@@ -3377,7 +3402,11 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     os.startfile(path_out)
                 except OSError:
                     pass
-                return self._json({"success": True, "path": str(path_out)})
+                return self._json({
+                    "success": True,
+                    "filename": path_out.name,
+                    "path": _scrub_sensitive_text(path_out),
+                })
             if path == "/api/report/open-folder":
                 REPORTS_DIR.mkdir(parents=True, exist_ok=True)
                 if not hasattr(os, "startfile"):

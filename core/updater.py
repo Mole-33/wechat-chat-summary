@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import socket
 import threading
 import urllib.error
@@ -60,8 +61,8 @@ def _canonical(payload: Dict) -> bytes:
 def _version_tuple(value: str):
     parts = []
     for item in str(value or "0").lstrip("vV").split("."):
-        digits = "".join(ch for ch in item if ch.isdigit())
-        parts.append(int(digits or 0))
+        match = re.match(r"(\d+)", item.strip())
+        parts.append(int(match.group(1)) if match else 0)
     while len(parts) > 1 and parts[-1] == 0:
         parts.pop()
     return tuple(parts) or (0,)
