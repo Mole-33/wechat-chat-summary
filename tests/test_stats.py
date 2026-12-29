@@ -1413,6 +1413,71 @@ class TestStatsAndPrivacy(unittest.TestCase):
             if saved_reporter is not None:
                 sys.modules["core.reporter"] = saved_reporter
 
+    def test_v110_media_placeholder_burst_folding_chunk_overlap_and_checkpoint_isolation(self):
+        import json
+
+        # 1. Pure media placeholder bursts ([动画表情]/[图片]) fold cleanly while keeping text-bearing messages intact.
+        media_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", "大家看看新设计稿", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 1), "研发群", "李四", "[动画表情]", sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 10, 2), "研发群", "王五", "[动画表情]", sender_id="u3"),
+            ChatMessage(datetime(2026, 9, 17, 10, 3), "研发群", "赵六", "[动画表情]", sender_id="u4"),
+            ChatMessage(datetime(2026, 9, 17, 10, 4), "研发群", "张三", "[图片] 附说明文字不应被折叠", sender_id="u1"),
+        ]
+        chunks = chunk_messages(media_msgs, limit=4000)
+        self.assertEqual(len(chunks), 1)
+        self.assertIn("[动画表情]×3", chunks[0])
+        self.assertIn("[图片] 附说明文字不应被折叠", chunks[0])
+
+        # 2. Multi-chunk splitting carries 2-line overlap context into subsequent chunks for speaker continuity.
+        long_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 9, i % 60), "研发群", f"成员{i % 3}", f"第 {i} 条推进详情 " * 35, sender_id=f"u{i % 3}")
+            for i in range(1, 14)
+        ]
+        multi = chunk_messages(long_msgs, limit=1200)
+        self.assertGreaterEqual(len(multi), 2)
+        self.assertIn("[前段衔接上下文，仅承接指代勿重复总结]", multi[1])
+        self.assertIn("[本段正文开始]", multi[1])
+
+        # 3. Chunk cache keys isolate redact_pii & group_name, and bypass_chunk_cache_read writes fresh checkpoints
+        #    even on force_refresh runs so subsequent retries reuse newly succeeded chunks.
+        cache = {}
+        calls = {"n": 0}
+
+        class CountingClient:
+            profile = {"model": "deepseek-chat"}
+
+            def chat(self, _s, _u):
+                calls["n"] += 1
+                return {"content": json.dumps({"core_summary": f"第 {calls['n']} 次", "topics": []}, ensure_ascii=False), "usage": {"total_tokens": 10}}
+
+        small_msgs = [ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", "联系 13812345678 确认上线", sender_id="u1")]
+        summarize_messages(
+            CountingClient(), "研发群", datetime(2026, 9, 17, 9, 0), datetime(2026, 9, 17, 12, 0), small_msgs,
+            chunk_cache=cache, redact_pii=False,
+        )
+        # Switching redact_pii=True MUST NOT reuse unredacted cache!
+        summarize_messages(
+            CountingClient(), "研发群", datetime(2026, 9, 17, 9, 0), datetime(2026, 9, 17, 12, 0), small_msgs,
+            chunk_cache=cache, redact_pii=True,
+        )
+        self.assertEqual(calls["n"], 2)
+        # bypass_chunk_cache_read=True re-runs LLM AND updates cache cleanly.
+        res_forced = summarize_messages(
+            CountingClient(), "研发群", datetime(2026, 9, 17, 9, 0), datetime(2026, 9, 17, 12, 0), small_msgs,
+            chunk_cache=cache, redact_pii=True, bypass_chunk_cache_read=True,
+        )
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(res_forced["core_summary"], "第 3 次")
+        # Next normal run reuses the freshly written checkpoint!
+        res_reused = summarize_messages(
+            CountingClient(), "研发群", datetime(2026, 9, 17, 9, 0), datetime(2026, 9, 17, 12, 0), small_msgs,
+            chunk_cache=cache, redact_pii=True, bypass_chunk_cache_read=False,
+        )
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(res_reused["core_summary"], "第 3 次")
+        self.assertEqual(res_reused.get("reused_chunks"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
