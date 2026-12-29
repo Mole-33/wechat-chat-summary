@@ -2298,18 +2298,30 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertTrue(_sanitize_excel_text("\n+1+1").startswith("'"))
 
         # 4. StorageManager.get_period_summary prefers latest real nickname over '未知成员'.
+        from core.models import GroupDailySummary, MemberDailyStat
+
         with tempfile.TemporaryDirectory() as tmp:
             sm = StorageManager(db_path=Path(tmp) / "stats.db")
-            with sm._write_transaction() as conn:
-                for day, nick in (("2026-09-15", "未知成员"), ("2026-09-16", "张三"), ("2026-09-17", "Alice")):
-                    conn.execute(
-                        "INSERT INTO daily_group_stats(group_id, group_name, date_str, total_messages, total_members, total_words, peak_hour, peak_hour_count) VALUES (?, ?, ?, 10, 1, 100, 10, 10)",
-                        ("g1", "研发群", day),
-                    )
-                    conn.execute(
-                        "INSERT INTO daily_member_stats(group_id, date_str, member_key, nickname, message_count, total_words, first_time, last_time) VALUES (?, ?, ?, ?, 10, 100, '10:00:00', '10:10:00')",
-                        ("g1", day, "u1", nick),
-                    )
+            for day, nick in (("2026-09-15", "未知成员"), ("2026-09-16", "张三"), ("2026-09-17", "Alice")):
+                sm.replace_daily_summary(
+                    "g1",
+                    GroupDailySummary(
+                        group_name="研发群",
+                        date_str=day,
+                        total_messages=10,
+                        total_members_spoke=1,
+                        total_words=100,
+                        peak_hour=10,
+                        peak_hour_count=10,
+                        member_stats=[
+                            MemberDailyStat(
+                                nickname=nick, member_key="u1", message_count=10,
+                                total_words=100, ratio=1.0, first_msg_time="10:00:00",
+                                last_msg_time="10:10:00", rank=1,
+                            )
+                        ],
+                    ),
+                )
             period, covered = sm.get_period_summary("g1", days=7)
             self.assertEqual(covered, 3)
             self.assertEqual(period.member_stats[0].nickname, "Alice")

@@ -1783,6 +1783,7 @@ class RangeQueryTests(unittest.TestCase):
             with open(dst_path, "wb") as f:
                 f.write(b"x")
             edb._keys = {rel: raw_key}
+            edb._db_files = [(rel, dst_path, 1)]
             edb._stamp_cache[rel] = ((1, 1, 0, 0, b""), 0)
             def _boom(_r):
                 raise KeyError("missing")
