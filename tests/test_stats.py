@@ -1498,6 +1498,135 @@ class TestStatsAndPrivacy(unittest.TestCase):
             ):
                 self.assertIn(expected_idx, indexes)
 
+    def test_v111_token_reduction_burst_merge_url_strip_prompt_cache_and_compact_merge(self):
+        import json
+        from core.summarizer import (
+            _compact_summary_for_llm,
+            _strip_url_tracking_for_llm,
+            ask_group_messages,
+            combine_group_summaries,
+            summarize_messages,
+        )
+
+        # 1. Rapid-fire same-sender bubbles (<=45s) merge with "；", while >45s stay separate;
+        #    zero-width chars are stripped and pure punctuation-only messages are dropped.
+        burst_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0, 0), "研发群", "张三", "今晚发版\u200b", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 0, 18), "研发群", "张三", "先跑全量回归", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 0, 35), "研发群", "张三", "再更新发版说明", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 0, 40), "研发群", "李四", "？？？...", sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 10, 2, 0), "研发群", "张三", "超过45秒的新话题", sender_id="u1"),
+        ]
+        chunks = chunk_messages(burst_msgs, limit=4000)
+        self.assertEqual(len(chunks), 1)
+        body = chunks[0]
+        self.assertIn("今晚发版；先跑全量回归；再更新发版说明", body)
+        self.assertNotIn("\u200b", body)
+        self.assertNotIn("？？？", body)
+        self.assertIn("[10:02:00] 张三: 超过45秒的新话题", body)
+
+        # 2. URL tracking params stripped for LLM prompt, while full URL is still harvested deterministically.
+        tracked_url = "https://mp.weixin.qq.com/s/abc123?utm_source=wechat&chksm=99887766&mpshare=1&id=42"
+        cleaned_url_line = _strip_url_tracking_for_llm(f"参考 {tracked_url}")
+        self.assertIn("id=42", cleaned_url_line)
+        self.assertNotIn("utm_source", cleaned_url_line)
+        self.assertNotIn("chksm", cleaned_url_line)
+        self.assertNotIn("mpshare", cleaned_url_line)
+
+        # 3. Prompt-Cache-friendly schema lives in system_prompt (not repeated in user_prompt),
+        #    and about_me schema is omitted when self_names is empty.
+        captured = {}
+
+        class InspectPromptClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat"}
+
+            def chat(self, system, user, **_kw):
+                captured["system"] = system
+                captured["user"] = user
+                return {
+                    "content": json.dumps({
+                        "core_summary": "完成回归并确认发版。",
+                        "answer": "今晚发版并先跑回归。",
+                        "found": True,
+                        "evidence": [{"group": "研发群", "sender": "张三", "time": "2026-09-17 10:00:00", "quote": "今晚发版"}],
+                    }, ensure_ascii=False),
+                    "usage": {"total_tokens": 40},
+                }
+
+        url_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0, 0), "研发群", "张三", f"看看文档 {tracked_url}", sender_id="u1"),
+        ]
+        res = summarize_messages(
+            InspectPromptClient(), "研发群", datetime(2026, 9, 17, 9, 0), datetime(2026, 9, 17, 12, 0), url_msgs,
+        )
+        self.assertIn("固定JSON结构", captured["system"])
+        self.assertNotIn("固定JSON结构", captured["user"])
+        self.assertNotIn('"about_me"', captured["system"])
+        self.assertNotIn("chksm=", captured["user"])
+        self.assertTrue(any("chksm=99887766" in item.get("value", "") for item in res["links_files"]))
+
+        # 4. _compact_summary_for_llm strips empty containers/fields and trims long intermediate quotes.
+        verbose = {
+            "core_summary": "摘要",
+            "topics": [{"title": "话题A", "summary": "内容", "evidence": [{"sender": "张三", "time": "10:00", "quote": "很" * 80}]}],
+            "decisions": [],
+            "action_items": [],
+            "highlights": [],
+            "links_files": [],
+            "open_questions": [],
+            "active_members": [],
+            "note": "",
+        }
+        compacted = _compact_summary_for_llm(verbose)
+        self.assertNotIn("decisions", compacted)
+        self.assertNotIn("note", compacted)
+        self.assertLessEqual(len(compacted["topics"][0]["evidence"][0]["quote"]), 49)
+        self.assertLess(
+            len(json.dumps(compacted, ensure_ascii=False, separators=(",", ":"))),
+            len(json.dumps(verbose, ensure_ascii=False, separators=(",", ":"))),
+        )
+
+        # 5. combine_group_summaries & ask_group_messages embed compact schema in system_prompt.
+        comb_capture = {}
+
+        class CaptureCombineClient:
+            def chat(self, system, user, **_kw):
+                comb_capture["system"] = system
+                comb_capture["user"] = user
+                return {
+                    "content": json.dumps({"core_summary": "跨群合并完成"}, ensure_ascii=False),
+                    "usage": {"total_tokens": 30},
+                }
+
+        combine_group_summaries(CaptureCombineClient(), [
+            {"group_name": "群A", "core_summary": "A结论", "decisions": [], "highlights": []},
+            {"group_name": "群B", "core_summary": "B结论", "decisions": [], "highlights": []},
+        ])
+        self.assertIn("固定JSON结构", comb_capture["system"])
+        self.assertNotIn("固定JSON结构", comb_capture["user"])
+        self.assertNotIn('"decisions":[]', comb_capture["user"])
+
+        qa_capture = {}
+
+        class CaptureAskClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat"}
+
+            def chat(self, system, user, **_kw):
+                qa_capture["system"] = system
+                qa_capture["user"] = user
+                return {
+                    "content": json.dumps({"answer": "今晚发版", "found": True, "evidence": []}, ensure_ascii=False),
+                    "usage": {"total_tokens": 25},
+                }
+
+        ask_group_messages(
+            CaptureAskClient(), "研发群", datetime(2026, 9, 17, 9, 0), datetime(2026, 9, 17, 12, 0),
+            burst_msgs, "什么时候发版？",
+        )
+        self.assertIn("固定JSON：", qa_capture["system"])
+        self.assertNotIn("固定JSON：", qa_capture["user"])
+        self.assertIn("--- 2026-09-17 ---", qa_capture["user"])
+
 
 if __name__ == "__main__":
     unittest.main()
