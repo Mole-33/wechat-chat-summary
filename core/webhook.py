@@ -17,7 +17,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, Optional
 
 from config import APP_NAME, APP_VERSION
-from core.ai_client import _build_proxy_url
+from core.ai_client import _build_proxy_url, _get_shared_ssl_context
 
 
 LOGGER = logging.getLogger("wechat_ai_summary")
@@ -227,7 +227,7 @@ def _build_opener(proxy_config: Optional[Dict[str, str]], target_url: str) -> ur
         )
         if proxy:
             handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-    handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    handlers.append(urllib.request.HTTPSHandler(context=_get_shared_ssl_context()))
     return urllib.request.build_opener(*handlers)
 
 

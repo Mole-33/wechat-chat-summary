@@ -101,6 +101,43 @@ if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
 else:
     STATIC_DIR = (Path(__file__).resolve().parent / "static").resolve()
 
+_STATIC_COMPRESSIBLE_MIMES = frozenset({
+    "text/html", "text/css", "text/javascript", "text/plain",
+    "application/javascript", "application/x-javascript",
+    "application/json", "image/svg+xml",
+})
+_STATIC_CACHE_LOCK = threading.Lock()
+_STATIC_ASSET_CACHE: Dict[str, tuple[int, int, str, str, bytes, Optional[bytes]]] = {}
+
+
+def _load_static_asset_cached(file_path: Path) -> tuple[str, str, bytes, Optional[bytes]]:
+    """Cache static dashboard files + pre-compressed gzip bytes in RAM keyed by (mtime_ns, size)."""
+    stat = file_path.stat()
+    key = str(file_path)
+    mtime_ns, size = stat.st_mtime_ns, stat.st_size
+    with _STATIC_CACHE_LOCK:
+        cached = _STATIC_ASSET_CACHE.get(key)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+            return cached[2], cached[3], cached[4], cached[5]
+    etag = f'W/"{mtime_ns:x}-{size:x}"'
+    mime = mimetypes.guess_type(key)[0] or "application/octet-stream"
+    content_type = (
+        f"{mime}; charset=utf-8"
+        if mime.startswith("text/") or mime in _STATIC_COMPRESSIBLE_MIMES
+        else mime
+    )
+    raw = file_path.read_bytes()
+    gz = (
+        gzip.compress(raw, compresslevel=6)
+        if (len(raw) >= 1024 and (mime.startswith("text/") or mime in _STATIC_COMPRESSIBLE_MIMES))
+        else None
+    )
+    with _STATIC_CACHE_LOCK:
+        if len(_STATIC_ASSET_CACHE) >= 64:
+            _STATIC_ASSET_CACHE.clear()
+        _STATIC_ASSET_CACHE[key] = (mtime_ns, size, etag, content_type, raw, gz)
+    return etag, content_type, raw, gz
+
 
 def _parse_datetime(value: str, field: str) -> datetime:
     try:
@@ -3083,33 +3120,31 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
 
             file_path = (STATIC_DIR / ("index.html" if path in ("", "/") else path.lstrip("/"))).resolve()
             if file_path.exists() and file_path.is_file() and STATIC_DIR in file_path.parents:
-                stat = file_path.stat()
-                etag = f'W/"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
-                mime = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
+                etag, content_type, raw_content, gz_content = _load_static_asset_cached(file_path)
+                is_html = content_type.startswith("text/html")
                 if self.headers.get("If-None-Match") == etag:
                     self.send_response(304)
                     self.send_header("ETag", etag)
                     self.send_header("Cache-Control", "no-cache")
-                    self._send_security_headers(is_html=(mime == "text/html"))
+                    self._send_security_headers(is_html=is_html)
                     self.end_headers()
                     return
-                content = file_path.read_bytes()
-                content_type = (
-                    f"{mime}; charset=utf-8"
-                    if mime.startswith("text/") or mime in {
-                        "application/javascript", "application/x-javascript",
-                        "application/json", "image/svg+xml",
-                    }
-                    else mime
+                use_gzip = (
+                    gz_content is not None
+                    and "gzip" in str(self.headers.get("Accept-Encoding") or "").lower()
                 )
+                payload = gz_content if use_gzip else raw_content
                 self.send_response(200)
                 self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(content)))
+                if use_gzip:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
+                self.send_header("Content-Length", str(len(payload)))
                 self.send_header("ETag", etag)
                 self.send_header("Cache-Control", "no-cache")
-                self._send_security_headers(is_html=(mime == "text/html"))
+                self._send_security_headers(is_html=is_html)
                 self.end_headers()
-                self.wfile.write(content)
+                self.wfile.write(payload)
                 return
             if path.startswith("/api/"):
                 return self._json({"success": False, "message": "接口不存在"}, 404)

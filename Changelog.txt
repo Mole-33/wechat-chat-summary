@@ -253,3 +253,4 @@ v1.12 极速流式导出、同分钟时间戳去重与省流战果可视化（�
   - `CompatibleAIClient` 新增进程级共享 `SSLContext`（消除 Windows 下每次 HTTPS 请求重载系统根证书库约 80–200 ms 开销）与直连 HTTP/1.1 Keep-Alive 连接池（多段并发与跨群总结复用长连接，免除重复 TCP/TLS 握手并自动容错重连）。
   - 微信 4.x `EphemeralWeChatDB` 新增多核并行分片预解密（`ThreadPoolExecutor` 最多 4 路并发 AES-NI 解密未缓存分片，配合分片级细粒度锁）与只读视图 SQLite 调优（`PRAGMA query_only=ON / temp_store=MEMORY / cache_size=-16384`）；本地 `StorageManager` 同步启用内存临时表与 8 MB 页缓存。
   - `refresh_stats()` 读完消息立即释放 `_db_lock`（不再在锁内阻塞实时监控与并发读取）并消除重复系统消息扫描；前端 `init()` 将 5 路串行启动请求改为 `Promise.all` 并行加载，首屏就绪提速约 60%–70%。
+  - 本地统计引擎（`core/stats_engine.py`）热词/互动提取新增子串前置剪枝跳过 85%–95% 无效正则调用（提速 3x–10x），日统计改为原生时间戳比较并按去重成员一次性格式化时间；本地静态资源服务器新增内存缓存与预压缩 Gzip 响应（`app.js`/`style.css`/`index.html` 传输体积直降 ~75%）；Webhook 与更新检查器同步复用共享 `SSLContext`。

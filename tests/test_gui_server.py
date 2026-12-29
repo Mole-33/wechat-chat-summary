@@ -2756,6 +2756,20 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertIn("concise", sum_tool["inputSchema"]["properties"]["template_id"]["description"])
         self.assertIn("Promise.all([", js_t)
 
+        # 5. Static dashboard assets are served from RAM cache with pre-compressed gzip (~4x smaller) + 304 ETag.
+        st_gz_js, hdr_gz_js, body_gz_js = self._raw_request(
+            "GET", "/app.js", headers={"Accept-Encoding": "gzip"},
+        )
+        self.assertEqual(st_gz_js, 200)
+        self.assertEqual(hdr_gz_js.get("Content-Encoding"), "gzip")
+        raw_js = gzip.decompress(body_gz_js)
+        self.assertLess(len(body_gz_js), len(raw_js) // 3)
+        st_304, _, body_304 = self._raw_request(
+            "GET", "/app.js", headers={"If-None-Match": hdr_gz_js.get("ETag", "")},
+        )
+        self.assertEqual(st_304, 304)
+        self.assertEqual(body_304, b"")
+
 
 if __name__ == "__main__":
     unittest.main()
