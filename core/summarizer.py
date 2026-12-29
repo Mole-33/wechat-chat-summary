@@ -20,6 +20,7 @@ from core.models import ChatMessage
 
 CHUNK_TOKEN_LIMIT = 12_000
 CLOUD_LONG_CONTEXT_CHUNK_LIMIT = 24_000
+ASK_DEFAULT_TOKEN_BUDGET = 6_000
 DEFAULT_MAX_WORKERS = 5
 MAX_ALLOWED_WORKERS = 8
 _LONG_CONTEXT_PROVIDER_KINDS = frozenset({
@@ -1856,9 +1857,10 @@ def summarize_messages(
             if clean_self_names
             else ""
         )
+        map_hint = "（多段中间提取：仅提炼实质要点，依据≤30字，links_files留空）\n" if total_chunks > 1 else ""
         prompt = (
             f"群聊：{group_name}\n时间：{start:%Y-%m-%d %H:%M} 至 {end:%Y-%m-%d %H:%M}\n"
-            f"模板：{template_meta['name']}\n{keyword_note}{self_note}"
+            f"模板：{template_meta['name']}\n{keyword_note}{self_note}{map_hint}"
             f"这是第 {index}/{total_chunks} 段消息：\n{chunk}"
         )
         parsed = _call_and_parse(
@@ -2103,15 +2105,18 @@ def _extract_query_terms(question: str) -> List[str]:
 def _select_relevant_messages(
     messages: List[ChatMessage], question: str, token_budget: int, *, redact_pii: bool = False,
 ) -> List[ChatMessage]:
-    """Select chronological messages fitting token_budget, prioritizing query matches + neighbor turns."""
-    lines = [format_message(m, redact_pii=redact_pii) for m in messages]
-    costs = [estimate_tokens(line) + 3 for line in lines]
+    """Select compact, denoised chronological context fitting token_budget without padding irrelevant chatter."""
+    prepared = [m for m, _cnt in _collapse_consecutive_spam(messages)] or list(messages)
+    costs = [
+        estimate_tokens(format_message_compact(m, redact_pii=redact_pii)) + 2
+        for m in prepared
+    ]
     if sum(costs) <= token_budget:
-        return messages
+        return prepared
 
     terms = _extract_query_terms(question)
     scored: List[Tuple[int, int]] = []
-    for idx, msg in enumerate(messages):
+    for idx, msg in enumerate(prepared):
         haystack = f"{msg.group_name} {msg.sender_nickname} {msg.content}".casefold()
         score = sum(2 if len(t) >= 3 else 1 for t in terms if t in haystack)
         if score > 0:
@@ -2120,27 +2125,33 @@ def _select_relevant_messages(
 
     chosen_indices: set = set()
     used_tokens = 0
+    hit_cap = int(token_budget * 0.88)
     for _score, idx in scored:
-        for neighbor in range(max(0, idx - 2), min(len(messages), idx + 3)):
+        for neighbor in range(max(0, idx - 2), min(len(prepared), idx + 3)):
             if neighbor in chosen_indices:
                 continue
             if used_tokens + costs[neighbor] > token_budget:
                 continue
             chosen_indices.add(neighbor)
             used_tokens += costs[neighbor]
-        if used_tokens >= token_budget * 0.92:
+        if used_tokens >= hit_cap:
             break
 
-    # Fill remaining budget with newest messages so recency questions still work even without lexical hits.
-    for idx in range(len(messages) - 1, -1, -1):
+    # When lexical hits were found, only append a small recency tail (<=600 tokens) for pronoun
+    # continuity instead of stuffing thousands of tokens of unrelated chatter; otherwise fill budget.
+    if chosen_indices:
+        tail_limit = min(token_budget, used_tokens + min(600, max(120, token_budget // 6)))
+    else:
+        tail_limit = token_budget
+    for idx in range(len(prepared) - 1, -1, -1):
         if idx in chosen_indices:
             continue
-        if used_tokens + costs[idx] > token_budget:
+        if used_tokens + costs[idx] > tail_limit:
             break
         chosen_indices.add(idx)
         used_tokens += costs[idx]
 
-    return [messages[i] for i in sorted(chosen_indices)]
+    return [prepared[i] for i in sorted(chosen_indices)]
 
 
 def ask_group_messages(
@@ -2176,7 +2187,7 @@ def ask_group_messages(
     started_at = time.monotonic()
     profile = getattr(client, "profile", {}) or {}
     budget = _resolve_int_setting(
-        token_budget, profile, "chunk_token_limit", CHUNK_TOKEN_LIMIT, low=1_500, high=200_000
+        token_budget, profile, "ask_token_budget", ASK_DEFAULT_TOKEN_BUDGET, low=1_500, high=60_000
     )
     # Include the latest follow-up history question in retrieval terms so pronouns ("第二点/它") find the right turns.
     retrieval_query = clean_question
@@ -2187,6 +2198,7 @@ def ask_group_messages(
     formatted_lines: List[str] = []
     cur_day = ""
     ask_seen_quotes: set = set()
+    ask_seen_long: set = set()
     for m in selected:
         d = f"{m.timestamp:%Y-%m-%d}"
         if d != cur_day:
@@ -2194,7 +2206,13 @@ def ask_group_messages(
             cur_day = d
         prefix = f"[{m.group_name}] " if multi_group else ""
         formatted_lines.append(
-            prefix + format_message_compact(m, redact_pii=bool(redact_pii), seen_quotes=ask_seen_quotes)
+            prefix
+            + format_message_compact(
+                m,
+                redact_pii=bool(redact_pii),
+                seen_quotes=ask_seen_quotes,
+                seen_long_texts=ask_seen_long,
+            )
         )
     history_block = ""
     if clean_history:

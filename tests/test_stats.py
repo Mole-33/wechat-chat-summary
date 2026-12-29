@@ -1758,6 +1758,36 @@ class TestStatsAndPrivacy(unittest.TestCase):
         req_sent = mock_open.call_args.args[0]
         self.assertIn("gzip", req_sent.get_header("Accept-encoding") or "")
 
+    def test_v111_wave3_ask_token_trimming_system_prefilter_and_assume_filtered(self):
+        from core.summarizer import ASK_DEFAULT_TOKEN_BUDGET, _select_relevant_messages
+
+        # 1. Q&A retrieval stops stuffing thousands of unrelated chatter tokens once lexical hits are found.
+        chatter = [
+            ChatMessage(datetime(2026, 9, 17, 9, i % 60, i % 60), "研发群", f"群友{i % 6}", f"普通日常闲聊第 {i} 条内容用于拉高总字数 " * 5, sender_id=f"u{i % 6}")
+            for i in range(240)
+        ]
+        chatter[50] = ChatMessage(datetime(2026, 9, 17, 10, 0, 0), "研发群", "张三", "本次灰度发布定在周四晚九点由李四负责压测验证", sender_id="u1")
+        selected = _select_relevant_messages(chatter, "灰度发布谁负责压测？", ASK_DEFAULT_TOKEN_BUDGET)
+        self.assertEqual(ASK_DEFAULT_TOKEN_BUDGET, 6_000)
+        self.assertTrue(any("灰度发布定在周四晚九点" in m.content for m in selected))
+        # Must select a tight context window instead of padding all 240 unrelated messages!
+        self.assertLess(len(selected), 40)
+
+        # 2. Fast pre-filter in StatsEngine.is_system_message matches all system patterns with zero regressions.
+        self.assertTrue(self.engine.is_system_message("王五加入了群聊"))
+        self.assertTrue(self.engine.is_system_message('"张三"撤回了一条消息'))
+        self.assertTrue(self.engine.is_system_message('我拍了拍"李四"'))
+        self.assertTrue(self.engine.is_system_message('张三修改群名为“新群名”'))
+        self.assertTrue(self.engine.is_system_message("群主已开启群聊邀请确认"))
+        self.assertFalse(self.engine.is_system_message("今晚八点上线记得测试"))
+
+        # 3. assume_filtered=True produces identical stats without rescanning pre-filtered lists.
+        clean_only = [m for m in self.messages() if not self.engine.is_system_message(m.content, m.msg_type)]
+        s_auto = self.engine.compute_daily_summary(self.messages(), "测试群", "2026-09-17")
+        s_fast = self.engine.compute_daily_summary(clean_only, "测试群", "2026-09-17", assume_filtered=True)
+        self.assertEqual(s_auto.total_messages, s_fast.total_messages)
+        self.assertEqual(s_auto.total_words, s_fast.total_words)
+
 
 if __name__ == "__main__":
     unittest.main()

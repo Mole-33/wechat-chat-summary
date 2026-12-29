@@ -2725,6 +2725,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     group_ids, start, end, fmt=fmt, keyword=keyword, sender=sender,
                 )
                 body = text.encode("utf-8")
+                del text
                 use_gzip = (
                     len(body) >= 32_768
                     and "gzip" in str(self.headers.get("Accept-Encoding") or "").lower()
@@ -2799,6 +2800,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     ext = "md"
                     mime = "text/markdown; charset=utf-8"
                 body = text.encode("utf-8")
+                del text
                 use_gzip = (
                     len(body) >= 32_768
                     and "gzip" in str(self.headers.get("Accept-Encoding") or "").lower()
@@ -3484,7 +3486,9 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     messages = [m for m in messages if not is_sys(m.content, m.msg_type)]
                     if not messages:
                         raise ValueError("该日期没有文字消息")
-                    summary = manager.engine.compute_daily_summary(messages, group["name"], day)
+                    summary = manager.engine.compute_daily_summary(
+                        messages, group["name"], day, assume_filtered=True,
+                    )
                     storage = getattr(manager, "storage", None)
                     if storage is not None:
                         storage.replace_daily_summary(group_id, summary)
