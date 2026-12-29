@@ -65,7 +65,7 @@ _BLOB_CTRL_RE = re.compile(r"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]+")
 _GROUP_SENDER_PREFIX_RE = re.compile(r"^([A-Za-z0-9_@.\-]{3,128}):\r?\n")
 _COMPACT_COL_RE = re.compile(r"[^a-z0-9]")
 _CDATA_RE = re.compile(r"^<!\[CDATA\[(.*)\]\]>$", re.S)
-_APPMSG_BLOCK_RE = re.compile(r"<appmsg\b[^>]*>(.*?)</appmsg>", re.S | re.I)
+_APPMSG_BLOCK_RE = re.compile(r"<appmsg\b[^>]*>(.*)</appmsg>", re.S | re.I)
 _REFERMSG_BLOCK_RE = re.compile(r"<refermsg\b[^>]*>(.*?)</refermsg>", re.S | re.I)
 _IMG_MD5_RE = re.compile(rb'md5="([0-9a-fA-F]{32})"')
 _XML_TAG_RES: Dict[str, re.Pattern] = {
@@ -139,7 +139,11 @@ def _parse_appmsg_xml(raw_xml: str) -> Tuple[str, str]:
         ref_block = ref_match.group(1) if ref_match else ""
         ref_sender = " ".join(_xml_tag_text(ref_block, "displayname").split())
         ref_content = _xml_tag_text(ref_block, "content")
-        if ref_content.startswith("<"):
+        if ref_content:
+            ref_prefix = _GROUP_SENDER_PREFIX_RE.match(ref_content)
+            if ref_prefix:
+                ref_content = ref_content[ref_prefix.end():].strip()
+        if ref_content.startswith("<") or "<appmsg" in ref_content[:512].lower():
             nested_title = _xml_tag_text(ref_content, "title")
             ref_content = nested_title or "[引用消息]"
         ref_content = " ".join(ref_content.split())
@@ -840,13 +844,20 @@ def _zstd_decompress(zstd, content: bytes) -> Optional[str]:
     if not content:
         return None
     try:
-        cached_mod = getattr(_ZSTD_TLS, "mod", None)
-        dctx = getattr(_ZSTD_TLS, "dctx", None)
-        if dctx is None or cached_mod is not zstd:
-            dctx = zstd.ZstdDecompressor()
-            _ZSTD_TLS.mod = zstd
-            _ZSTD_TLS.dctx = dctx
-        decompressed = dctx.decompress(content, max_output_size=200000)
+        if hasattr(zstd, "ZstdDecompressor"):
+            cached_mod = getattr(_ZSTD_TLS, "mod", None)
+            dctx = getattr(_ZSTD_TLS, "dctx", None)
+            if dctx is None or cached_mod is not zstd:
+                dctx = zstd.ZstdDecompressor()
+                _ZSTD_TLS.mod = zstd
+                _ZSTD_TLS.dctx = dctx
+            decompressed = dctx.decompress(content, max_output_size=262_144)
+        elif hasattr(zstd, "decompress"):
+            decompressed = zstd.decompress(content)
+            if decompressed and len(decompressed) > 262_144:
+                decompressed = decompressed[:262_144]
+        else:
+            return None
         if not decompressed:
             return None
         text = decompressed.decode("utf-8", "ignore").strip()
@@ -1735,7 +1746,7 @@ class WeChatDB:
                     and (not private_only or mbi.Type == 0x20000)  # MEM_PRIVATE
                     and (mbi.Protect & 0xFF) & 0xE6
                     and not (mbi.Protect & 0x100)
-                    and 0 < region_size < 0x10000000
+                    and 0 < region_size < 0x40000000
                 ):
                     offset = 0
                     while offset < region_size:
@@ -1745,22 +1756,23 @@ class WeChatDB:
                             offset += to_read
                             continue
                         chunk_base = region_base + offset
-                        # Avoid double-reporting hits that fall inside the overlap prefix already scanned.
-                        min_pos = overlap if offset > 0 else 0
+                        # A needle of length L starting at local pos < (max_len - L) already ended
+                        # inside the previous chunk; starting at (max_len - L) captures every
+                        # cross-chunk straddling hit with zero duplicates.
                         if shared_suffix is not None:
-                            pos = max(8, min_pos + 8)
+                            pos = 8
                             while True:
                                 pos = buf.find(shared_suffix, pos, nread)
                                 if pos < 0:
                                     break
                                 hit_pos = pos - 8
-                                if hit_pos >= min_pos:
-                                    matched = prefix_to_needle.get(bytes(buf[hit_pos:pos]))
-                                    if matched is not None:
-                                        hits[matched].append(chunk_base + hit_pos)
+                                matched = prefix_to_needle.get(bytes(buf[hit_pos:pos]))
+                                if matched is not None:
+                                    hits[matched].append(chunk_base + hit_pos)
                                 pos += 1
                         else:
                             for needle in unique:
+                                min_pos = (max_len - len(needle)) if offset > 0 else 0
                                 pos = min_pos
                                 bucket = hits[needle]
                                 while True:
@@ -1769,9 +1781,9 @@ class WeChatDB:
                                         break
                                     bucket.append(chunk_base + pos)
                                     pos += 1
-                        if offset + to_read >= region_size:
+                        if offset + nread >= region_size:
                             break
-                        step = max(1, to_read - overlap)
+                        step = max(1, nread - overlap)
                         offset += step
                 addr = region_base + region_size
             return hits
@@ -2117,10 +2129,15 @@ class WeChatDB:
                     pt = _decrypt_page(key, page, pgno, aes_alg=aes_alg)
                     valid = True
                     if pgno == 1:
-                        # 明文头模式（48B key）页 1 解密后保留明文头，
-                        # 头部 magic 可能不是标准 SQLite；用版本字节兜底校验。
+                        # 明文头模式（48B key）页 1 前 16 字节保留明文头，
+                        # SQLite 规范 [16:18]=页大小(0x1000=4096)、[18:20]=写/读版本(1或2)。
                         if len(key) == 48:
-                            if len(pt) < PAGE_SZ or pt[16:18] != b"\x01\x01":
+                            if (
+                                len(pt) < PAGE_SZ
+                                or pt[16:18] != b"\x10\x00"
+                                or pt[18] not in (1, 2)
+                                or pt[19] not in (1, 2)
+                            ):
                                 valid = False
                         elif pt[:16] != _SQLITE_MAGIC:
                             valid = False
@@ -2419,24 +2436,29 @@ class WeChatDB:
         )
         if cur == prev:
             return
-        current = self._collect_db_files()
-        if current == self._db_files:
-            return
-        self._db_files = current
-        new_rels = [
-            rel for rel, path, _ in current
-            if rel not in self._keys or not self._key_works(rel)
-        ]
-        if new_rels:
-            try:
-                extracted = self.extract_keys()
-                self._keys.update(extracted)
-                self._save_keys()
-            except Exception:
-                pass
-        self.unkeyed = [
-            rel for rel, _, _ in self._db_files if not self._key_works(rel)
-        ]
+        refresh_lock = getattr(self, "_refresh_files_lock", None)
+        if refresh_lock is None:
+            refresh_lock = threading.Lock()
+            self._refresh_files_lock = refresh_lock
+        with refresh_lock:
+            current = self._collect_db_files()
+            if current == self._db_files:
+                return
+            self._db_files = current
+            new_rels = [
+                rel for rel, path, _ in current
+                if rel not in self._keys or not self._key_works(rel)
+            ]
+            if new_rels:
+                try:
+                    extracted = self.extract_keys(required_rels=new_rels)
+                    self._keys.update(extracted)
+                    self._save_keys()
+                except Exception:
+                    pass
+            self.unkeyed = [
+                rel for rel, _, _ in self._db_files if not self._key_works(rel)
+            ]
 
     def _find_msg_table(self, user: str, conns: List[sqlite3.Connection]) -> Optional[Tuple[sqlite3.Connection, str]]:
         """定位会话消息表（只返回第一个命中分片，兼容旧接口；跨分片请用 _find_msg_tables）"""
@@ -2694,13 +2716,13 @@ class WeChatDB:
             raise ValueError("end_ts must be greater than or equal to start_ts")
         cap = max(1, int(max_rows))
         # 微信 4.x 的 sort_seq 以毫秒表示时间，并有单列索引；create_time 没有
-        # 索引。先用 sort_seq 将范围缩到目标时段，再用 create_time 做最终边界
-        # 校验，可避免对数百 MB 消息表做全表扫描。
+        # 索引。先用 ±5 分钟宽容窗口的 sort_seq 缩窄索引扫描范围，再用精确
+        # create_time 过滤，既保持索引极速又避免本地时钟偏差或离线同步丢边界消息。
         where = (
             "WHERE sort_seq >= ? AND sort_seq <= ? "
             "AND create_time >= ? AND create_time <= ?"
         )
-        params = [start_ts * 1000, end_ts * 1000 + 999, start_ts, end_ts]
+        params = [max(0, start_ts * 1000 - 300_000), end_ts * 1000 + 300_999, start_ts, end_ts]
         if text_only:
             # 微信 4.x 还会把真实类型编码在复合整数的低 32 位/低字节中；
             # 同时包含 1（纯文本）与 49（引用回复 / 链接 / 群文件 / 合并转发 / 群公告）。
@@ -2974,6 +2996,8 @@ class WeChatDB:
                 cc_text = WeChatDB._friendly_content(cc, mtype)
                 if cc_text != placeholder:
                     content = cc_text
+            elif isinstance(cc, str) and cc.strip():
+                content = cc.strip()
         sender_id = r["real_sender_id"]
         sender_username = ""
         if is_group is None:
@@ -3374,9 +3398,7 @@ class WeChatDB:
                         row["id"]: {
                             "id": row["id"], "username": row["username"],
                             "owner": row["owner"] or "",
-                            "ext_member_count": len(
-                                _chatroom_member_name_index(row["ext_buffer"])
-                            ),
+                            "ext_buffer": row["ext_buffer"],
                         }
                         for row in rooms if row["username"]
                     }
@@ -3495,12 +3517,20 @@ class WeChatDB:
                         "remark": c["remark"],
                         "is_owner": bool(room["owner"] and c["username"] == room["owner"]),
                     })
-                member_count = max(len(ms), room.get("ext_member_count", 0))
-            else:
-                member_count = max(
-                    member_counts_by_room.get(rid, 0),
-                    room.get("ext_member_count", 0),
+                ext_cnt = (
+                    len(_chatroom_member_name_index(room.get("ext_buffer")))
+                    if not ms and room.get("ext_buffer") else 0
                 )
+                member_count = max(len(ms), ext_cnt)
+            else:
+                cnt_from_table = member_counts_by_room.get(rid, 0)
+                if cnt_from_table > 0:
+                    member_count = cnt_from_table
+                else:
+                    member_count = (
+                        len(_chatroom_member_name_index(room.get("ext_buffer")))
+                        if room.get("ext_buffer") else 0
+                    )
             groups.append({
                 "username": room["username"],
                 "name": room_names.get(room["username"], room["username"]),

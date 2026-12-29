@@ -287,3 +287,24 @@ v1.13 工程深度调优：并发读读写锁、热词千倍提速、极简省�
   - 将 `content-visibility: auto` 由 `.summary-card` 精准下移至 `.summary-content` 并补齐打开态 `z-index` 提升，彻底修复折叠态/短卡片上「导出 / 脱敏 ▾」下拉菜单被 CSS Containment 裁剪不可见的缺陷。
   - 修复长图海报复制/下载失败回退时重复渲染并泄漏百 MB 离屏 Canvas 的问题（抽取 `_downloadBlobFile()` 并在 `finally` 归零画布释放显存）。
   - 检索结果、资源列表与群聊多选框统一改为容器级事件委托；断开连接与清空列表时通过 `resetConnectedCaches()` 彻底清除内存中的群聊摘要/问答/检索/资源私密片段；补齐提问/启动防重入锁、中文输入法选词（`isComposing` / `keyCode === 229`）防误提交回车、`Esc` 与操作后自动收起导出菜单、多群 4+ 卡片快速筛选/仅看有待办开关、续上次精确时间显示及完整 ARIA 弹窗/页签语义。
+
+v1.14 全仓库 P0/P1 深度根因修复、中文热词恢复、省 Token 强化与 MCP 2025 协议升级
+
+- **微信 4.x 底层引擎与分片锁 P0 缺陷修复**（`vendor/wechat4_db.py`、`listeners/wechat4_reader.py`）：
+  - 修复 `_find_bytes_multi()` 跨 8 MiB 分块边界扫描偏移量计算错误（消除跨分块密钥漏检与 `nread < to_read` 短读跳过，可读区域上限放宽至 1 GiB）。
+  - 修复 `_merge_wal()` 对 48 字节明文头密钥页 1 校验错位（改按 SQLite 规范校验页大小 `[16:18]=0x1000` 与版本字节 `[18:20]`）；范围查询 `sort_seq` 增加 ±5 分钟索引宽容窗口，避免本机时钟微偏或离线同步丢失边界消息。
+  - 修复 `EphemeralWeChatDB._open()` 快路径异常时重复释放或泄漏 `_ShardRWLock` 的并发缺陷，并修复主文件 WAL 回退误将实时 WAL 世代写入缓存导致未落盘消息永久隐藏的问题；`_members()` 释放锁后查询 `contact.db`、`_refresh_db_files()` 加锁并按需仅扫新增分片密钥、`get_groups(include_members=False)` 仅在成员表无计数时懒解析 `ext_buffer`；补齐 `str` 型 `compress_content`、群引用 `<refermsg>` 嵌套 XML 剥离 `wxid_xxx:\n` 前缀及 262 KB Zstd 解压上限与 `zstd.decompress` 兼容。
+- **中文热词停用字恢复、SQLite 防误隔离、省 Token 与总结质量加固**（`core/stats_engine.py`、`core/storage.py`、`core/models.py`、`core/reporter.py`、`core/summarizer.py`）：
+  - 精简 `core/stats_engine.py` 过度宽泛的 `_STOP_EDGE_CHARS` 停用字表（恢复「发版/上线/开发/方案/接口/性能/数据库」等核心中文业务热词与 `daily_topic_index` 话题检索召回），`extract_interactions()` 先剔除嵌套引用块再匹配 `@提及` 避免被引用内容误计互动。
+  - `StorageManager.check_integrity()` 对瞬时 `database is locked/busy` 重试而不再误判损坏，`_quarantine_corrupted_db()` 仅在主库确实移走后才删除 WAL/SHM 伴随文件；`get_period_summary()` 优先选取最新真实昵称而非字典序更大的 `未知成员`。
+  - `core/summarizer.py` 修复 `redact_pii=True` 漏脱敏 `[文件]` 名称与 `[链接]` URL 卡片、多群问答跨群合并发言与 `#接龙` 串群、分块边界残余 `[重复前文]` 悬空占位、无关键词命中时超长尾消息导致 0 条上下文、以及 `@我` 误匹配邮箱和前缀昵称的问题。
+  - 进一步省 Token 与提升质量：新增交替纯媒体刷屏（`[图片]/[动画表情]/[语音]`）与混合低信号确认（`收到/好的/OK`）异构折叠、>80 字无参超长 URL 精简、说话人简称精确盈亏平衡阈值与 Map 中间阶段精简输出（留空 `atmosphere` 且每项限 1 条依据）；`anonymize_summary()` 改单遍正则替换杜绝二次错乱替换、`_expand_speaker_aliases()` 还原 `[M1]` 与 `M1、M2` 负责人字段；`combine_group_summaries()` 补齐超长多群分层归并防上下文溢出。
+  - `ChatMessage.word_count` 准确处理纯引用与换行引用字数；`core/reporter.py` 补齐导出文件名 `date_str` 消毒、前导空格/换行公式注入防护及跨日明细完整 `YYYY-MM-DD HH:MM:SS` 时间戳与流式自动筛选。
+- **基础设施安全、DPAPI 原子性、AI 网关兼容与 Release 发布可靠性**（`gui_app.py`、`core/secure_settings.py`、`core/ai_client.py`、`core/webhook.py`、`core/updater.py`、`core/tray.py`、`core/autostart.py`、`core/notifications.py`、`.github/workflows/release.yml`）：
+  - `gui_app.py` 修复退出清理在 `%TEMP%\wechat-ai-summary-*` 目录下误删自身 `WECHAT_AI_SUMMARY_HOME` 的风险并调整为先停 HTTP 服务再清理状态与临时目录；新增 `_RedactingFormatter` 确保异常堆栈同样完成密钥/令牌/路径脱敏（补齐 `sk_` 与 `AIza` 规则）；按自定义主目录隔离单实例互斥锁。
+  - `core/secure_settings.py` 为配置与凭据读取增加 Windows 杀软锁重试，写盘统一改为先写 `secrets.bin` 失败回滚再写 `settings.json` 防双文件裂脑，强化 `_valid_api_url()` 校验、强制自定义接口填写地址并拦截含换行符的 API Key。
+  - `core/ai_client.py` 支持带命名空间前缀的推理模型识别（如 `openai/o3-mini`、`Pro/deepseek-ai/DeepSeek-R1`），支持 HTTP 422 参数剥离降级（迭代上限增至 6 轮），修复连接池复用默认超时哨兵异常；`core/webhook.py` 与 `core/updater.py` 补齐 `http.client.HTTPException` / `UnicodeDecodeError` 容错与更新包原子替换杀软锁重试；`core/tray.py` 新增 `WM_ENDSESSION` 关机/注销清理与开机早期托盘注册重试；`core/autostart.py` 检测升级后失效的旧版 EXE 路径；`core/notifications.py` 防止线程启动异常泄漏信号量；`.github/workflows/release.yml` 合并发布并发组（`cancel-in-progress: false`）并校验 Tag 与 `APP_VERSION` 一致。
+- **服务端并发收口、MCP 2025 协议注解与前端零毁损体验修复**（`gui/server.py`、`core/mcp_server.py`、`gui/static/app.js`）：
+  - 修复多群总结期间 `_group_steps` 并发修改与 `/api/summary/job` 序列化竞态（移出共享字典并在快照中过滤内部 `_` 字段）；`/api/settings/chat-scope` 与 3 个 MCP 读取工具统一接入 `_db_read_guard()` 读写锁；切换微信账号自动清空前账号实时流与总结缓存；`export_messages_bytes()` 提前释放 `rows` 降低导出峰值内存。
+  - `core/mcp_server.py` 为全部 9 个工具补齐 MCP `2025-03-26` `annotations`（`readOnlyHint` / `destructiveHint` / `openWorldHint`），支持 `initialize` 协议版本协商、全量无 `id` JSON-RPC 通知合规静音及超 32 条批处理明确返回 `-32600` 错误。
+  - 前端修复会话历史切换 5 秒后被轮询拉回最新任务、「重新生成跨群联合总览」未传 `force_refresh: true`、记录导出报错跳转整页冲毁看板（改为 `fetch` + `_downloadBlobFile`）、搜索关键词高亮破坏 `&amp;`/`&lt;` HTML 实体、资源「加载更多」清空分类计数、以及断开/切换账号与取消私聊时的私密问答缓存与 Phantom 选中数残留。

@@ -232,6 +232,14 @@ class WindowsTrayIcon:
                     elif cmd == _ID_EXIT:
                         threading.Thread(target=self._on_exit, daemon=True).start()
                     return 0
+                if msg == 0x0016:  # WM_ENDSESSION: flush & clean decrypted temp copies on Windows shutdown/logoff
+                    if wparam:
+                        try:
+                            self._on_exit()
+                        except Exception:
+                            pass
+                        user32.PostQuitMessage(0)
+                    return 0
                 if msg == _WM_CLOSE:
                     # Exit message loop first so finally: runs _NIM_DELETE while hwnd is still valid (no ghost icon).
                     user32.PostQuitMessage(0)
@@ -274,7 +282,10 @@ class WindowsTrayIcon:
             nid.hIcon = icon_handle
             nid.szTip = self.tooltip
             nid_holder[0] = nid
-            shell32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(nid))
+            for _add_attempt in range(5):
+                if shell32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(nid)) or self._stopped.is_set():
+                    break
+                self._stopped.wait(0.5)
             try:
                 msg_struct = wintypes.MSG()
                 while not self._stopped.is_set() and user32.GetMessageW(ctypes.byref(msg_struct), None, 0, 0) > 0:

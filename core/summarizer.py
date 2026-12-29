@@ -327,10 +327,22 @@ def anonymize_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
     # Replace longer names first to avoid partial prefix clobbering.
     ordered_names = sorted(alias_map.keys(), key=len, reverse=True)
 
+    if ordered_names:
+        parts = []
+        for real_name in ordered_names:
+            esc = re.escape(real_name)
+            if real_name.isascii() and len(real_name) <= 2 and real_name.isalnum():
+                parts.append(rf"(?<![A-Za-z0-9_]){esc}(?![A-Za-z0-9_])")
+            else:
+                parts.append(esc)
+        name_pattern = re.compile("|".join(parts))
+    else:
+        name_pattern = None
+
     def scrub_str(text: object) -> str:
         s = redact_sensitive_text(str(text or ""))
-        for real_name in ordered_names:
-            s = s.replace(real_name, alias_map[real_name])
+        if name_pattern is not None and s:
+            s = name_pattern.sub(lambda m: alias_map[m.group(0)], s)
         return s
 
     def scrub_obj(obj: Any, *, field_name: str = "") -> Any:
@@ -475,18 +487,17 @@ def _strip_url_tracking_for_llm(text: str) -> str:
                 return f"[链接] {title_part} ({short_ref})"
             except ValueError:
                 pass
-    if "?" not in text:
-        return text
-
     def _clean_url(match: re.Match) -> str:
         raw_url = match.group(0)
-        if "?" not in raw_url:
-            return raw_url
         try:
             parts = urllib.parse.urlsplit(raw_url)
         except ValueError:
             return raw_url
         if not parts.query:
+            if len(raw_url) > 80 and parts.netloc:
+                segs = [s for s in parts.path.split("/") if s][:2]
+                short_path = "/" + "/".join(segs) + "/…" if segs else "/…"
+                return f"{parts.scheme}://{parts.netloc}{short_path}"
             return raw_url
         kept = []
         for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=False):
@@ -497,7 +508,11 @@ def _strip_url_tracking_for_llm(text: str) -> str:
         new_query = urllib.parse.urlencode(kept)
         if len(new_query) > 90:
             new_query = new_query[:84] + "…"
-        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, ""))
+        path = parts.path
+        if len(path) > 64:
+            segs = [s for s in path.split("/") if s][:2]
+            path = "/" + "/".join(segs) + "/…" if segs else "/…"
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, new_query, ""))
 
     return _URL_EXTRACT_RE.sub(_clean_url, text)
 
@@ -566,13 +581,13 @@ def _jielong_chain_key(text: str) -> str:
 def _collapse_jielong_chains(messages: Iterable[ChatMessage]) -> List[ChatMessage]:
     """Keep only the latest complete snapshot of each #接龙 chain, cutting 50%-95% redundant lines."""
     msg_list = list(messages)
-    chain_indices: Dict[Tuple[object, str], List[int]] = {}
+    chain_indices: Dict[Tuple[str, object, str], List[int]] = {}
     for idx, msg in enumerate(msg_list):
         key = _jielong_chain_key(msg.content or "")
         if not key:
             continue
         day_key = msg.timestamp.date() if hasattr(msg.timestamp, "date") else ""
-        chain_indices.setdefault((day_key, key), []).append(idx)
+        chain_indices.setdefault((str(msg.group_name or ""), day_key, key), []).append(idx)
     if not any(len(idxs) >= 2 for idxs in chain_indices.values()):
         return msg_list
     drop_indices: set = set()
@@ -630,13 +645,14 @@ def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[Ch
                 gap = abs((message.timestamp - prev_msg.timestamp).total_seconds())
             except Exception:
                 gap = 9999.0
-            if same_sender and clean == prev_clean and gap <= 120.0:
+            if same_sender and message.group_name == prev_msg.group_name and clean == prev_clean and gap <= 120.0:
                 same_sender_collapsed[-1] = (prev_msg, prev_count + 1)
                 continue
         same_sender_collapsed.append((message, 1))
 
-    # Second pass: fold cross-sender pile-ups of identical low-signal acks ("+1", "收到", "好的", etc.)
-    # and pure media-placeholder bursts (consecutive [图片]/[动画表情]/[语音] with no accompanying text).
+    # Second pass: fold cross-sender pile-ups of low-signal acks ("+1", "收到", "好的", etc.)
+    # and pure media-placeholder bursts (consecutive [图片]/[动画表情]/[语音] with no accompanying text),
+    # scoped strictly per group_name so multi-group Q&A never merges across groups.
     result: List[Tuple[ChatMessage, int]] = []
     idx = 0
     total = len(same_sender_collapsed)
@@ -656,6 +672,8 @@ def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[Ch
         last_ts = msg.timestamp
         while run_end < total:
             next_msg, next_cnt = same_sender_collapsed[run_end]
+            if next_msg.group_name != msg.group_name:
+                break
             next_clean = _MULTI_NEWLINE_RE.sub(
                 "\n\n", (next_msg.content or "").replace("\x00", "").strip()
             )
@@ -688,7 +706,9 @@ def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[Ch
                 msg_type=msg.msg_type,
             )
             result.append((folded_msg, 1))
-        elif media_key and total_hits >= 3:
+            idx = run_end
+            continue
+        if media_key and total_hits >= 3:
             if len(senders) >= 2:
                 group_sender = f"{'、'.join(senders[:2])} 等 {len(senders)} 人"
             else:
@@ -703,10 +723,72 @@ def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[Ch
                 msg_type=msg.msg_type,
             )
             result.append((folded_msg, 1))
+            idx = run_end
+            continue
+
+        # Fallback: heterogeneous run of >=3 pure-media placeholders ([图片]/[动画表情]/[语音] alternating)
+        # or >=3 mixed low-signal acks from >=2 senders (收到/好的/OK cascade).
+        het_end = idx + 1
+        het_senders: List[str] = [str(msg.sender_nickname or "群友")]
+        het_counts: Dict[str, int] = {group_key: cnt}
+        het_total = cnt
+        het_last_ts = msg.timestamp
+        while het_end < total:
+            next_msg, next_cnt = same_sender_collapsed[het_end]
+            if next_msg.group_name != msg.group_name:
+                break
+            next_clean = _MULTI_NEWLINE_RE.sub(
+                "\n\n", (next_msg.content or "").replace("\x00", "").strip()
+            )
+            next_key = _normalize_ack_key(next_clean) if ack_key else _normalize_media_placeholder_key(next_clean)
+            if not next_key:
+                break
+            try:
+                gap = abs((next_msg.timestamp - het_last_ts).total_seconds())
+            except Exception:
+                gap = 9999.0
+            if gap > 600.0:
+                break
+            nick = str(next_msg.sender_nickname or "群友")
+            if nick not in het_senders:
+                het_senders.append(nick)
+            het_counts[next_key] = het_counts.get(next_key, 0) + next_cnt
+            het_total += next_cnt
+            het_last_ts = next_msg.timestamp
+            het_end += 1
+        if media_key and het_total >= 3 and len(het_counts) >= 2:
+            group_sender = (
+                f"{'、'.join(het_senders[:2])} 等 {len(het_senders)} 人"
+                if len(het_senders) >= 2 else het_senders[0]
+            )
+            parts_desc = "、".join(f"{k.strip('[]')}×{v}" for k, v in het_counts.items())
+            result.append((ChatMessage(
+                timestamp=msg.timestamp,
+                group_name=msg.group_name,
+                sender_nickname=group_sender,
+                content=f"[{parts_desc}]",
+                id=msg.id,
+                sender_id=msg.sender_id,
+                msg_type=msg.msg_type,
+            ), 1))
+            idx = het_end
+        elif ack_key and het_end - idx >= 3 and len(het_senders) >= 2 and len(het_counts) >= 2:
+            group_sender = f"{'、'.join(het_senders[:2])} 等 {len(het_senders)} 人"
+            top_acks = "/".join(list(het_counts.keys())[:2])
+            result.append((ChatMessage(
+                timestamp=msg.timestamp,
+                group_name=msg.group_name,
+                sender_nickname=group_sender,
+                content=f"{top_acks}等简短回应 (×{het_total})",
+                id=msg.id,
+                sender_id=msg.sender_id,
+                msg_type=msg.msg_type,
+            ), 1))
+            idx = het_end
         else:
             for j in range(idx, run_end):
                 result.append(same_sender_collapsed[j])
-        idx = run_end
+            idx = run_end
 
     # Third pass: merge rapid-fire consecutive plain-text bubbles from the same sender (<=45s, <=220 chars)
     # to eliminate repeated "[HH:MM:SS] nickname: " prefixes and save 15-28% input tokens.
@@ -735,6 +817,7 @@ def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[Ch
                 gap = 9999.0
             if (
                 same_sender
+                and msg.group_name == prev_msg.group_name
                 and gap <= 75.0
                 and not prev_clean.startswith("[")
                 and "[引用 " not in prev_clean
@@ -872,20 +955,21 @@ def _build_speaker_alias_map(messages: Iterable[ChatMessage]) -> Tuple[Dict[str,
 
 
 def _expand_speaker_aliases(obj: Any, reverse_aliases: Dict[str, str]) -> Any:
-    """Deterministically restore all 〔M1〕 speaker short codes back to full original nicknames."""
+    """Deterministically restore 〔M1〕 / [M1] / bare owner M1 speaker short codes back to full nicknames."""
     if not reverse_aliases:
         return obj
     bare_map = {code.strip("〔〕"): nick for code, nick in reverse_aliases.items()}
+    bracket_pat = re.compile(r"(?:〔|\[|【|\()(M\d+)(?:〕|\]|】|\))")
+    bare_pat = re.compile(r"(?<![A-Za-z0-9_])(M\d+)(?![A-Za-z0-9_])")
 
     def _replace_str(text: str, *, allow_bare: bool = False) -> str:
+        if not text or "M" not in text:
+            return text
         if allow_bare and text.strip() in bare_map:
             return bare_map[text.strip()]
-        if "〔M" not in text:
-            return text
-        out = text
-        for code, nick in reverse_aliases.items():
-            if code in out:
-                out = out.replace(code, nick)
+        out = bracket_pat.sub(lambda m: bare_map.get(m.group(1), m.group(0)), text)
+        if allow_bare and "M" in out:
+            out = bare_pat.sub(lambda m: bare_map.get(m.group(1), m.group(0)), out)
         return out
 
     def _walk(val: Any, key_name: str = "") -> Any:
@@ -981,22 +1065,22 @@ def chunk_messages(
         if not current:
             return
         if chunk_used_aliases:
-            # Only keep aliases that appear >= 2 times in THIS chunk; single-hit codes cost more in legend
-            # than printing the raw nickname once inline.
-            single_hits = {
-                code: nick for code, nick in chunk_used_aliases.items()
-                if chunk_alias_counts.get(code, 0) < 2
-            }
-            kept_aliases = {
-                code: nick for code, nick in chunk_used_aliases.items()
-                if chunk_alias_counts.get(code, 0) >= 2
-            }
+            # Keep an alias only when its token savings across THIS chunk strictly beat legend overhead.
+            kept_aliases: Dict[str, str] = {}
+            dropped_aliases: Dict[str, str] = {}
+            for code, nick in chunk_used_aliases.items():
+                hits = chunk_alias_counts.get(code, 0)
+                nt = estimate_tokens(nick)
+                if hits >= 2 and hits * max(1, nt - 3) > (nt + 4):
+                    kept_aliases[code] = nick
+                else:
+                    dropped_aliases[code] = nick
             body_lines = current
-            if single_hits:
+            if dropped_aliases:
                 body_lines = []
                 for ln in current:
                     if "〔M" in ln:
-                        for scode, snick in single_hits.items():
+                        for scode, snick in dropped_aliases.items():
                             if scode in ln:
                                 ln = ln.replace(scode, snick)
                     body_lines.append(ln)
@@ -1043,21 +1127,33 @@ def chunk_messages(
         if repeat_count > 1:
             formatted = f"{formatted} (连续发送×{repeat_count})"
         line_budget = max(1, effective_limit - 12) if effective_limit >= 220 else effective_limit
-        for line_idx, line in enumerate(_split_oversized_line(formatted, line_budget)):
-            day_header = f"--- {msg_day} ---" if msg_day != current_day else ""
-            header_cost = (estimate_tokens(day_header) + 2) if day_header else 0
-            cost = estimate_tokens(line) + 2
-            if current and current_tokens + header_cost + cost > effective_limit:
+        split_lines = _split_oversized_line(formatted, line_budget)
+        # If the very first line of this message overflows the current chunk, flush first and
+        # re-format with fresh per-chunk dedup sets + full [HH:MM] timestamp so the new chunk
+        # never begins with a dangling "[重复前文]" / "[引用 X: 同前文]" stub from the prior chunk.
+        if split_lines:
+            first_day_header = f"--- {msg_day} ---" if msg_day != current_day else ""
+            first_header_cost = (estimate_tokens(first_day_header) + 2) if first_day_header else 0
+            first_cost = estimate_tokens(split_lines[0]) + 2
+            if current and current_tokens + first_header_cost + first_cost > effective_limit:
                 _flush_chunk()
                 current, current_tokens = [], 0
                 last_minute_key = ""
                 chunk_seen_quotes.clear()
                 chunk_seen_long.clear()
-                # If this line omitted its [HH:MM] prefix for the previous chunk, restore it at the start of the new chunk.
-                if same_minute and line_idx == 0:
-                    line = f"[{t.hour:02d}:{t.minute:02d}] {line}"
-                    cost = estimate_tokens(line) + 2
-                # Omit redundant overlap block when chunk splits cleanly on a day change or >=30 min silence gap.
+                formatted = format_message_compact(
+                    message,
+                    redact_pii=redact_pii,
+                    seen_quotes=chunk_seen_quotes if deduplicate_spam else None,
+                    seen_long_texts=chunk_seen_long if deduplicate_spam else None,
+                    include_seconds=False,
+                    omit_timestamp=False,
+                    max_body_chars=single_msg_cap,
+                    speaker_alias=code,
+                )
+                if repeat_count > 1:
+                    formatted = f"{formatted} (连续发送×{repeat_count})"
+                split_lines = _split_oversized_line(formatted, line_budget)
                 clean_gap = False
                 if msg_day != current_day:
                     clean_gap = True
@@ -1067,8 +1163,6 @@ def chunk_messages(
                             clean_gap = True
                     except Exception:
                         pass
-                # Carry up to 2 short trailing lines from the previous chunk as continuity context
-                # (within overlap_budget) to reduce cross-chunk speaker/topic fragmentation.
                 if overlap_budget > 0 and recent_tail_lines and not clean_gap:
                     ctx_lines = [
                         (ln[:48] + "…") if len(ln) > 48 else ln
@@ -1076,10 +1170,22 @@ def chunk_messages(
                     ]
                     ctx_block = "[前段衔接上下文，仅承接指代勿重复总结]\n" + "\n".join(ctx_lines) + "\n[本段正文开始]"
                     ctx_cost = estimate_tokens(ctx_block) + 2
-                    if ctx_cost <= overlap_budget and ctx_cost + cost + 14 <= effective_limit:
+                    re_cost = estimate_tokens(split_lines[0]) + 2
+                    if ctx_cost <= overlap_budget and ctx_cost + re_cost + 14 <= effective_limit:
                         current.append(ctx_block)
                         current_tokens += ctx_cost
-                # Re-emit date banner at the top of the new chunk so every chunk is self-contained.
+                current_day = ""
+
+        for line_idx, line in enumerate(split_lines):
+            day_header = f"--- {msg_day} ---" if msg_day != current_day else ""
+            header_cost = (estimate_tokens(day_header) + 2) if day_header else 0
+            cost = estimate_tokens(line) + 2
+            if current and current_tokens + header_cost + cost > effective_limit:
+                _flush_chunk()
+                current, current_tokens = [], 0
+                last_minute_key = ""
+                chunk_seen_quotes.clear()
+                chunk_seen_long.clear()
                 day_header = f"--- {msg_day} ---"
                 header_cost = estimate_tokens(day_header) + 2
             if day_header:
@@ -1811,8 +1917,23 @@ def _extract_direct_self_mentions(
         folded = body.casefold()
         hit_kind = ""
         for at_pat, q_colon, q_close in patterns:
-            if at_pat in folded:
-                hit_kind = "@提及"
+            search_from = 0
+            while True:
+                pos = folded.find(at_pat, search_from)
+                if pos < 0:
+                    break
+                left_ok = pos == 0 or not (folded[pos - 1].isalnum() or folded[pos - 1] in "._-+")
+                end_pos = pos + len(at_pat)
+                right_ok = (
+                    end_pos >= len(folded)
+                    or folded[end_pos].isspace()
+                    or folded[end_pos] in "\u2005,，.。!！?？:：;；)）]】、@/"
+                )
+                if left_ok and right_ok:
+                    hit_kind = "@提及"
+                    break
+                search_from = pos + 1
+            if hit_kind:
                 break
             if q_colon in folded or q_close in folded:
                 hit_kind = "回复我"
@@ -1853,6 +1974,8 @@ def _extract_deterministic_links_files(
             m_file = _RICH_FILE_RE.match(raw)
             if m_file:
                 fname = m_file.group(1).strip()
+                if redact_pii:
+                    fname = redact_sensitive_text(fname)
                 key = f"file:{fname.casefold()}"
                 if fname and key not in seen_keys:
                     seen_keys.add(key)
@@ -1868,6 +1991,8 @@ def _extract_deterministic_links_files(
             m_link = _RICH_LINK_RE.match(raw)
             if m_link:
                 url = m_link.group(2).strip().rstrip(".,;!?，。；！？")
+                if redact_pii:
+                    url = redact_sensitive_text(url)
                 key = f"url:{url.casefold()}"
                 if url and key not in seen_keys:
                     seen_keys.add(key)
@@ -2331,7 +2456,10 @@ def summarize_messages(
             if clean_self_names
             else ""
         )
-        map_hint = "（多段中间提取：仅提炼实质要点，依据≤30字，links_files留空）\n" if total_chunks > 1 else ""
+        map_hint = (
+            "（多段中间提取：仅提炼实质要点，每项最多1条≤30字依据，atmosphere留空对象，links_files留空）\n"
+            if total_chunks > 1 else ""
+        )
         prompt = (
             f"群聊：{group_name}\n时间：{start:%Y-%m-%d %H:%M} 至 {end:%Y-%m-%d %H:%M}\n"
             f"模板：{template_meta['name']}\n{keyword_note}{self_note}{map_hint}"
@@ -2479,7 +2607,13 @@ def summarize_messages(
             )
             with progress_lock:
                 emit_progress(completed_calls, total_calls, label)
-            compact_batch = [_compact_summary_for_llm(item, drop_keys=("links_files",)) for item in batch]
+            compact_batch = [
+                _compact_summary_for_llm(
+                    _sanitize_summary_output(item, known_senders=known_senders),
+                    drop_keys=("links_files",),
+                )
+                for item in batch
+            ]
             ev_rule = "" if resolved_template_id == "concise" else "，保留原文依据"
             merge_prompt = (
                 f"合并以下 {len(batch)} 份分段总结为去重后的完整群聊总结。"
@@ -2684,9 +2818,11 @@ def _select_relevant_messages(
         if idx in chosen_indices:
             continue
         if used_tokens + costs[idx] > tail_limit:
-            break
+            continue
         chosen_indices.add(idx)
         used_tokens += costs[idx]
+    if not chosen_indices and prepared:
+        chosen_indices.add(len(prepared) - 1)
 
     return [prepared[i] for i in sorted(chosen_indices)]
 
@@ -2904,25 +3040,52 @@ def combine_group_summaries(
         "api_calls": 0, "repair_calls": 0,
     }
     group_names = [item["group_name"] for item in compact_inputs]
+    # Collect known member names from all source summaries so post-combine sanitizer preserves them cleanly.
+    known_combine_senders: set = set()
+    for src_item in compact_inputs:
+        for am in src_item.get("active_members") or []:
+            if isinstance(am, dict) and am.get("name"):
+                known_combine_senders.add(str(am["name"]).strip())
+            elif isinstance(am, str) and am.strip():
+                known_combine_senders.add(am.strip())
     # Omit bulky links_files from combine LLM prompt and merge them deterministically in Python (saves 2K-6K tokens!).
     compacted_payload = [
         _compact_summary_for_llm(item, drop_keys=("links_files",))
         for item in compact_inputs
     ]
-    user_prompt = (
-        f"以下是 {len(compact_inputs)} 个微信群（{'、'.join(group_names)}）各自独立的总结结果，"
-        f"请合并提炼一份「跨群联合总览」，按重要程度排序，并在各项中保留【群名】归属（links_files 留空数组）。\n\n各群总结：\n"
-        f"{json.dumps(compacted_payload, ensure_ascii=False, separators=(',', ':'))}"
+    profile = getattr(client, "profile", {}) or {}
+    combine_merge_limit = _resolve_int_setting(
+        None, profile, "merge_token_limit", CHUNK_TOKEN_LIMIT, low=1_500, high=200_000,
     )
-    merged = _call_and_parse(
-        client,
-        user_prompt,
-        usage_totals,
-        usage_lock,
-        cancel_event=cancel_event,
-        system_prompt=sys_prompt,
+    current_level: List[Dict[str, Any]] = compacted_payload
+    while len(current_level) > 1:
+        batches = _group_partials_by_token_limit(current_level, combine_merge_limit)
+        next_level: List[Dict[str, Any]] = []
+        for batch in batches:
+            if len(batch) == 1:
+                next_level.append(batch[0])
+                continue
+            batch_groups = [str(x.get("group_name") or "") for x in batch if x.get("group_name")]
+            scope_hint = f"（{'、'.join(batch_groups)}）" if batch_groups else ""
+            user_prompt = (
+                f"以下是 {len(batch)} 份微信群总结{scope_hint}，"
+                f"请合并提炼一份「跨群联合总览」，按重要程度排序，并在各项中保留【群名】归属（links_files 留空数组）。\n\n各群总结：\n"
+                f"{json.dumps(batch, ensure_ascii=False, separators=(',', ':'))}"
+            )
+            batch_merged = _call_and_parse(
+                client,
+                user_prompt,
+                usage_totals,
+                usage_lock,
+                cancel_event=cancel_event,
+                system_prompt=sys_prompt,
+            )
+            next_level.append(_compact_summary_for_llm(batch_merged, drop_keys=("links_files",)))
+        current_level = next_level
+    merged = _sanitize_summary_output(
+        _dedup_merged_summary(current_level[0]),
+        known_senders=known_combine_senders or None,
     )
-    merged = _sanitize_summary_output(_dedup_merged_summary(merged))
     # Deterministically merge all source groups' links_files tagged with 【group_name】.
     merged_links: List[Dict[str, Any]] = list(merged.get("links_files") or [])
     seen_link_vals = {

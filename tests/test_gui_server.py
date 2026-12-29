@@ -624,9 +624,18 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.thread.start()
 
     def tearDown(self):
+        import gc
         self.server.shutdown()
         self.server.server_close()
-        self.tmp.cleanup()
+        for attempt in range(5):
+            try:
+                self.tmp.cleanup()
+                break
+            except PermissionError:
+                gc.collect()
+                if attempt >= 4:
+                    break
+                time.sleep(0.05 * (attempt + 1))
 
     def _raw_request(self, method, path, body=None, headers=None):
         import http.client
@@ -2966,6 +2975,19 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertIn("resetConnectedCaches", js_t6)
         self.assertIn("isComposing", js_t6)
         self.assertIn("askInFlight", js_t6)
+
+        # 6. Wave 27: internal _-prefixed keys stripped from get_summary_job(), safe fetch export & entity highlight.
+        with self.manager._summary_job_lock:
+            self.manager.summary_jobs["internal-check"] = {
+                "id": "internal-check", "status": "completed", "results": {}, "errors": {},
+                "group_names": [], "_combine_key": ("secret",), "_group_steps": {"g1": (1, 1)},
+            }
+        clean_snap = self.manager.get_summary_job("internal-check")
+        self.assertNotIn("_combine_key", clean_snap)
+        self.assertNotIn("_group_steps", clean_snap)
+        self.assertIn("seenLatestJobId", js_t6)
+        self.assertIn("lastResourcesData", js_t6)
+        self.assertIn("_downloadBlobFile(blob, fname)", js_t6)
 
 
 if __name__ == "__main__":

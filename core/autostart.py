@@ -22,19 +22,41 @@ def _launch_command() -> str:
     return f'"{launcher}" "{script}"'
 
 
+def _extract_exe_path(command: str) -> str:
+    raw = str(command or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith('"'):
+        end = raw.find('"', 1)
+        return raw[1:end] if end > 1 else raw.strip('"')
+    return raw.split(None, 1)[0]
+
+
 def autostart_status() -> Dict[str, object]:
     if sys.platform != "win32":
-        return {"supported": False, "enabled": False, "command": ""}
+        return {"supported": False, "enabled": False, "command": "", "stale": False}
     try:
         import winreg
 
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_SUBKEY, 0, winreg.KEY_READ) as key:
             val, _ = winreg.QueryValueEx(key, _VALUE_NAME)
-            return {"supported": True, "enabled": bool(str(val or "").strip()), "command": str(val or "")}
+            cmd = str(val or "").strip()
+            if not cmd:
+                return {"supported": True, "enabled": False, "command": "", "stale": False}
+            target = _extract_exe_path(cmd)
+            exists = bool(target and Path(target).exists())
+            matches_current = cmd == _launch_command()
+            return {
+                "supported": True,
+                "enabled": exists,
+                "command": cmd,
+                "matches_current": matches_current,
+                "stale": (not exists) or (not matches_current),
+            }
     except FileNotFoundError:
-        return {"supported": True, "enabled": False, "command": ""}
+        return {"supported": True, "enabled": False, "command": "", "stale": False}
     except OSError:
-        return {"supported": True, "enabled": False, "command": ""}
+        return {"supported": True, "enabled": False, "command": "", "stale": False}
 
 
 def set_autostart(enabled: bool) -> Dict[str, object]:

@@ -10,6 +10,7 @@ import os
 import re
 import socket
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -155,7 +156,7 @@ class UpdateManager:
             if code == 404:
                 raise RuntimeError("未找到可用的更新发布信息（HTTP 404）") from None
             raise RuntimeError(f"更新服务器返回 HTTP {code}") from None
-        except (urllib.error.URLError, socket.timeout, TimeoutError) as exc:
+        except (http.client.HTTPException, urllib.error.URLError, socket.timeout, TimeoutError) as exc:
             reason = getattr(exc, "reason", exc)
             raise RuntimeError(f"无法连接 GitHub 更新服务器：{reason}；如网络受限请先在设置中配置代理") from None
 
@@ -178,7 +179,7 @@ class UpdateManager:
                 raise RuntimeError("更新元数据体积异常，已中止解析")
             try:
                 parsed = json.loads(raw_bytes.decode("utf-8"))
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 raise RuntimeError("更新服务器返回了无法解析的 JSON 数据") from None
         if not isinstance(parsed, dict):
             raise RuntimeError("更新服务器返回的 JSON 结构无效")
@@ -281,9 +282,16 @@ class UpdateManager:
                     output.write(chunk)
             if digest.hexdigest().lower() != expected.lower():
                 raise RuntimeError("更新包哈希校验失败，文件已删除")
-            os.replace(part_path, target)
+            for attempt in range(5):
+                try:
+                    os.replace(part_path, target)
+                    break
+                except PermissionError:
+                    if attempt >= 4:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
             return target
-        except (http.client.IncompleteRead, socket.timeout, TimeoutError, ConnectionResetError, OSError) as exc:
+        except (http.client.HTTPException, socket.timeout, TimeoutError, ConnectionResetError, OSError) as exc:
             part_path.unlink(missing_ok=True)
             raise RuntimeError(f"更新包下载中断，请检查网络或代理后重试：{exc}") from None
         except Exception:

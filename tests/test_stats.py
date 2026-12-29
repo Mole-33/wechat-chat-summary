@@ -2252,6 +2252,159 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertEqual(len(gap_chunks), 2)
         self.assertNotIn("[前段衔接上下文", gap_chunks[1])
 
+    def test_v114_wave25_hotwords_storage_reporter_models_and_summarizer_fixes(self):
+        import json
+        import sqlite3
+        from core.models import ChatMessage
+        from core.reporter import _sanitize_excel_text
+        from core.stats_engine import extract_hot_words, extract_interactions
+        from core.storage import StorageManager
+        from core.summarizer import (
+            _collapse_consecutive_spam,
+            _expand_speaker_aliases,
+            _extract_deterministic_links_files,
+            _extract_direct_self_mentions,
+            _select_relevant_messages,
+            _strip_url_tracking_for_llm,
+            anonymize_summary,
+            chunk_messages,
+            combine_group_summaries,
+        )
+
+        # 1. Fixed _STOP_EDGE_CHARS preserves real work/tech Chinese hot words & ignores quoted @mentions.
+        hw_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, i, 0), "研发群", "张三", "发版 上线 开发 方案 接口 性能 数据库", sender_id="u1")
+            for i in range(5)
+        ]
+        hw_words = {item["word"] for item in extract_hot_words(hw_msgs, top_n=12)}
+        for expected in ("发版", "上线", "开发", "方案", "接口", "性能"):
+            self.assertIn(expected, hw_words)
+
+        inter_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", "同意 [引用 李四: @王五 请核对]", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 1), "研发群", "李四", "收到", sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 10, 2), "研发群", "王五", "好", sender_id="u3"),
+        ]
+        pairs = {(p["from"], p["to"]) for p in extract_interactions(inter_msgs)}
+        self.assertIn(("张三", "李四"), pairs)
+        self.assertNotIn(("张三", "王五"), pairs)
+
+        # 2. ChatMessage.word_count handles quote-only & multiline quote replies accurately.
+        self.assertEqual(ChatMessage(datetime(2026, 9, 17, 10, 0), "g", "u", "[引用 李四: 很长的原文]", msg_type="quote").word_count, 0)
+        self.assertEqual(ChatMessage(datetime(2026, 9, 17, 10, 0), "g", "u", "收到\n[引用 李四: 很长的原文]", msg_type="quote").word_count, 2)
+
+        # 3. _sanitize_excel_text blocks leading-space/newline formula injection.
+        self.assertTrue(_sanitize_excel_text(" =CMD|'/C calc'!A0").startswith("'"))
+        self.assertTrue(_sanitize_excel_text("\n+1+1").startswith("'"))
+
+        # 4. StorageManager.get_period_summary prefers latest real nickname over '未知成员'.
+        from core.models import GroupDailySummary, MemberDailyStat
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sm = StorageManager(db_path=Path(tmp) / "stats.db")
+            for day, nick in (("2026-09-15", "未知成员"), ("2026-09-16", "张三"), ("2026-09-17", "Alice")):
+                sm.replace_daily_summary(
+                    "g1",
+                    GroupDailySummary(
+                        group_name="研发群",
+                        date_str=day,
+                        total_messages=10,
+                        total_members_spoke=1,
+                        total_words=100,
+                        peak_hour=10,
+                        peak_hour_count=10,
+                        member_stats=[
+                            MemberDailyStat(
+                                nickname=nick, member_key="u1", message_count=10,
+                                total_words=100, ratio=1.0, first_msg_time="10:00:00",
+                                last_msg_time="10:10:00", rank=1,
+                            )
+                        ],
+                    ),
+                )
+            period, covered = sm.get_period_summary("g1", days=7)
+            self.assertEqual(covered, 3)
+            self.assertEqual(period.member_stats[0].nickname, "Alice")
+
+        # 5. redact_pii=True redacts [文件] & [链接] card PII in _extract_deterministic_links_files.
+        pii_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", "[文件] 客户13812345678名单.xlsx", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 1), "研发群", "张三", "[链接] 详情 (https://example.com/?email=alice@corp.com)", sender_id="u1"),
+        ]
+        det_pii = _extract_deterministic_links_files(pii_msgs, redact_pii=True)
+        joined_pii = json.dumps(det_pii, ensure_ascii=False)
+        self.assertNotIn("13812345678", joined_pii)
+        self.assertNotIn("alice@corp.com", joined_pii)
+
+        # 6. Multi-group spam/bubble merge & heterogeneous media/ack folding preserve group boundaries.
+        cross_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0, 0), "研发群", "张三", "今晚发版", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 0, 10), "家庭群", "张三", "晚上吃火锅", sender_id="u1"),
+        ]
+        collapsed_cross = _collapse_consecutive_spam(cross_msgs)
+        self.assertEqual(len(collapsed_cross), 2)
+
+        het_media = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0, i), "研发群", f"群友{i % 3}", "[图片]" if i % 2 == 0 else "[动画表情]", sender_id=f"u{i % 3}")
+            for i in range(6)
+        ]
+        collapsed_het = _collapse_consecutive_spam(het_media)
+        self.assertEqual(len(collapsed_het), 1)
+        self.assertIn("图片×3", collapsed_het[0][0].content)
+        self.assertIn("动画表情×3", collapsed_het[0][0].content)
+
+        # 7. anonymize_summary single-pass avoids double-replacement & _expand_speaker_aliases handles [M1] / M1、M2.
+        anon = anonymize_summary({
+            "group_name": "研发群",
+            "core_summary": "A和张三讨论API设计",
+            "active_members": [{"name": "A", "note": "主讲"}, {"name": "张三", "note": "评审"}],
+        })
+        self.assertIn("API设计", anon["core_summary"])
+        self.assertNotIn("成员成员", anon["core_summary"])
+
+        expanded = _expand_speaker_aliases(
+            {"core_summary": "[M1]确认周五发布 Mac M1 客户端", "action_items": [{"owner": "M1、M2", "task": "跟进"}]},
+            {"〔M1〕": "陈小明", "〔M2〕": "李四"},
+        )
+        self.assertIn("陈小明确认周五发布 Mac M1 客户端", expanded["core_summary"])
+        self.assertEqual(expanded["action_items"][0]["owner"], "陈小明、李四")
+
+        # 8. _extract_direct_self_mentions ignores emails & prefix nicknames, and _select_relevant_messages never returns 0.
+        mention_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "李四", "发邮件给 test@wang.com 谢谢", sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 10, 1), "研发群", "李四", "@王五 请确认接口", sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 10, 2), "研发群", "李四", "@王 请看下发布单", sender_id="u2"),
+        ]
+        m_hits = _extract_direct_self_mentions(mention_msgs, ["wang", "王"])
+        self.assertEqual(len(m_hits), 1)
+        self.assertIn("请看下发布单", m_hits[0]["summary"])
+
+        tiny_sel = _select_relevant_messages(
+            [
+                ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", "简短历史消息", sender_id="u1"),
+                ChatMessage(datetime(2026, 9, 17, 10, 5), "研发群", "李四", "超长收尾" * 400, sender_id="u2"),
+            ],
+            "完全无关问题XYZ",
+            token_budget=40,
+        )
+        self.assertGreaterEqual(len(tiny_sel), 1)
+
+        # 9. Long query-less URL > 80 chars compacts cleanly & chunk boundary never leaves dangling [重复前文].
+        long_url = "https://cdn.example.com/assets/2026/09/17/very/deep/signed/path/segment/abcdef1234567890abcdef1234567890.png"
+        comp_url = _strip_url_tracking_for_llm(f"看下 {long_url}")
+        self.assertLess(len(comp_url), len(long_url))
+        self.assertIn("https://cdn.example.com/assets/2026/…", comp_url)
+
+        repeat_body = "关于下周四全量灰度发布与回滚演练的核心结论与检查清单：" + ("系统核验步骤明细" * 28)
+        dup_boundary = [
+            ChatMessage(datetime(2026, 9, 17, 9, 0), "研发群", "张三", repeat_body, sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 9, 2), "研发群", "李四", "补充说明：" + ("接口压测指标数据" * 42), sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 9, 4), "研发群", "王五", repeat_body, sender_id="u3"),
+        ]
+        bd_chunks = chunk_messages(dup_boundary, limit=725)
+        self.assertGreaterEqual(len(bd_chunks), 2)
+        self.assertNotIn("[重复前文", bd_chunks[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

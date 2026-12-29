@@ -60,10 +60,13 @@ def notify(title: str, message: str, *, non_blocking: bool = True) -> None:
         if not _TOAST_SEMAPHORE.acquire(blocking=False):
             LOGGER.debug("桌面通知并发已达上限，跳过重复弹窗")
             return
-        threading.Thread(
-            target=_show_windows_toast_bounded,
-            args=(clean_title, clean_message),
-            daemon=True,
-        ).start()
+        try:
+            threading.Thread(
+                target=_show_windows_toast_bounded,
+                args=(clean_title, clean_message),
+                daemon=True,
+            ).start()
+        except RuntimeError:
+            _TOAST_SEMAPHORE.release()
     else:
         _show_windows_toast(clean_title, clean_message)

@@ -8,6 +8,7 @@ const state = {
   providers: [],
   jobId: "",
   lastJobId: "",
+  seenLatestJobId: "",
   jobPollFailures: 0,
   jobPollTimer: null,
   jobStartedAt: 0,
@@ -28,6 +29,7 @@ const state = {
   sessionCachedTokens: 0,
   countedTokenKeys: new Set(),
   lastResources: [],
+  lastResourcesData: null,
   resourceType: "all",
   resourceSeq: 0,
   lastSearchResults: [],
@@ -535,6 +537,9 @@ function resetConnectedCaches() {
   state.lastSearchResults = [];
   state.lastSearchKeyword = "";
   state.lastResources = [];
+  state.lastResourcesData = null;
+  state.askHistory = [];
+  renderAskThread();
   if ($("msgSearchResults")) {
     $("msgSearchResults").innerHTML = "";
     $("msgSearchResults").classList.add("hidden");
@@ -664,9 +669,20 @@ async function refreshStatus() {
       renderGroups();
       renderLiveFeed();
     }
-    const resumableJob = state.status.active_summary_job_id || state.status.latest_summary_job_id;
-    if (resumableJob && !state.jobId && !state.startingSummary && resumableJob !== state.lastJobId) {
-      resumeActiveJob(resumableJob);
+    const activeJob = state.status.active_summary_job_id || "";
+    const latestJob = state.status.latest_summary_job_id || "";
+    if (activeJob && !state.jobId && !state.startingSummary && activeJob !== state.lastJobId) {
+      state.seenLatestJobId = latestJob || activeJob;
+      resumeActiveJob(activeJob);
+    } else if (
+      latestJob &&
+      !state.jobId &&
+      !state.startingSummary &&
+      latestJob !== state.seenLatestJobId &&
+      (!state.currentJob || latestJob !== state.lastJobId)
+    ) {
+      state.seenLatestJobId = latestJob;
+      resumeActiveJob(latestJob);
     }
     syncOnboardingGuide();
   } catch (_) {} finally {
@@ -685,8 +701,16 @@ async function connectWechat() {
   state.connecting = true;
   syncConnectButtonState();
   try {
+    const prevAccount = state.status.account?.account || "";
     const data = await api("/api/wechat/connect", { method: "POST", body: JSON.stringify({ account }) });
+    if (prevAccount && prevAccount !== (data.account?.account || account)) {
+      state.liveMessages = [];
+      resetConnectedCaches();
+      renderLiveFeed();
+    }
     state.groups = data.groups || [];
+    const validGroupIds = new Set(state.groups.map((g) => g.id));
+    state.selected = new Set([...state.selected].filter((id) => validGroupIds.has(id)));
     state.liveVersion = -1;
     state.status = {
       ...state.status,
@@ -2024,7 +2048,7 @@ function renderSummaryResults(job) {
     )}&format=md" title="一键合并打包下载本次全部群聊总结">📦 打包 MD</a><a class="btn btn-secondary btn-xs" href="/api/summary/download-all?id=${encodeURIComponent(
       job.id
     )}&format=html" title="导出带目录导航与打印 PDF 排版的汇总 HTML 报告">📄 打包 HTML</a><button type="button" class="btn btn-secondary btn-xs toggle-all-cards" data-collapsed="false">全部收起</button></div>`;
-    bar.querySelector(".combine-summary-btn").onclick = (ev) => combineSummaryJob(job.id, ev.currentTarget);
+    bar.querySelector(".combine-summary-btn").onclick = (ev) => combineSummaryJob(job.id, ev.currentTarget, hasCombined);
     const toggleAllBtn = bar.querySelector(".toggle-all-cards");
     if (toggleAllBtn) {
       toggleAllBtn.onclick = () => {
@@ -2824,6 +2848,7 @@ function renderResourceResults(data) {
   if (!box) return;
   const list = Array.isArray(data?.resources) ? data.resources : [];
   state.lastResources = list;
+  state.lastResourcesData = data && typeof data === "object" ? data : { resources: list, counts: {} };
   const counts = data?.counts || {};
   document.querySelectorAll(".resource-type-chip").forEach((chip) => {
     const rt = chip.dataset.rtype;
@@ -3125,7 +3150,7 @@ async function importSettingsFile(file) {
   }
 }
 
-function exportFilteredMessages(fmt) {
+async function exportFilteredMessages(fmt) {
   const groups = selectedGroups();
   if (!groups.length) return toast("请先连接微信并选择群聊", "error");
   const start = $("summaryStart").value;
@@ -3141,7 +3166,31 @@ function exportFilteredMessages(fmt) {
   });
   if (keyword) params.set("keyword", keyword);
   if (sender) params.set("sender", sender);
-  window.location.href = `/api/messages/export?${params.toString()}`;
+  try {
+    const resp = await fetch(`/api/messages/export?${params.toString()}`, { credentials: "same-origin" });
+    if (!resp.ok) {
+      let errMsg = `导出失败（HTTP ${resp.status}）`;
+      try {
+        const j = await resp.json();
+        if (j?.message) errMsg = j.message;
+      } catch (_) {}
+      return toast(errMsg, "error");
+    }
+    const cd = resp.headers.get("Content-Disposition") || "";
+    const utf8Match = cd.match(/filename\*=UTF-8''([^;\s]+)/i);
+    const plainMatch = cd.match(/filename="([^"]+)"/i);
+    let fname = `chatlog.${fmt}`;
+    if (utf8Match) {
+      try { fname = decodeURIComponent(utf8Match[1]); } catch (_) {}
+    } else if (plainMatch) {
+      fname = plainMatch[1];
+    }
+    const blob = await resp.blob();
+    _downloadBlobFile(blob, fname);
+    toast(`已导出 ${fname}`, "success");
+  } catch (e) {
+    toast(e?.message || "导出请求失败，请检查本地服务状态", "error");
+  }
 }
 
 function renderAskThread(loadingQuestion = "") {
@@ -3319,18 +3368,23 @@ async function askGroupChat() {
 }
 
 function highlightKeywordHtml(text, keyword) {
-  const escaped = escapeHtml(text || "");
+  const raw = String(text || "");
   const terms = String(keyword || "")
     .split(/[\s|]+/)
     .map((t) => t.trim())
     .filter((t) => t.length >= 1)
+    .sort((a, b) => b.length - a.length)
     .slice(0, 8);
-  if (!terms.length) return escaped;
-  const pattern = terms.map((t) => escapeHtml(t).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  if (!terms.length) return escapeHtml(raw);
+  const pattern = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
   try {
-    return escaped.replace(new RegExp(`(${pattern})`, "gi"), "<mark>$1</mark>");
+    const re = new RegExp(`(${pattern})`, "gi");
+    const parts = raw.split(re);
+    return parts
+      .map((seg, idx) => (idx % 2 === 1 ? `<mark>${escapeHtml(seg)}</mark>` : escapeHtml(seg)))
+      .join("");
   } catch (_) {
-    return escaped;
+    return escapeHtml(raw);
   }
 }
 
@@ -3470,10 +3524,11 @@ async function searchOfflineTopicHistory() {
   }
 }
 
-async function combineSummaryJob(jobId, btn) {
+async function combineSummaryJob(jobId, btn, forceRefresh = false) {
   if (!jobId) return;
   const providerId = $("summaryProvider")?.value || "";
   const customPrompt = ($("summaryCustomPrompt")?.value || "").trim();
+  const force = !!forceRefresh || !!$("summaryForceRefresh")?.checked;
   const original = btn ? btn.textContent : "";
   if (btn) {
     btn.disabled = true;
@@ -3482,13 +3537,13 @@ async function combineSummaryJob(jobId, btn) {
   try {
     const res = await api("/api/summary/combine", {
       method: "POST",
-      body: JSON.stringify({ id: jobId, provider_id: providerId, custom_prompt: customPrompt }),
+      body: JSON.stringify({ id: jobId, provider_id: providerId, custom_prompt: customPrompt, force_refresh: force }),
     });
     if (state.currentJob && state.currentJob.id === jobId) {
       state.currentJob.results = { ...(state.currentJob.results || {}), __combined__: res.result };
       renderSummaryResults(state.currentJob);
     }
-    toast("跨群联合总览已生成并置顶", "success");
+    toast(res.deduplicated ? "已复用本次跨群联合总览（0 Token）" : "跨群联合总览已生成并置顶", "success");
   } catch (e) {
     toast(e.message, "error");
     if (btn) {
@@ -3773,6 +3828,8 @@ async function togglePrivateChats(enabled) {
     state.settings.include_private_chats = !!enabled;
     if (Array.isArray(res.groups) && res.groups.length) {
       state.groups = res.groups;
+      const validIds = new Set(state.groups.map((g) => g.id));
+      state.selected = new Set([...state.selected].filter((id) => validIds.has(id)));
       renderGroups();
     }
     toast(enabled ? "已加载最近 1 对 1 私聊会话" : "已切换为仅显示群聊", "success");
@@ -4065,7 +4122,7 @@ function bind() {
       const action = act.dataset.resAction;
       if (action === "more") {
         state.resourcePageLimit = (state.resourcePageLimit || LIST_PAGE_SIZE) + LIST_PAGE_SIZE;
-        renderResourceResults({ resources: state.lastResources || [], counts: {} });
+        renderResourceResults(state.lastResourcesData || { resources: state.lastResources || [], counts: {} });
         return;
       }
       const itemEl = act.closest(".resource-item");

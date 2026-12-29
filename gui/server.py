@@ -523,8 +523,8 @@ class GUIStateManager:
             if job is None:
                 return None
             # Each job["results"][gid] entry is replaced atomically and never mutated in place;
-            # shallow-copying the top-level dict avoids deep-copying hundreds of KB under the lock every 1s poll.
-            snap = dict(job)
+            # strip _-prefixed internal keys and shallow-copy top-level containers cleanly.
+            snap = {k: v for k, v in job.items() if not str(k).startswith("_")}
             snap["results"] = dict(job.get("results") or {})
             snap["errors"] = dict(job.get("errors") or {})
             snap["group_names"] = list(job.get("group_names") or [])
@@ -786,15 +786,31 @@ class GUIStateManager:
                 self.groups = {}
                 self._connecting = False
             raise
+        prev_account = str((getattr(self, "account_info", None) or {}).get("account") or "")
         if lock is not None:
             with lock:
                 self.account_info = info
                 self.groups = {item["id"]: item for item in groups}
                 self._connecting = False
+                if prev_account and prev_account != str(info.get("account") or account):
+                    self.live_messages.clear()
+                    self.live_version = getattr(self, "live_version", 0) + 1
+                    self.monitor_error = ""
+                    for attr in ("monitor_watermarks", "monitor_failures", "monitor_retry_after", "_watch_last_notified"):
+                        mapping = getattr(self, attr, None)
+                        if isinstance(mapping, dict):
+                            mapping.clear()
         else:
             self.account_info = info
             self.groups = {item["id"]: item for item in groups}
             self._connecting = False
+        if prev_account and prev_account != str(info.get("account") or account):
+            if hasattr(self, "_summary_job_lock") and hasattr(self, "_summary_dedup_cache"):
+                with self._summary_job_lock:
+                    self._summary_dedup_cache.clear()
+            if hasattr(self, "_chunk_checkpoint_lock") and hasattr(self, "_chunk_checkpoint_cache"):
+                with self._chunk_checkpoint_lock:
+                    self._chunk_checkpoint_cache.clear()
         self.settings.set("selected_account", account)
         auto_monitor_started = False
         if auto_start_monitor:
@@ -2228,6 +2244,7 @@ class GUIStateManager:
             finally:
                 if use_stream_gzip:
                     stream_ctx.close()
+            rows.clear()
             return raw_buf.getvalue(), ext, mime, safe, use_stream_gzip
         finally:
             rows.clear()
@@ -2391,6 +2408,7 @@ class GUIStateManager:
             completed_count = 0
             group_total = len(group_ids)
             group_progress_map: Dict[str, float] = {gid: 0.0 for gid in group_ids}
+            group_steps_map: Dict[str, Tuple[int, int]] = {}
 
             def update_overall_progress(gid: str, frac: float, text: str, *, stage: Optional[str] = None) -> None:
                 clamped = max(0.0, min(1.0, float(frac)))
@@ -2447,8 +2465,6 @@ class GUIStateManager:
                         group_id, 0.25, f"【{group['name']}】已读取 {len(messages)} 条，准备调用 AI（{group_number}/{group_total} 群）",
                         stage="summarizing",
                     )
-
-                    group_steps_map: Dict[str, Tuple[int, int]] = job.setdefault("_group_steps", {})
 
                     def progress(call_index, total_calls, text):
                         call_ratio = max(0.0, min(call_index / max(total_calls, 1), 1.0))
@@ -3491,15 +3507,21 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 inc_priv = bool(payload.get("include_private_chats", False))
                 manager.settings.set("include_private_chats", inc_priv)
                 groups_list = []
-                if getattr(manager.reader, "connected", False):
-                    with manager._db_lock:
+                with manager._lock:
+                    conn_gen = getattr(manager, "_conn_generation", 0)
+                with manager._db_read_guard():
+                    if getattr(manager.reader, "connected", False):
                         try:
                             refreshed = manager.reader.groups(include_private=inc_priv)
                         except TypeError:
                             refreshed = manager.reader.groups()
+                    else:
+                        refreshed = None
+                if refreshed is not None:
                     with manager._lock:
-                        manager.groups = {item["id"]: item for item in refreshed}
-                        groups_list = list(manager.groups.values())
+                        if getattr(manager, "_conn_generation", 0) == conn_gen:
+                            manager.groups = {item["id"]: item for item in refreshed}
+                            groups_list = list(manager.groups.values())
                 return self._json({"success": True, "include_private_chats": inc_priv, "groups": groups_list})
             if path == "/api/providers/discover-local":
                 return self._json({"success": True, "discovered": discover_local_llms()})

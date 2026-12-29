@@ -9,8 +9,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: true
+  group: release-publish
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -53,6 +53,9 @@ jobs:
         run: |
           $version = (python -c "import config; print(config.APP_VERSION)").Trim()
           if ($LASTEXITCODE -ne 0 -or -not $version) { throw "Failed to read APP_VERSION" }
+          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}" -ne "v$version") {
+            throw "Tag ${{ github.ref_name }} does not match config.APP_VERSION v$version"
+          }
           $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "v$version" }
           .\tools\build_portable.ps1 -Python python
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

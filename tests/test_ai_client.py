@@ -747,6 +747,96 @@ class TestCompatibleAIClient(unittest.TestCase):
         self.assertIn("**核心摘要**", card_md)
         self.assertIn("｜ 重点提示", card_md)
 
+    def test_v114_wave26_reasoning_namespaces_http422_url_key_validation_and_gui_app_safety(self):
+        import io
+        import logging
+        import sys
+        from email.message import Message
+        from core.ai_client import _is_reasoning_model
+        from core.autostart import _extract_exe_path
+        from core.secure_settings import _valid_api_url
+        import gui_app
+
+        # 1. Namespaced reasoning models (OpenRouter/SiliconFlow) detected accurately.
+        for m in ("openai/o3-mini", "openai/gpt-5", "Pro/deepseek-ai/DeepSeek-R1", "deepseek/deepseek-r1-distill"):
+            self.assertTrue(_is_reasoning_model(m), m)
+        self.assertFalse(_is_reasoning_model("deepseek/deepseek-chat"))
+
+        # 2. HTTP 422 parameter-stripping fallback works just like HTTP 400.
+        client = CompatibleAIClient({
+            "kind": "custom", "base_url": "https://api.example.com/v1",
+            "api_key": "sk-test", "model": "demo-422",
+        })
+        seen_bodies = []
+
+        class FakeOK:
+            headers = {}
+            def __enter__(self): return self
+            def __exit__(self, *_a): return False
+            def read(self, *_a):
+                return json.dumps({
+                    "choices": [{"message": {"content": '{"core_summary":"ok422"}'}, "finish_reason": "stop"}],
+                    "usage": {"total_tokens": 8},
+                }).encode("utf-8")
+
+        def fake_open_422(req, timeout=None):
+            body = json.loads(req.data.decode("utf-8"))
+            seen_bodies.append(body)
+            if len(seen_bodies) == 1:
+                err_body = b'{"error":{"message":"Unprocessable Entity: response_format json_object not supported"}}'
+                raise urllib.error.HTTPError(req.full_url, 422, "Unprocessable Entity", Message(), io.BytesIO(err_body))
+            return FakeOK()
+
+        with patch.object(client.opener, "open", side_effect=fake_open_422):
+            out = client.chat("sys", "user", json_mode=True)
+        self.assertEqual(len(seen_bodies), 2)
+        self.assertIn("ok422", out["content"])
+
+        # 3. _valid_api_url rejects hostless/spaced URLs; upsert_provider rejects empty custom URL & newline API key.
+        self.assertFalse(_valid_api_url("https://"))
+        self.assertFalse(_valid_api_url("https://api.example.com /v1"))
+        self.assertTrue(_valid_api_url("http://127.0.0.1:11434/v1"))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            store = SettingsStore(root / "settings.json", root / "secrets.bin")
+            with self.assertRaises(ValueError):
+                store.upsert_provider({"kind": "custom", "base_url": ""})
+            with self.assertRaises(ValueError):
+                store.upsert_provider({"kind": "openai", "api_key": "sk-line1\nline2"})
+
+        # 4. _RedactingFormatter scrubs exception tracebacks & sk_ / AIza keys; cleanup_stale_temp_artifacts protects own home.
+        fmt = gui_app._RedactingFormatter("%(levelname)s %(message)s")
+        secret_path = "C:" + "\\Users\\" + "Alice\\secret"
+        try:
+            raise RuntimeError(f"Leak sk_test_1234567890abcd and AIzaSyA1234567890abcdefghijk in {secret_path}")
+        except RuntimeError:
+            rec = logging.LogRecord("t", logging.ERROR, __file__, 1, "boom", (), sys.exc_info())
+        rendered = fmt.format(rec)
+        self.assertNotIn("sk_test_1234567890abcd", rendered)
+        self.assertNotIn("AIzaSyA1234567890abcdefghijk", rendered)
+        self.assertNotIn("\\Alice\\", rendered)
+        self.assertIn("%USERPROFILE%\\secret", rendered)
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            own_home = Path(tmp_root) / "wechat-ai-summary-own-home"
+            own_data = own_home / "data"
+            own_logs = own_home / "logs"
+            own_data.mkdir(parents=True)
+            own_logs.mkdir(parents=True)
+            (own_data / "settings.json").write_text("{}", encoding="utf-8")
+            stale_dir = Path(tmp_root) / "wechat-ai-summary-orphan"
+            stale_dir.mkdir()
+            res = gui_app.cleanup_stale_temp_artifacts(
+                data_dir=own_data, logs_dir=own_logs, runtime_dir=None,
+                temp_root=Path(tmp_root), max_age_seconds=0.0,
+            )
+            self.assertTrue((own_data / "settings.json").exists())
+            self.assertFalse(stale_dir.exists())
+            self.assertEqual(res["removed_dirs"], 1)
+
+        # 5. autostart._extract_exe_path parses quoted & unquoted HKCU Run commands.
+        self.assertEqual(_extract_exe_path('"C:\\App\\WeChatAISummary.exe" --flag'), "C:\\App\\WeChatAISummary.exe")
+
 
 if __name__ == "__main__":
     unittest.main()

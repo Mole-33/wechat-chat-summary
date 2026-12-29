@@ -46,10 +46,34 @@ def _clamp_int_arg(value: Any, default: int, *, low: int, high: int) -> int:
         parsed = default
     return max(low, min(parsed, high))
 
+_SUPPORTED_MCP_PROTOCOL_VERSIONS = frozenset({"2025-03-26", "2024-11-05"})
+_LOCAL_READONLY_ANNOTATIONS: Dict[str, Any] = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+_LLM_READONLY_ANNOTATIONS: Dict[str, Any] = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": False,
+    "openWorldHint": True,
+}
+
+
+def _db_read_ctx(manager: Any):
+    """Enter shared-read RWLock guard on GUIStateManager, falling back to legacy _db_lock in test doubles."""
+    guard = getattr(manager, "_db_read_guard", None)
+    if callable(guard):
+        return guard()
+    return manager._db_lock
+
+
 MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "list_chats",
         "description": "列出当前已连接微信的群聊（以及开启后的私聊会话）与已选列表，仅返回名称、ID 和成员数，不返回正文。",
+        "annotations": _LOCAL_READONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -61,6 +85,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "get_recent_messages",
         "description": "按时间范围只读获取指定微信会话的文字/富消息记录（自动过滤系统消息；若启用 MCP 脱敏则遮蔽手机号/邮箱/证件号）。",
+        "annotations": _LOCAL_READONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -75,6 +100,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "search_messages",
         "description": "在已选或指定会话中按关键词与/或发言人纯内存搜索消息（空格=且，| =或）。",
+        "annotations": _LOCAL_READONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -90,6 +116,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "get_daily_stats",
         "description": "获取指定群聊某日的发言排行榜、24 小时活跃分布、高频热词与互动关系榜。",
+        "annotations": _LOCAL_READONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -102,6 +129,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "get_period_stats",
         "description": "获取指定群聊最近 N 天（如 7 天周榜、30 天月榜）的累计发言排行榜与活跃时段分布。",
+        "annotations": _LOCAL_READONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -114,6 +142,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "ask_group",
         "description": "使用已配置的 AI 模型针对指定会话的聊天记录回答自然语言问题，返回带原文依据的结构化答案。",
+        "annotations": _LLM_READONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -128,6 +157,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "summarize_group",
         "description": "使用已配置的 AI 模型对单个会话生成结构化群聊总结（含核心摘要、与我相关、话题、决策、待办与金句）。",
+        "annotations": _LLM_READONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -143,6 +173,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "extract_resources",
         "description": "零 AI 费用纯内存提取指定会话中分享的网页链接、群文件、小程序、群公告与转发记录清单。",
+        "annotations": _LOCAL_READONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -157,6 +188,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "search_topic_history",
         "description": "基于本地 SQLite 聚合热词索引（零正文落盘）离线检索历史上讨论过某话题的群聊与日期。",
+        "annotations": _LOCAL_READONLY_ANNOTATIONS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -240,13 +272,19 @@ def handle_mcp_request(
     method = str(payload.get("method") or "").strip()
     params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
 
-    if method == "notifications/initialized" or ("id" not in payload and method.startswith("notifications/")):
+    if method == "notifications/initialized" or "id" not in payload:
         return None
     if method == "ping":
         return _rpc_result(req_id, {})
     if method == "initialize":
+        requested_ver = str(params.get("protocolVersion") or "").strip()
+        negotiated_ver = (
+            requested_ver
+            if requested_ver in _SUPPORTED_MCP_PROTOCOL_VERSIONS
+            else MCP_PROTOCOL_VERSION
+        )
         return _rpc_result(req_id, {
-            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "protocolVersion": negotiated_ver,
             "capabilities": {
                 "tools": {"listChanged": False},
                 "prompts": {"listChanged": False},
@@ -320,8 +358,10 @@ def handle_mcp_payload(
     if isinstance(payload, list):
         if not payload:
             return _rpc_error(None, -32600, "Invalid empty JSON-RPC 2.0 batch")
+        if len(payload) > 32:
+            return _rpc_error(None, -32600, "JSON-RPC 2.0 batch exceeds maximum size of 32")
         responses = []
-        for item in payload[:32]:
+        for item in payload:
             resp = handle_mcp_request(manager, item, redact_pii=redact_pii)
             if resp is not None:
                 responses.append(resp)
@@ -377,7 +417,7 @@ def _dispatch_tool(
         if end <= start:
             raise ValueError("结束时间必须晚于开始时间")
         limit = _clamp_int_arg(args.get("limit"), 100, low=1, high=300)
-        with manager._db_lock:
+        with _db_read_ctx(manager):
             if not getattr(manager.reader, "connected", False):
                 raise RuntimeError("请先在看板中连接微信账号")
             msgs = manager.reader.read_range(gid, group["name"], start, end)
@@ -464,7 +504,7 @@ def _dispatch_tool(
         if end <= start:
             raise ValueError("结束时间必须晚于开始时间")
         tpl = str(args.get("template_id") or manager.settings.get("summary_template", "general") or "general")
-        with manager._db_lock:
+        with _db_read_ctx(manager):
             if not getattr(manager.reader, "connected", False):
                 raise RuntimeError("请先在看板中连接微信账号")
             msgs = manager.reader.read_range(gid, group["name"], start, end)
@@ -561,7 +601,7 @@ def _dispatch_tool(
         try:
             for gid in group_ids:
                 group = manager._group(gid)
-                with manager._db_lock:
+                with _db_read_ctx(manager):
                     collected.extend(manager.reader.read_range(gid, group["name"], start, end))
             engine = getattr(manager, "engine", None)
             if engine is not None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import logging
@@ -362,7 +363,7 @@ def send_webhook(
                 time.sleep(0.6 * (2 ** attempt))
                 continue
             raise WebhookError(f"无法连接 Webhook 地址：{exc.reason}") from None
-        except OSError as exc:
+        except (http.client.HTTPException, OSError) as exc:
             if attempt + 1 < attempts:
                 time.sleep(0.6 * (2 ** attempt))
                 continue

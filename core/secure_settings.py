@@ -47,8 +47,27 @@ def _looks_like_api_key(value: str) -> bool:
 
 
 def _valid_api_url(value: str) -> bool:
-    value = str(value or "").strip().lower()
-    return value.startswith(("http://", "https://")) and "://" in value
+    raw = str(value or "").strip()
+    if not raw or any(ch.isspace() or ord(ch) < 32 for ch in raw):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(raw)
+        _ = parts.port
+    except ValueError:
+        return False
+    return parts.scheme.lower() in {"http", "https"} and bool(parts.hostname)
+
+
+def _read_bytes_with_retry(path: Path) -> bytes:
+    """Retry brief Windows AV/indexer PermissionError locks when reading settings/secrets."""
+    for attempt in range(5):
+        try:
+            return path.read_bytes()
+        except PermissionError:
+            if attempt >= 4:
+                raise
+            time.sleep(0.025 * (attempt + 1))
+    return path.read_bytes()
 
 
 def _normalize_provider_base_url(kind: str, value: str) -> str:
@@ -241,12 +260,12 @@ class SettingsStore:
             self.settings_warning = ""
             if self.settings_path.exists():
                 try:
-                    saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
+                    saved = json.loads(_read_bytes_with_retry(self.settings_path).decode("utf-8"))
                     if isinstance(saved, dict):
                         self._settings.update(saved)
                     else:
                         raise json.JSONDecodeError("root not object", "", 0)
-                except (OSError, json.JSONDecodeError) as exc:
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                     backup = self._backup_corrupted_settings()
                     self.settings_warning = (
                         f"配置文件损坏，已自动备份（{backup.name if backup else '无备份'}）并恢复默认配置。"
@@ -313,7 +332,7 @@ class SettingsStore:
             self.secrets_warning = ""
             if self.secrets_path.exists():
                 try:
-                    raw = unprotect_bytes(self.secrets_path.read_bytes())
+                    raw = unprotect_bytes(_read_bytes_with_retry(self.secrets_path))
                     parsed = json.loads(raw.decode("utf-8"))
                     if isinstance(parsed, dict):
                         self._secrets = parsed
@@ -503,6 +522,7 @@ class SettingsStore:
                 self._secrets["webhook_url"] = validated
                 secret_changed = True
 
+            prev_secrets = dict(self._secrets)
             if clear_secret or secret == "":
                 if self._secrets.pop("webhook_secret", None) is not None:
                     secret_changed = True
@@ -510,9 +530,13 @@ class SettingsStore:
                 self._secrets["webhook_secret"] = str(secret).strip()
                 secret_changed = True
 
-            self._save_settings()
             if secret_changed:
-                self._save_secrets(force=True)
+                try:
+                    self._save_secrets(force=True)
+                except Exception:
+                    self._secrets = prev_secrets
+                    raise
+            self._save_settings()
             return {
                 "webhook_kind": norm_kind,
                 "webhook_url_saved": bool(self._secrets.get("webhook_url")),
@@ -543,13 +567,18 @@ class SettingsStore:
                 self._settings["mcp_enabled"] = bool(enabled)
             if redact_pii is not None:
                 self._settings["mcp_redact_pii"] = bool(redact_pii)
+            prev_secrets = dict(self._secrets)
             secret_changed = False
             if rotate_token or (self._settings.get("mcp_enabled") and not self._secrets.get("mcp_token")):
                 self._secrets["mcp_token"] = secrets.token_urlsafe(24)
                 secret_changed = True
-            self._save_settings()
             if secret_changed:
-                self._save_secrets(force=bool(rotate_token))
+                try:
+                    self._save_secrets(force=True)
+                except Exception:
+                    self._secrets = prev_secrets
+                    raise
+            self._save_settings()
             return {
                 "mcp_enabled": bool(self._settings.get("mcp_enabled", False)),
                 "mcp_redact_pii": bool(self._settings.get("mcp_redact_pii", True)),
@@ -611,8 +640,12 @@ class SettingsStore:
                 if not submitted_api_key:
                     submitted_api_key = submitted_base_url
                 submitted_base_url = default["base_url"]
+            if kind == "custom" and not submitted_base_url:
+                raise ValueError("自定义兼容接口必须填写以 http:// 或 https:// 开头的 API 地址")
             if submitted_base_url and not _valid_api_url(submitted_base_url):
                 raise ValueError("API 地址必须以 http:// 或 https:// 开头，不能填写 API Key")
+            if submitted_api_key is not None and any(ch in str(submitted_api_key) for ch in ("\r", "\n")):
+                raise ValueError("API Key 不能包含换行符，请检查粘贴内容")
             submitted_base_url = _normalize_provider_base_url(kind, submitted_base_url)
 
             providers = list(self._settings.get("providers", []))
@@ -667,13 +700,17 @@ class SettingsStore:
                     break
             else:
                 providers.append(profile)
-            self._settings["providers"] = providers
-
-            self._save_settings()
             api_key = submitted_api_key
             if api_key is not None and str(api_key).strip():
+                prev_api_keys = dict(self._secrets.get("api_keys") or {})
                 self._secrets.setdefault("api_keys", {})[profile_id] = str(api_key).strip()
-                self._save_secrets(force=True)
+                try:
+                    self._save_secrets(force=True)
+                except Exception:
+                    self._secrets["api_keys"] = prev_api_keys
+                    raise
+            self._settings["providers"] = providers
+            self._save_settings()
             return {**profile, "api_key_saved": bool(self._secrets.get("api_keys", {}).get(profile_id))}
 
     def delete_provider(self, profile_id: str) -> None:
@@ -698,10 +735,7 @@ class SettingsStore:
     ) -> None:
         with self._lock:
             clean_url, embedded_user, embedded_pass = _extract_proxy_parts(url)
-            self._settings["proxy_url"] = clean_url
-            self._settings["proxy_username"] = str(username or "").strip() or embedded_user
-            self._save_settings()
-
+            prev_secrets = dict(self._secrets)
             secret_changed = False
             if clear_password or password == "":
                 if self._secrets.pop("proxy_password", None) is not None:
@@ -714,4 +748,11 @@ class SettingsStore:
                 secret_changed = True
 
             if secret_changed:
-                self._save_secrets(force=True)
+                try:
+                    self._save_secrets(force=True)
+                except Exception:
+                    self._secrets = prev_secrets
+                    raise
+            self._settings["proxy_url"] = clean_url
+            self._settings["proxy_username"] = str(username or "").strip() or embedded_user
+            self._save_settings()
