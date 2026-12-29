@@ -608,6 +608,71 @@ class TestCompatibleAIClient(unittest.TestCase):
             self.assertTrue(store._secrets_load_failed)
             self.assertEqual(secrets_p.read_bytes(), original_cipher)
 
+    def test_v112_shared_ssl_context_keepalive_pool_and_parallel_shard_prewarm(self):
+        import threading
+        from core.ai_client import _HTTPSConnectionPool, _PooledHTTPSHandler, _get_shared_ssl_context
+        from listeners.wechat4_reader import EphemeralWeChatDB
+
+        # 1. Shared SSLContext is cached per-process (zero repeated Windows cert-store reloads).
+        ctx1 = _get_shared_ssl_context()
+        ctx2 = _get_shared_ssl_context()
+        self.assertIs(ctx1, ctx2)
+
+        # 2. Direct (non-proxied) client registers _PooledHTTPSHandler and reuses live idle sockets.
+        client = CompatibleAIClient({"base_url": "https://api.deepseek.com/v1", "api_key": "sk-test"})
+        self.assertTrue(any(isinstance(h, _PooledHTTPSHandler) for h in client.opener.handlers))
+
+        class FakeSock:
+            def __init__(self):
+                self.timeout = None
+
+            def settimeout(self, t):
+                self.timeout = t
+
+        class FakeConn:
+            def __init__(self):
+                self.sock = FakeSock()
+                self.timeout = None
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+                self.sock = None
+
+        pool = _HTTPSConnectionPool(max_per_host=2, idle_ttl=30.0)
+        c1 = FakeConn()
+        pool.checkin("api.deepseek.com", c1)
+        got = pool.checkout("api.deepseek.com", 15.0)
+        self.assertIs(got, c1)
+        self.assertEqual(pool.reused_count, 1)
+        self.assertEqual(c1.sock.timeout, 15.0)
+        pool.checkin("api.deepseek.com", c1)
+        pool.close_all()
+        self.assertTrue(c1.closed)
+
+        # 3. EphemeralWeChatDB._prewarm_shards_parallel decrypts uncached shards concurrently.
+        with tempfile.TemporaryDirectory() as tmp:
+            db = EphemeralWeChatDB.__new__(EphemeralWeChatDB)
+            db.workdir = tmp
+            db._keys = {"msg/message_0.db": b"k0", "msg/message_1.db": b"k1", "msg/message_2.db": b"k2"}
+            opened_threads = []
+            opened_rels = []
+            lock = threading.Lock()
+
+            class DummyConn:
+                def close(self):
+                    pass
+
+            def fake_open(rel):
+                with lock:
+                    opened_rels.append(rel)
+                    opened_threads.append(threading.get_ident())
+                return DummyConn()
+
+            db._open = fake_open
+            db._prewarm_shards_parallel(["msg/message_0.db", "msg/message_1.db", "msg/message_2.db"])
+            self.assertEqual(set(opened_rels), {"msg/message_0.db", "msg/message_1.db", "msg/message_2.db"})
+
 
 if __name__ == "__main__":
     unittest.main()

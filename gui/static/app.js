@@ -4177,11 +4177,12 @@ async function init() {
   $("statsDate").value = inputTime(now).slice(0, 10);
   updateStatsDayButtons();
   if ($("btnCopyBrief")) $("btnCopyBrief").disabled = true;
-  await loadSettings();
-  await loadAccounts();
-  await refreshStatus();
-  await loadSummaryHistory();
-  await loadSummaryBookmarks();
+  await Promise.all([
+    loadSettings().then(() => loadSummaryBookmarks()),
+    loadAccounts(),
+    refreshStatus(),
+    loadSummaryHistory(),
+  ]);
   if (state.status.connected) {
     await syncGroupsFromServer();
   } else if ($("statsGroup").value) {

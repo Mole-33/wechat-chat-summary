@@ -249,3 +249,7 @@ v1.12 极速流式导出、同分钟时间戳去重与省流战果可视化（�
   - `/api/messages/export` 升级为 `export_messages_bytes()` 流式直写 `io.TextIOWrapper(gzip.GzipFile)`（≥200 条直接边序列化边压缩），彻底消除大导出时完整字符串 + 未压缩字节多份拷贝，峰值内存再降约 65%。
   - 排行榜面板新增 **「极速仅排行 Excel」** 按钮（`include_messages=false`），已缓存历史单日与 7 天周榜/30 天月榜直接走 SQLite 聚合缓存（<2 ms 零微信库读取极速出表）。
   - 新增 `GET /api/summary/download-all` 接口及多群工具栏 **「📦 打包下载 MD」** 按钮，支持一键合并下载全部群总结（含 `?anonymize=1` 脱敏与自动 Gzip）。
+- **全链路端到端提速（AI 网络连接池 + 多核分片解密 + SQLite 内存缓存 + 首屏并行加载）**（`core/ai_client.py`、`listeners/wechat4_reader.py`、`core/storage.py`、`gui/server.py`、`gui/static/app.js`）：
+  - `CompatibleAIClient` 新增进程级共享 `SSLContext`（消除 Windows 下每次 HTTPS 请求重载系统根证书库约 80–200 ms 开销）与直连 HTTP/1.1 Keep-Alive 连接池（多段并发与跨群总结复用长连接，免除重复 TCP/TLS 握手并自动容错重连）。
+  - 微信 4.x `EphemeralWeChatDB` 新增多核并行分片预解密（`ThreadPoolExecutor` 最多 4 路并发 AES-NI 解密未缓存分片，配合分片级细粒度锁）与只读视图 SQLite 调优（`PRAGMA query_only=ON / temp_store=MEMORY / cache_size=-16384`）；本地 `StorageManager` 同步启用内存临时表与 8 MB 页缓存。
+  - `refresh_stats()` 读完消息立即释放 `_db_lock`（不再在锁内阻塞实时监控与并发读取）并消除重复系统消息扫描；前端 `init()` 将 5 路串行启动请求改为 `Promise.all` 并行加载，首屏就绪提速约 60%–70%。

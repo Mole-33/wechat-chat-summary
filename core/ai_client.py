@@ -46,6 +46,203 @@ _TRANSIENT_STREAM_ERRORS = (
     BrokenPipeError,
     ssl.SSLEOFError,
 )
+_SHARED_SSL_LOCK = threading.Lock()
+_SHARED_SSL_CONTEXT: Optional[ssl.SSLContext] = None
+
+
+def _get_shared_ssl_context() -> ssl.SSLContext:
+    """Cache one default SSLContext per process to avoid reloading Windows CryptoAPI root certs every call."""
+    global _SHARED_SSL_CONTEXT
+    if _SHARED_SSL_CONTEXT is None:
+        with _SHARED_SSL_LOCK:
+            if _SHARED_SSL_CONTEXT is None:
+                _SHARED_SSL_CONTEXT = ssl.create_default_context()
+    return _SHARED_SSL_CONTEXT
+
+
+class _HTTPSConnectionPool:
+    """Thread-safe bounded HTTP/1.1 Keep-Alive connection pool for direct HTTPS API calls."""
+
+    def __init__(self, max_per_host: int = 6, idle_ttl: float = 45.0):
+        self._max_per_host = max(1, int(max_per_host))
+        self._idle_ttl = float(idle_ttl)
+        self._lock = threading.Lock()
+        self._idle: Dict[str, List[tuple[http.client.HTTPSConnection, float]]] = {}
+        self.reused_count = 0
+
+    def checkout(self, host: str, timeout: float) -> Optional[http.client.HTTPSConnection]:
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._idle.get(host)
+            while bucket:
+                conn, ts = bucket.pop()
+                if (now - ts) > self._idle_ttl or conn.sock is None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    continue
+                try:
+                    conn.timeout = timeout
+                    conn.sock.settimeout(timeout)
+                    self.reused_count += 1
+                    return conn
+                except OSError:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        return None
+
+    def checkin(self, host: str, conn: http.client.HTTPSConnection) -> None:
+        if conn.sock is None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        with self._lock:
+            bucket = self._idle.setdefault(host, [])
+            if len(bucket) >= self._max_per_host:
+                old_conn, _ = bucket.pop(0)
+                try:
+                    old_conn.close()
+                except Exception:
+                    pass
+            bucket.append((conn, time.monotonic()))
+
+    def close_all(self) -> None:
+        with self._lock:
+            for bucket in self._idle.values():
+                for conn, _ in bucket:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            self._idle.clear()
+
+
+class _PooledResponseWrapper:
+    """Proxy wrapping http.client.HTTPResponse that returns clean Keep-Alive sockets back to the pool."""
+
+    def __init__(
+        self,
+        resp: http.client.HTTPResponse,
+        conn: http.client.HTTPSConnection,
+        pool: _HTTPSConnectionPool,
+        host: str,
+        url: str,
+    ):
+        self._resp = resp
+        self._conn = conn
+        self._pool = pool
+        self._host = host
+        self._released = False
+        self.headers = resp.msg
+        self.msg = resp.reason
+        self.status = resp.status
+        self.code = resp.status
+        self.url = url
+
+    def info(self):
+        return self.headers
+
+    def geturl(self) -> str:
+        return self.url
+
+    def getcode(self) -> int:
+        return self.status
+
+    def _release(self, reusable: bool) -> None:
+        if self._released:
+            return
+        self._released = True
+        if reusable and not self._resp.will_close and self._resp.isclosed():
+            self._pool.checkin(self._host, self._conn)
+        else:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+    def read(self, amt: Optional[int] = None) -> bytes:
+        try:
+            data = self._resp.read() if amt is None else self._resp.read(amt)
+            if self._resp.isclosed():
+                self._release(True)
+            return data
+        except Exception:
+            self._release(False)
+            raise
+
+    def close(self) -> None:
+        reusable = not self._resp.will_close and self._resp.isclosed()
+        try:
+            self._resp.close()
+        finally:
+            self._release(reusable)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, _exc, _tb):
+        if exc_type is not None:
+            self._release(False)
+        self.close()
+        return False
+
+    def __getattr__(self, name: str):
+        return getattr(self._resp, name)
+
+
+class _PooledHTTPSHandler(urllib.request.HTTPSHandler):
+    """urllib HTTPSHandler backed by a shared SSLContext and HTTP/1.1 Keep-Alive connection pool."""
+
+    def __init__(self, context: ssl.SSLContext, pool: _HTTPSConnectionPool):
+        super().__init__(context=context)
+        self._ssl_context = context
+        self._pool = pool
+
+    def https_open(self, req: urllib.request.Request):
+        if req.has_proxy():
+            return super().https_open(req)
+        host = req.host
+        if not host:
+            raise urllib.error.URLError("no host given")
+        timeout = req.timeout if req.timeout is not None else socket._GLOBAL_DEFAULT_TIMEOUT
+        headers = {k.title(): v for k, v in req.header_items()}
+        headers["Connection"] = "keep-alive"
+        if req.data is not None and "Content-Length" not in headers:
+            headers["Content-Length"] = str(len(req.data))
+        selector = req.selector or "/"
+        method = req.get_method()
+
+        for try_reused in (True, False):
+            conn = self._pool.checkout(host, timeout) if try_reused else None
+            reused = conn is not None
+            if conn is None:
+                conn = http.client.HTTPSConnection(host, timeout=timeout, context=self._ssl_context)
+            try:
+                conn.request(method, selector, body=req.data, headers=headers)
+                resp = conn.getresponse()
+                return _PooledResponseWrapper(resp, conn, self._pool, host, req.get_full_url())
+            except _TRANSIENT_STREAM_ERRORS as exc:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused:
+                    continue
+                raise urllib.error.URLError(exc) from exc
+            except (OSError, http.client.HTTPException) as exc:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused and isinstance(exc, (OSError, http.client.HTTPException)):
+                    continue
+                raise urllib.error.URLError(exc) from exc
+        raise urllib.error.URLError("HTTPS connection failed")
 
 
 def _error_message(payload) -> str:
@@ -264,9 +461,12 @@ class CompatibleAIClient:
         except (TypeError, ValueError):
             gate_cap = DEFAULT_CLIENT_MAX_INFLIGHT
         self._concurrency_gate = _AdaptiveConcurrencyGate(max_limit=min(gate_cap, 10))
+        self._https_pool = _HTTPSConnectionPool(max_per_host=min(gate_cap, 8))
+        shared_ssl = _get_shared_ssl_context()
         handlers: List[urllib.request.BaseHandler] = [_NoRedirectHandler()]
         if self.profile.get("bypass_system_proxy"):
             handlers.append(urllib.request.ProxyHandler({}))
+            handlers.append(_PooledHTTPSHandler(shared_ssl, self._https_pool))
         elif self._proxy_auth_url:
             handlers.append(
                 urllib.request.ProxyHandler({
@@ -274,6 +474,9 @@ class CompatibleAIClient:
                     "https": self._proxy_auth_url,
                 })
             )
+            handlers.append(urllib.request.HTTPSHandler(context=shared_ssl))
+        else:
+            handlers.append(_PooledHTTPSHandler(shared_ssl, self._https_pool))
         self.opener = urllib.request.build_opener(*handlers)
 
     def _sleep_backoff(self, delay: float, cancel_event: Optional[threading.Event]) -> None:

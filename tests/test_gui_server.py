@@ -2754,6 +2754,7 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
 
         sum_tool = next(t for t in MCP_TOOLS if t["name"] == "summarize_group")
         self.assertIn("concise", sum_tool["inputSchema"]["properties"]["template_id"]["description"])
+        self.assertIn("Promise.all([", js_t)
 
 
 if __name__ == "__main__":

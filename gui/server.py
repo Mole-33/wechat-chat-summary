@@ -1387,23 +1387,28 @@ class GUIStateManager:
         summary = None
         hot_words: List[Dict[str, Any]] = []
         interactions: List[Dict[str, Any]] = []
+        messages: Optional[List[Any]] = None
         with self._db_lock:
             if self.reader.connected:
                 messages = self.reader.read_range(group_id, group["name"], start, end)
-                try:
-                    messages = self._apply_noise_filters(messages)
-                    summary = self.engine.compute_daily_summary(messages, group["name"], day)
-                    self.storage.replace_daily_summary(group_id, summary)
-                    valid_msgs = [
-                        m for m in messages
-                        if not self.engine.is_system_message(m.content, m.msg_type)
-                    ]
-                    hot_words = extract_hot_words(valid_msgs, top_n=12)
-                    interactions = extract_interactions(valid_msgs, top_n=8)
-                    if hot_words and hasattr(self.storage, "replace_daily_topics"):
-                        self.storage.replace_daily_topics(group_id, day, hot_words)
-                finally:
-                    messages.clear()
+        # Release _db_lock before CPU-heavy stats/hot-words/interactions computation so live
+        # monitoring and concurrent AI summary reads are never stalled.
+        if messages is not None:
+            try:
+                is_sys = self.engine.is_system_message
+                valid_msgs = self._apply_noise_filters([
+                    m for m in messages if not is_sys(m.content, m.msg_type)
+                ])
+                summary = self.engine.compute_daily_summary(
+                    valid_msgs, group["name"], day, assume_filtered=True,
+                )
+                self.storage.replace_daily_summary(group_id, summary)
+                hot_words = extract_hot_words(valid_msgs, top_n=12)
+                interactions = extract_interactions(valid_msgs, top_n=8)
+                if hot_words and hasattr(self.storage, "replace_daily_topics"):
+                    self.storage.replace_daily_topics(group_id, day, hot_words)
+            finally:
+                messages.clear()
         if summary is None:
             summary = self.storage.get_daily_summary(group_id, day)
         if summary is None:

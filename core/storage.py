@@ -53,6 +53,8 @@ class StorageManager:
         try:
             conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
             conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA temp_store = MEMORY")
+            conn.execute("PRAGMA cache_size = -8192")
             yield conn
         except Exception:
             conn.rollback()
@@ -67,6 +69,8 @@ class StorageManager:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+            conn.execute("PRAGMA temp_store = MEMORY")
+            conn.execute("PRAGMA cache_size = -8192")
             conn.execute("BEGIN")
             yield conn
         finally:
@@ -86,6 +90,8 @@ class StorageManager:
             try:
                 conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
                 conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA temp_store = MEMORY")
+                conn.execute("PRAGMA cache_size = -8192")
                 for attempt in range(_WRITE_MAX_RETRIES):
                     try:
                         conn.execute("BEGIN IMMEDIATE")

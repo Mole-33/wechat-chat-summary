@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import concurrent.futures
 import gc
 import logging
 import os
@@ -163,6 +164,18 @@ class EphemeralWeChatDB(WeChatDB):
             self._dirty_wal_pages: Dict[str, Set[int]] = {}
         if not hasattr(self, "_polled_shard_gen"):
             self._polled_shard_gen: Dict[Tuple[str, str], tuple] = {}
+        if not hasattr(self, "_shard_locks_guard"):
+            self._shard_locks_guard = threading.Lock()
+            self._shard_locks: Dict[str, threading.Lock] = {}
+
+    def _shard_lock(self, rel: str) -> threading.Lock:
+        self._ensure_ephemeral_state()
+        with self._shard_locks_guard:
+            lock = self._shard_locks.get(rel)
+            if lock is None:
+                lock = threading.Lock()
+                self._shard_locks[rel] = lock
+            return lock
 
     def _stable_key_file(self):
         return None
@@ -323,6 +336,12 @@ class EphemeralWeChatDB(WeChatDB):
             conn = sqlite3.connect(_sqlite_ro_uri(dst), uri=True)
             conn.row_factory = sqlite3.Row
             conn.text_factory = _sqlite_text_factory
+            try:
+                conn.execute("PRAGMA query_only = ON")
+                conn.execute("PRAGMA temp_store = MEMORY")
+                conn.execute("PRAGMA cache_size = -16384")
+            except sqlite3.Error:
+                pass
             return conn
 
         def write_stamp(gen: tuple, applied: int) -> None:
@@ -337,138 +356,139 @@ class EphemeralWeChatDB(WeChatDB):
             )
             stamp_path.write_text(stamp_info.serialize(), encoding="ascii")
 
-        # 路径 1 & 2：缓存完全一致（瞬时复用）或仅 WAL 同世代增长（毫秒级增量合并）。
-        if os.path.exists(dst) and stamp_path.exists():
-            try:
-                info = _StampInfo.parse(stamp_path.read_text(encoding="ascii"))
-                current_salt_hex = current[4].hex()
-                if (
-                    info
-                    and info.version == STAMP_VERSION
-                    and info.src_mtime == current[5]
-                    and info.src_size == current[1]
-                    and info.wal_salt == current_salt_hex
-                ):
-                    if info.wal_mtime == current[6] and info.wal_size == current[3]:
-                        return open_ro()
-                    if current[3] >= info.wal_size and current[3] > self.WAL_HEADER_SZ:
-                        snap_wal = f"{dst}.wal.{os.getpid()}.{threading.get_ident()}.tmp"
-                        try:
-                            wal_gen = self._snapshot_wal_consistent(rel, snap_wal, current[:2])
-                            if wal_gen is not None:
-                                dirty = self._dirty_wal_pages.setdefault(rel, set())
-                                applied = self._merge_wal(
-                                    dst, snap_wal, key, info.applied, touched_pages=dirty,
-                                )
-                                if self._check_merged(dst):
-                                    write_stamp(wal_gen, applied)
-                                    return open_ro()
-                        finally:
+        with self._shard_lock(rel):
+            # 路径 1 & 2：缓存完全一致（瞬时复用）或仅 WAL 同世代增长（毫秒级增量合并）。
+            if os.path.exists(dst) and stamp_path.exists():
+                try:
+                    info = _StampInfo.parse(stamp_path.read_text(encoding="ascii"))
+                    current_salt_hex = current[4].hex()
+                    if (
+                        info
+                        and info.version == STAMP_VERSION
+                        and info.src_mtime == current[5]
+                        and info.src_size == current[1]
+                        and info.wal_salt == current_salt_hex
+                    ):
+                        if info.wal_mtime == current[6] and info.wal_size == current[3]:
+                            return open_ro()
+                        if current[3] >= info.wal_size and current[3] > self.WAL_HEADER_SZ:
+                            snap_wal = f"{dst}.wal.{os.getpid()}.{threading.get_ident()}.tmp"
                             try:
-                                os.remove(snap_wal)
-                            except OSError:
-                                pass
-            except (OSError, sqlite3.Error) as exc:
-                LOGGER.debug("读取或增量合并缓存失败（%s）：%s", rel, exc)
+                                wal_gen = self._snapshot_wal_consistent(rel, snap_wal, current[:2])
+                                if wal_gen is not None:
+                                    dirty = self._dirty_wal_pages.setdefault(rel, set())
+                                    applied = self._merge_wal(
+                                        dst, snap_wal, key, info.applied, touched_pages=dirty,
+                                    )
+                                    if self._check_merged(dst):
+                                        write_stamp(wal_gen, applied)
+                                        return open_ro()
+                            finally:
+                                try:
+                                    os.remove(snap_wal)
+                                except OSError:
+                                    pass
+                except (OSError, sqlite3.Error) as exc:
+                    LOGGER.debug("读取或增量合并缓存失败（%s）：%s", rel, exc)
 
-        # 路径 3 & 4：增量页同步（已有指纹）或单遍流式解密（首次打开），绝不做多 GB 冗余拷贝。
-        last_error: Optional[Exception] = None
-        snap_wal = f"{dst}.wal.{os.getpid()}.{threading.get_ident()}.tmp"
-        for attempt in range(1, 3):
-            before = self._source_generation(rel)
-            try:
-                used_delta = False
-                if (
-                    os.path.exists(dst)
-                    and rel in self._page_tags
-                    and before[1] >= PAGE_SZ
-                ):
-                    try:
-                        new_tags, _updated = self._sync_decrypted_file(
-                            src, dst, key, self._page_tags[rel],
-                            dirty_pages=self._dirty_wal_pages.get(rel),
-                        )
+            # 路径 3 & 4：增量页同步（已有指纹）或单遍流式解密（首次打开），绝不做多 GB 冗余拷贝。
+            last_error: Optional[Exception] = None
+            snap_wal = f"{dst}.wal.{os.getpid()}.{threading.get_ident()}.tmp"
+            for attempt in range(1, 3):
+                before = self._source_generation(rel)
+                try:
+                    used_delta = False
+                    if (
+                        os.path.exists(dst)
+                        and rel in self._page_tags
+                        and before[1] >= PAGE_SZ
+                    ):
+                        try:
+                            new_tags, _updated = self._sync_decrypted_file(
+                                src, dst, key, self._page_tags[rel],
+                                dirty_pages=self._dirty_wal_pages.get(rel),
+                            )
+                            self._page_tags[rel] = new_tags
+                            self._dirty_wal_pages[rel] = set()
+                            used_delta = True
+                        except OSError as exc:
+                            LOGGER.debug("增量页同步回退为全量解密（%s）：%s", rel, exc)
+                    if not used_delta:
+                        new_tags = bytearray()
+                        self._decrypt_file(src, dst, key, page_tags_out=new_tags)
                         self._page_tags[rel] = new_tags
                         self._dirty_wal_pages[rel] = set()
-                        used_delta = True
-                    except OSError as exc:
-                        LOGGER.debug("增量页同步回退为全量解密（%s）：%s", rel, exc)
-                if not used_delta:
-                    new_tags = bytearray()
-                    self._decrypt_file(src, dst, key, page_tags_out=new_tags)
-                    self._page_tags[rel] = new_tags
-                    self._dirty_wal_pages[rel] = set()
 
-                mid = self._source_generation(rel)
-                if mid[:2] != before[:2] and attempt == 1:
-                    # 微信恰好在解密期间完成一次 checkpoint；下轮立即走增量页同步（仅补少量变更页）。
-                    time.sleep(0.15)
-                    continue
-
-                applied = 0
-                wal_merged_ok = True
-                final_gen = mid
-                if mid[3] > self.WAL_HEADER_SZ:
-                    wal_gen = self._snapshot_wal_consistent(rel, snap_wal, mid[:2])
-                    if wal_gen is not None:
-                        try:
-                            dirty = self._dirty_wal_pages.setdefault(rel, set())
-                            applied = self._merge_wal(
-                                dst, snap_wal, key, 0, touched_pages=dirty,
-                            )
-                            final_gen = wal_gen
-                        finally:
-                            try:
-                                os.remove(snap_wal)
-                            except OSError:
-                                pass
-                    else:
-                        wal_merged_ok = False
-
-                if wal_merged_ok and self._check_merged(dst):
-                    write_stamp(final_gen, applied)
-                    return open_ro()
-
-                if attempt == 1:
-                    if not wal_merged_ok:
+                    mid = self._source_generation(rel)
+                    if mid[:2] != before[:2] and attempt == 1:
+                        # 微信恰好在解密期间完成一次 checkpoint；下轮立即走增量页同步（仅补少量变更页）。
                         time.sleep(0.15)
                         continue
-                    # WAL 合并后校验失败时，下轮增量同步会还原 WAL 脏页；若未合并仍失败则清指纹全量重试。
-                    if not self._dirty_wal_pages.get(rel):
-                        self._page_tags.pop(rel, None)
-                    time.sleep(0.15)
-                    continue
 
-                # 第 2 轮仍遇并发 checkpoint 或 WAL 异常：回退到已校验的纯主文件只读快照。
-                if self._dirty_wal_pages.get(rel) and rel in self._page_tags:
-                    try:
-                        restored_tags, _ = self._sync_decrypted_file(
-                            src, dst, key, self._page_tags[rel],
-                            dirty_pages=self._dirty_wal_pages.get(rel),
-                        )
-                        self._page_tags[rel] = restored_tags
-                        self._dirty_wal_pages[rel] = set()
-                    except OSError:
+                    applied = 0
+                    wal_merged_ok = True
+                    final_gen = mid
+                    if mid[3] > self.WAL_HEADER_SZ:
+                        wal_gen = self._snapshot_wal_consistent(rel, snap_wal, mid[:2])
+                        if wal_gen is not None:
+                            try:
+                                dirty = self._dirty_wal_pages.setdefault(rel, set())
+                                applied = self._merge_wal(
+                                    dst, snap_wal, key, 0, touched_pages=dirty,
+                                )
+                                final_gen = wal_gen
+                            finally:
+                                try:
+                                    os.remove(snap_wal)
+                                except OSError:
+                                    pass
+                        else:
+                            wal_merged_ok = False
+
+                    if wal_merged_ok and self._check_merged(dst):
+                        write_stamp(final_gen, applied)
+                        return open_ro()
+
+                    if attempt == 1:
+                        if not wal_merged_ok:
+                            time.sleep(0.15)
+                            continue
+                        # WAL 合并后校验失败时，下轮增量同步会还原 WAL 脏页；若未合并仍失败则清指纹全量重试。
+                        if not self._dirty_wal_pages.get(rel):
+                            self._page_tags.pop(rel, None)
+                        time.sleep(0.15)
+                        continue
+
+                    # 第 2 轮仍遇并发 checkpoint 或 WAL 异常：回退到已校验的纯主文件只读快照。
+                    if self._dirty_wal_pages.get(rel) and rel in self._page_tags:
+                        try:
+                            restored_tags, _ = self._sync_decrypted_file(
+                                src, dst, key, self._page_tags[rel],
+                                dirty_pages=self._dirty_wal_pages.get(rel),
+                            )
+                            self._page_tags[rel] = restored_tags
+                            self._dirty_wal_pages[rel] = set()
+                        except OSError:
+                            self._page_tags.pop(rel, None)
+                            self._decrypt_file(src, dst, key)
+                    elif not self._check_merged(dst):
                         self._page_tags.pop(rel, None)
                         self._decrypt_file(src, dst, key)
-                elif not self._check_merged(dst):
-                    self._page_tags.pop(rel, None)
-                    self._decrypt_file(src, dst, key)
-                if self._check_merged(dst):
-                    LOGGER.warning("数据库 %s 的 WAL 快照并发竞争，已回退至主文件只读快照", rel)
-                    write_stamp(self._source_generation(rel), 0)
-                    return open_ro()
-                last_error = RuntimeError(f"数据库校验失败: {rel}")
-            except OSError as exc:
-                last_error = exc
-                LOGGER.debug("第 %s 次打开数据库失败（%s）：%s", attempt, rel, exc)
-                time.sleep(0.15)
-            finally:
-                try:
-                    os.remove(snap_wal)
-                except OSError:
-                    pass
-        raise last_error or RuntimeError(f"无法打开数据库: {rel}")
+                    if self._check_merged(dst):
+                        LOGGER.warning("数据库 %s 的 WAL 快照并发竞争，已回退至主文件只读快照", rel)
+                        write_stamp(self._source_generation(rel), 0)
+                        return open_ro()
+                    last_error = RuntimeError(f"数据库校验失败: {rel}")
+                except OSError as exc:
+                    last_error = exc
+                    LOGGER.debug("第 %s 次打开数据库失败（%s）：%s", attempt, rel, exc)
+                    time.sleep(0.15)
+                finally:
+                    try:
+                        os.remove(snap_wal)
+                    except OSError:
+                        pass
+            raise last_error or RuntimeError(f"无法打开数据库: {rel}")
 
     def get_latest_messages_fast(self, user: str, limit: int = 50) -> List[dict]:
         """Read latest messages newest-shard-first, skipping older untouched shards.
@@ -588,6 +608,40 @@ class EphemeralWeChatDB(WeChatDB):
             self._polled_shard_gen[(rel, user)] = gen_key
         return result
 
+    def _prewarm_shards_parallel(self, rels: List[str]) -> None:
+        """Decrypt or delta-sync multiple uncached WeChat message shards in parallel across CPU cores."""
+        self._ensure_ephemeral_state()
+        if len(rels) < 2 or not getattr(self, "_keys", None):
+            return
+        to_warm: List[str] = []
+        for rel in rels:
+            if rel not in self._keys:
+                continue
+            dst = os.path.join(self.workdir, rel.replace(os.sep, "__"))
+            if not (os.path.exists(dst) and os.path.exists(dst + ".stamp")):
+                to_warm.append(rel)
+        if len(to_warm) < 2:
+            return
+        max_workers = min(4, len(to_warm))
+
+        def _warm_one(rel_path: str) -> None:
+            conn = None
+            try:
+                conn = self._open(rel_path)
+            except Exception as exc:
+                LOGGER.debug("并行预解密分片 %s 遇错（将由主流程处理）：%s", rel_path, exc)
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="wx-decrypt") as pool:
+            futs = [pool.submit(_warm_one, rel) for rel in to_warm]
+            for fut in futs:
+                fut.result()
+
     def get_messages_in_range(
         self, user: str, start_ts: int, end_ts: int,
         text_only: bool = False, max_rows: int = 250_001,
@@ -605,6 +659,8 @@ class EphemeralWeChatDB(WeChatDB):
             rel for rel in all_rels
             if (mtime := self._shard_last_mtime(rel)) <= 0 or mtime >= (start_ts - 86400)
         ]
+        target_rels = eligible_rels if eligible_rels else all_rels
+        self._prewarm_shards_parallel(target_rels)
         if not eligible_rels or len(eligible_rels) == len(all_rels):
             return super().get_messages_in_range(
                 user, start_ts, end_ts, text_only=text_only, max_rows=max_rows,
