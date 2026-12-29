@@ -1523,7 +1523,7 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertIn("今晚发版；先跑全量回归；再更新发版说明", body)
         self.assertNotIn("\u200b", body)
         self.assertNotIn("？？？", body)
-        self.assertIn("[10:02:00] 张三: 超过45秒的新话题", body)
+        self.assertIn("[10:02] 张三: 超过45秒的新话题", body)
 
         # 2. URL tracking params stripped for LLM prompt, while full URL is still harvested deterministically.
         tracked_url = "https://mp.weixin.qq.com/s/abc123?utm_source=wechat&chksm=99887766&mpshare=1&id=42"
@@ -1865,6 +1865,58 @@ class TestStatsAndPrivacy(unittest.TestCase):
             )
         self.assertEqual(res["template_id"], "concise")
         self.assertEqual(captured_bodies[0].get("max_tokens"), 900)
+
+    def test_v112_same_minute_timestamp_omission_wall_of_text_trim_and_token_savings_telemetry(self):
+        import json
+        from core.summarizer import summarize_messages
+
+        # 1. Minute-level [HH:MM] format omits repeated [HH:MM] within the same minute across speakers
+        #    and restores [HH:MM] when minute changes or new chunk starts.
+        same_min_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 5, 1), "研发群", "张三", "准备发版", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 5, 19), "研发群", "李四", "测试已通过", sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 10, 5, 42), "研发群", "王五", "监控看板正常", sender_id="u3"),
+            ChatMessage(datetime(2026, 9, 17, 10, 6, 3), "研发群", "张三", "开始灰度", sender_id="u1"),
+        ]
+        chunks = chunk_messages(same_min_msgs, limit=4000)
+        self.assertEqual(len(chunks), 1)
+        lines = chunks[0].splitlines()
+        self.assertIn("[10:05] 张三: 准备发版", lines)
+        self.assertIn("李四: 测试已通过", lines)
+        self.assertIn("王五: 监控看板正常", lines)
+        self.assertNotIn("[10:05] 李四:", chunks[0])
+        self.assertIn("[10:06] 张三: 开始灰度", lines)
+
+        # 2. Single pasted wall-of-text >2,400 chars is head+tail trimmed cleanly before LLM calls.
+        wall = "开头关键结论。" + ("正文段落描述细节与背景信息" * 300) + "结尾行动项确认。"
+        wall_chunks = chunk_messages(
+            [ChatMessage(datetime(2026, 9, 17, 10, 7, 0), "研发群", "张三", wall, sender_id="u1")],
+            limit=4000,
+        )
+        self.assertEqual(len(wall_chunks), 1)
+        self.assertIn("开头关键结论。", wall_chunks[0])
+        self.assertIn("结尾行动项确认。", wall_chunks[0])
+        self.assertIn("略去中间", wall_chunks[0])
+        self.assertLess(len(wall_chunks[0]), len(wall) // 2)
+
+        # 3. summarize_messages reports token_savings telemetry accurately.
+        class StubClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat"}
+
+            def chat(self, _s, _u, **_kw):
+                return {
+                    "content": json.dumps({"core_summary": "完成灰度发版"}, ensure_ascii=False),
+                    "usage": {"total_tokens": 50},
+                }
+
+        res = summarize_messages(
+            StubClient(), "研发群", datetime(2026, 9, 17, 10, 0), datetime(2026, 9, 17, 11, 0),
+            same_min_msgs + [ChatMessage(datetime(2026, 9, 17, 10, 7, 0), "研发群", "张三", wall, sender_id="u1")],
+        )
+        ts = res.get("token_savings") or {}
+        self.assertGreater(ts.get("raw_tokens", 0), ts.get("compressed_tokens", 0))
+        self.assertGreater(ts.get("saved_tokens", 0), 0)
+        self.assertGreater(ts.get("saved_pct", 0.0), 10.0)
 
 
 if __name__ == "__main__":

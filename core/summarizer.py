@@ -784,15 +784,28 @@ def format_message_compact(
     seen_quotes: Optional[set] = None,
     seen_long_texts: Optional[set] = None,
     strip_url_tracking: bool = True,
+    include_seconds: bool = False,
+    omit_timestamp: bool = False,
+    max_body_chars: int = 0,
 ) -> str:
-    """Compact same-day format omitting repeated YYYY-MM-DD prefix, URL bloat, and repeated long reposts."""
+    """Compact same-day format omitting repeated dates/minutes, URL bloat, repeated long reposts & walls of text."""
+    t = message.timestamp
+    time_prefix = (
+        ""
+        if omit_timestamp
+        else (
+            f"[{t.hour:02d}:{t.minute:02d}:{t.second:02d}] "
+            if include_seconds
+            else f"[{t.hour:02d}:{t.minute:02d}] "
+        )
+    )
     clean = _ZERO_WIDTH_RE.sub("", message.content.replace("\x00", ""))
     clean = _MULTI_NEWLINE_RE.sub("\n\n", clean.strip())
     if seen_long_texts is not None and len(clean) >= 36:
         long_key = " ".join(clean.split()).casefold()
         if long_key in seen_long_texts:
             preview = clean.replace("\n", " ")[:20]
-            return f"[{message.timestamp:%H:%M:%S}] {message.sender_nickname}: [重复前文，略去{len(clean)}字: {preview}…]"
+            return f"{time_prefix}{message.sender_nickname}: [重复前文，略去{len(clean)}字: {preview}…]"
         seen_long_texts.add(long_key)
     if redact_pii:
         clean = redact_sensitive_text(clean)
@@ -801,7 +814,13 @@ def format_message_compact(
     clean = _compress_noise_for_llm(clean)
     if seen_quotes is not None:
         clean = _compress_quotes_in_text(clean, seen_quotes)
-    return f"[{message.timestamp:%H:%M:%S}] {message.sender_nickname}: {clean}"
+    if max_body_chars > 0 and len(clean) > max_body_chars:
+        head_len = max(400, int(max_body_chars * 0.75))
+        tail_len = max(160, max_body_chars - head_len)
+        omitted = len(clean) - head_len - tail_len
+        if omitted > 80:
+            clean = f"{clean[:head_len]}\n[…略去中间 {omitted} 字超长正文…]\n{clean[-tail_len:]}"
+    return f"{time_prefix}{message.sender_nickname}: {clean}"
 
 
 def chunk_messages(
@@ -816,10 +835,12 @@ def chunk_messages(
     current: List[str] = []
     current_tokens = 0
     current_day = ""
+    last_minute_key = ""
     chunk_seen_quotes: set = set()
     chunk_seen_long: set = set()
     recent_tail_lines: List[str] = []
     overlap_budget = min(220, safe_limit // 6) if safe_limit >= 600 else 0
+    single_msg_cap = max(2_400, int(safe_limit * 0.45)) if deduplicate_spam else 0
     prepared = (
         _collapse_consecutive_spam(messages)
         if deduplicate_spam
@@ -830,25 +851,36 @@ def chunk_messages(
         ]
     )
     for message, repeat_count in prepared:
-        msg_day = f"{message.timestamp:%Y-%m-%d}"
+        t = message.timestamp
+        msg_day = f"{t.year:04d}-{t.month:02d}-{t.day:02d}"
+        msg_minute = f"{msg_day} {t.hour:02d}:{t.minute:02d}"
+        same_minute = deduplicate_spam and bool(current) and (msg_minute == last_minute_key)
         formatted = format_message_compact(
             message,
             redact_pii=redact_pii,
             seen_quotes=chunk_seen_quotes if deduplicate_spam else None,
             seen_long_texts=chunk_seen_long if deduplicate_spam else None,
+            include_seconds=False,
+            omit_timestamp=same_minute,
+            max_body_chars=single_msg_cap,
         )
         if repeat_count > 1:
             formatted = f"{formatted} (连续发送×{repeat_count})"
         line_budget = max(1, safe_limit - 12) if safe_limit >= 220 else safe_limit
-        for line in _split_oversized_line(formatted, line_budget):
+        for line_idx, line in enumerate(_split_oversized_line(formatted, line_budget)):
             day_header = f"--- {msg_day} ---" if msg_day != current_day else ""
             header_cost = (estimate_tokens(day_header) + 2) if day_header else 0
             cost = estimate_tokens(line) + 2
             if current and current_tokens + header_cost + cost > safe_limit:
                 chunks.append("\n".join(current))
                 current, current_tokens = [], 0
+                last_minute_key = ""
                 chunk_seen_quotes.clear()
                 chunk_seen_long.clear()
+                # If this line omitted its [HH:MM] prefix for the previous chunk, restore it at the start of the new chunk.
+                if same_minute and line_idx == 0:
+                    line = f"[{t.hour:02d}:{t.minute:02d}] {line}"
+                    cost = estimate_tokens(line) + 2
                 # Carry up to 2 short trailing lines from the previous chunk as continuity context
                 # (within overlap_budget) to reduce cross-chunk speaker/topic fragmentation.
                 if overlap_budget > 0 and recent_tail_lines:
@@ -870,6 +902,7 @@ def chunk_messages(
                 current_day = msg_day
             current.append(line)
             current_tokens += cost
+            last_minute_key = msg_minute
             recent_tail_lines.append(line)
             if len(recent_tail_lines) > 2:
                 recent_tail_lines.pop(0)
@@ -1914,10 +1947,17 @@ def summarize_messages(
         else []
     )
     det_resources = _extract_deterministic_links_files(non_empty, redact_pii=bool(redact_pii))
+    raw_est_tokens = sum(
+        estimate_tokens(f"[2026-01-01 00:00:00] {m.sender_nickname}: {m.content}") + 2
+        for m in non_empty
+    )
     chunks = chunk_messages(non_empty, limit=effective_chunk_limit, redact_pii=bool(redact_pii))
     non_empty = []
     if not chunks:
         raise ValueError("所选时间范围内没有有效文字消息")
+    compressed_est_tokens = sum(estimate_tokens(c) for c in chunks)
+    saved_est_tokens = max(0, raw_est_tokens - compressed_est_tokens)
+    saved_pct = round((saved_est_tokens / raw_est_tokens) * 100.0, 1) if raw_est_tokens > 0 else 0.0
     total_chunks = len(chunks)
     total_calls = total_chunks + (1 if total_chunks > 1 else 0)
     completed_calls = 0
@@ -2179,6 +2219,12 @@ def summarize_messages(
     result["chunk_count"] = total_chunks
     result["elapsed_seconds"] = round(max(0.0, time.monotonic() - started_at), 1)
     result["usage"] = usage_totals
+    result["token_savings"] = {
+        "raw_tokens": raw_est_tokens,
+        "compressed_tokens": compressed_est_tokens,
+        "saved_tokens": saved_est_tokens,
+        "saved_pct": saved_pct,
+    }
     result["template_id"] = resolved_template_id
     result["template_name"] = template_meta["name"]
     if model_name:
@@ -2323,13 +2369,19 @@ def ask_group_messages(
     multi_group = len({m.group_name for m in selected if m.group_name}) > 1
     formatted_lines: List[str] = []
     cur_day = ""
+    cur_minute = ""
     ask_seen_quotes: set = set()
     ask_seen_long: set = set()
     for m in selected:
-        d = f"{m.timestamp:%Y-%m-%d}"
+        t = m.timestamp
+        d = f"{t.year:04d}-{t.month:02d}-{t.day:02d}"
         if d != cur_day:
             formatted_lines.append(f"--- {d} ---")
             cur_day = d
+            cur_minute = ""
+        m_min = f"{d} {t.hour:02d}:{t.minute:02d}"
+        same_min = bool(cur_minute) and (m_min == cur_minute)
+        cur_minute = m_min
         prefix = f"[{m.group_name}] " if multi_group else ""
         formatted_lines.append(
             prefix
@@ -2338,6 +2390,9 @@ def ask_group_messages(
                 redact_pii=bool(redact_pii),
                 seen_quotes=ask_seen_quotes,
                 seen_long_texts=ask_seen_long,
+                include_seconds=False,
+                omit_timestamp=same_min,
+                max_body_chars=2_400,
             )
         )
     history_block = ""

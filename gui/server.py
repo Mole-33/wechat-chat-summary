@@ -995,18 +995,19 @@ class GUIStateManager:
         )
 
     def combine_summary_job(
-        self, job_id: str, provider_id: str = "", custom_prompt: str = "",
+        self, job_id: str, provider_id: str = "", custom_prompt: str = "", *, force_refresh: bool = False,
     ) -> Dict[str, Any]:
-        """Generate and attach a cross-group consolidated executive briefing for a multi-group job."""
+        """Generate and attach a cross-group consolidated executive briefing (0-Token dedup on repeat calls)."""
         job = self.get_summary_job(job_id)
         if not job:
             raise ValueError("未找到总结任务")
         results = job.get("results") or {}
-        source_summaries = [
-            item.get("summary")
+        source_pairs = [
+            (gid, item.get("summary"))
             for gid, item in results.items()
             if gid != "__combined__" and isinstance(item, dict) and isinstance(item.get("summary"), dict)
         ]
+        source_summaries = [s for _, s in source_pairs]
         if len(source_summaries) < 2:
             raise ValueError("当前任务至少需要 2 个群聊总结才能生成跨群联合总览")
         effective_provider = (
@@ -1015,6 +1016,21 @@ class GUIStateManager:
             or str(self.settings.get("active_provider_id", "") or "").strip()
         )
         client = self._client(effective_provider, require_model=True)
+        model_tag = str((getattr(client, "profile", {}) or {}).get("model") or "").strip()
+        combine_key = (
+            tuple(sorted(gid for gid, _ in source_pairs)),
+            str(custom_prompt or "").strip(),
+            model_tag,
+        )
+        if not force_refresh:
+            with self._summary_job_lock:
+                live_job = self.summary_jobs.get(job_id)
+                existing_comb = (live_job.get("results") or {}).get("__combined__") if live_job else None
+                if existing_comb and live_job.get("_combine_key") == combine_key:
+                    reused = copy.deepcopy(existing_comb)
+                    if isinstance(reused.get("summary"), dict):
+                        reused["summary"]["deduplicated"] = True
+                    return {"success": True, "group_id": "__combined__", "deduplicated": True, "result": reused}
         merged = combine_group_summaries(client, source_summaries, custom_prompt=custom_prompt)
         entry = {
             "summary": merged,
@@ -1025,6 +1041,7 @@ class GUIStateManager:
             live_job = self.summary_jobs.get(job_id)
             if live_job is not None:
                 live_job.setdefault("results", {})["__combined__"] = entry
+                live_job["_combine_key"] = combine_key
         return {"success": True, "group_id": "__combined__", "result": copy.deepcopy(entry)}
 
     def retry_summary_group(self, job_id: str, group_id: str) -> Dict[str, Any]:
@@ -1811,6 +1828,168 @@ class GUIStateManager:
                     for m in rows
                 )
             return "\n".join(lines) + "\n", "md", "text/markdown; charset=utf-8", f"{safe_part}_{date_tag}_记录.md"
+        finally:
+            rows.clear()
+
+    def export_messages_bytes(
+        self,
+        group_ids: List[str],
+        start: datetime,
+        end: datetime,
+        *,
+        fmt: str = "md",
+        keyword: str = "",
+        sender: str = "",
+        accept_gzip: bool = False,
+    ) -> tuple[bytes, str, str, str, bool]:
+        """Stream-serialize chat log export directly into UTF-8 or gzip bytes without multi-copy RAM spikes."""
+        fmt_clean = str(fmt or "md").strip().lower()
+        if fmt_clean == "json" or not accept_gzip:
+            text, ext, mime, safe = self.export_messages_text(
+                group_ids, start, end, fmt=fmt_clean, keyword=keyword, sender=sender,
+            )
+            body = text.encode("utf-8")
+            del text
+            use_gzip = accept_gzip and len(body) >= 32_768
+            if use_gzip:
+                body = gzip.compress(body, compresslevel=1)
+            return body, ext, mime, safe, use_gzip
+
+        if end <= start:
+            raise ValueError("结束时间必须晚于开始时间")
+        group_ids = list(dict.fromkeys(str(gid).strip() for gid in (group_ids or []) if str(gid or "").strip()))
+        if not group_ids:
+            raise ValueError("请至少选择一个群聊")
+        if not self.reader.connected:
+            raise RuntimeError("请先连接微信账号")
+        engine = getattr(self, "engine", None)
+        clean_sender = str(sender or "").replace("\x00", "").strip()
+        sender_needle = clean_sender.casefold()
+        is_sys = engine.is_system_message if engine is not None else None
+        rows = []
+        names = []
+        try:
+            for gid in group_ids:
+                group = self._group(gid)
+                names.append(group["name"])
+                with self._db_lock:
+                    if not self.reader.connected:
+                        raise RuntimeError("微信数据库已断开，请重新连接")
+                    msgs = self.reader.read_range(gid, group["name"], start, end)
+                if is_sys is not None and sender_needle:
+                    msgs = [
+                        m for m in msgs
+                        if not is_sys(m.content, m.msg_type)
+                        and sender_needle in str(m.sender_nickname or "").casefold()
+                    ]
+                elif is_sys is not None:
+                    msgs = [m for m in msgs if not is_sys(m.content, m.msg_type)]
+                elif sender_needle:
+                    msgs = [m for m in msgs if sender_needle in str(m.sender_nickname or "").casefold()]
+                msgs = self._apply_noise_filters(msgs)
+                if keyword:
+                    msgs = filter_messages_by_keyword(msgs, keyword)
+                rows.extend(msgs)
+                msgs.clear()
+            if not rows:
+                raise ValueError("当前条件下没有可导出的文字消息")
+            if len(group_ids) > 1 or any(
+                (rows[i].timestamp, rows[i].id or 0) < (rows[i - 1].timestamp, rows[i - 1].id or 0)
+                for i in range(1, len(rows))
+            ):
+                rows.sort(key=lambda m: (m.timestamp, m.id or 0))
+            title = names[0] if len(names) == 1 else f"{names[0]}等{len(names)}群"
+            safe_part = _sanitize_filename_part(title, "聊天记录")
+            date_tag = f"{start:%Y-%m-%d}_{end:%Y-%m-%d}"
+            fmt_dt = _fast_dt_str
+            multi_grp = len(names) > 1
+            use_stream_gzip = len(rows) >= 200
+            raw_buf = io.BytesIO()
+            stream_ctx = (
+                gzip.GzipFile(fileobj=raw_buf, mode="wb", compresslevel=1)
+                if use_stream_gzip
+                else raw_buf
+            )
+            try:
+                tw = io.TextIOWrapper(stream_ctx, encoding="utf-8", newline="")
+                try:
+                    if fmt_clean == "csv":
+                        from core.reporter import _sanitize_excel_text
+
+                        tw.write("\ufeff")
+                        writer = csv.writer(tw, lineterminator="\r\n")
+                        writer.writerow(["序号", "发送时间", "群聊", "发言人", "消息类型", "消息内容", "字数"])
+                        sanitize = _sanitize_excel_text
+                        group_cache: Dict[str, str] = {}
+                        nick_cache: Dict[str, str] = {}
+                        type_cache: Dict[str, str] = {"text": "text", "quote": "quote", "link": "link", "file": "file"}
+                        for idx, m in enumerate(rows, 1):
+                            g = group_cache.get(m.group_name)
+                            if g is None:
+                                g = sanitize(m.group_name)
+                                group_cache[m.group_name] = g
+                            n = nick_cache.get(m.sender_nickname)
+                            if n is None:
+                                n = sanitize(m.sender_nickname)
+                                nick_cache[m.sender_nickname] = n
+                            t = type_cache.get(m.msg_type)
+                            if t is None:
+                                t = sanitize(m.msg_type)
+                                type_cache[m.msg_type] = t
+                            writer.writerow((idx, fmt_dt(m.timestamp), g, n, t, sanitize(m.content), m.word_count))
+                        ext, mime, safe = "csv", "text/csv; charset=utf-8", f"{safe_part}_{date_tag}_记录.csv"
+                    elif fmt_clean == "jsonl":
+                        dumps = json.dumps
+                        for m in rows:
+                            tw.write(dumps(
+                                {
+                                    "group": m.group_name,
+                                    "time": fmt_dt(m.timestamp),
+                                    "sender": m.sender_nickname,
+                                    "type": m.msg_type,
+                                    "content": m.content,
+                                },
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            ))
+                            tw.write("\n")
+                        ext, mime, safe = "jsonl", "application/x-ndjson; charset=utf-8", f"{safe_part}_{date_tag}_记录.jsonl"
+                    elif fmt_clean == "txt":
+                        tw.write(f"【{title} 聊天记录】\n时间：{fmt_dt(start)} ~ {fmt_dt(end)}（共 {len(rows)} 条）\n")
+                        if keyword:
+                            tw.write(f"筛选关键词：{keyword}\n")
+                        if clean_sender:
+                            tw.write(f"筛选发言人：{clean_sender}\n")
+                        tw.write("\n")
+                        if multi_grp:
+                            for m in rows:
+                                tw.write(f"[{fmt_dt(m.timestamp)}] [{m.group_name}] {m.sender_nickname}: {m.content}\n")
+                        else:
+                            for m in rows:
+                                tw.write(f"[{fmt_dt(m.timestamp)}] {m.sender_nickname}: {m.content}\n")
+                        ext, mime, safe = "txt", "text/plain; charset=utf-8", f"{safe_part}_{date_tag}_记录.txt"
+                    else:
+                        tw.write(f"# {title} 聊天记录\n\n")
+                        tw.write(
+                            f"> 时间：{fmt_dt(start)} 至 {fmt_dt(end)} · 共 {len(rows)} 条"
+                            + (f" · 关键词：{keyword}" if keyword else "")
+                            + (f" · 发言人：{clean_sender}" if clean_sender else "")
+                            + "\n\n"
+                        )
+                        if multi_grp:
+                            for m in rows:
+                                tw.write(f"- `{fmt_dt(m.timestamp)}` **[{m.group_name}] {m.sender_nickname}**：{m.content}\n")
+                        else:
+                            for m in rows:
+                                tw.write(f"- `{fmt_dt(m.timestamp)}` **{m.sender_nickname}**：{m.content}\n")
+                        ext, mime, safe = "md", "text/markdown; charset=utf-8", f"{safe_part}_{date_tag}_记录.md"
+                    tw.flush()
+                finally:
+                    tw.detach()
+            finally:
+                if use_stream_gzip:
+                    stream_ctx.close()
+            return raw_buf.getvalue(), ext, mime, safe, use_stream_gzip
         finally:
             rows.clear()
 
@@ -2734,17 +2913,10 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 fmt = str(query.get("format", ["md"])[0] or "md")
                 keyword = str(query.get("keyword", [""])[0] or "")
                 sender = str(query.get("sender", [""])[0] or "")
-                text, ext, mime, safe = manager.export_messages_text(
-                    group_ids, start, end, fmt=fmt, keyword=keyword, sender=sender,
+                wants_gzip = "gzip" in str(self.headers.get("Accept-Encoding") or "").lower()
+                body, ext, mime, safe, use_gzip = manager.export_messages_bytes(
+                    group_ids, start, end, fmt=fmt, keyword=keyword, sender=sender, accept_gzip=wants_gzip,
                 )
-                body = text.encode("utf-8")
-                del text
-                use_gzip = (
-                    len(body) >= 32_768
-                    and "gzip" in str(self.headers.get("Accept-Encoding") or "").lower()
-                )
-                if use_gzip:
-                    body = gzip.compress(body, compresslevel=1)
                 self.send_response(200)
                 self.send_header("Content-Type", mime)
                 if use_gzip:
@@ -2842,6 +3014,64 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
                 self._send_security_headers(is_html=(ext == "html"))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path == "/api/summary/download-all":
+                job_id = query.get("id", [""])[0]
+                fmt = str(query.get("format", ["md"])[0] or "md").strip().lower()
+                anonymize = str(query.get("anonymize", ["0"])[0] or "").strip().lower() in {"1", "true", "yes"}
+                job = manager.get_summary_job(job_id)
+                if not job or not (job.get("results") or {}):
+                    raise ValueError("未找到可打包导出的总结")
+                raw_results = job.get("results") or {}
+                ordered_items = [
+                    item for gid, item in raw_results.items() if gid == "__combined__" and isinstance(item, dict)
+                ] + [
+                    item for gid, item in raw_results.items() if gid != "__combined__" and isinstance(item, dict)
+                ]
+                blocks: List[str] = []
+                for item in ordered_items:
+                    raw_meta = item.get("summary") or {}
+                    meta = anonymize_summary(raw_meta) if anonymize else raw_meta
+                    if fmt == "wechat":
+                        chunk_txt = (
+                            summary_to_wechat_text(meta)
+                            if anonymize
+                            else (item.get("wechat_text") or summary_to_wechat_text(meta))
+                        )
+                    else:
+                        chunk_txt = summary_to_markdown(meta) if anonymize else (item.get("markdown") or summary_to_markdown(meta))
+                    if chunk_txt and chunk_txt.strip():
+                        blocks.append(chunk_txt.strip())
+                if not blocks:
+                    raise ValueError("当前任务没有可导出的总结内容")
+                sep = "\n\n────────────\n\n" if fmt == "wechat" else "\n\n---\n\n"
+                merged_text = sep.join(blocks) + "\n"
+                ext = "txt" if fmt == "wechat" else "md"
+                mime = "text/plain; charset=utf-8" if fmt == "wechat" else "text/markdown; charset=utf-8"
+                body = merged_text.encode("utf-8")
+                del merged_text
+                use_gzip = (
+                    len(body) >= 32_768
+                    and "gzip" in str(self.headers.get("Accept-Encoding") or "").lower()
+                )
+                if use_gzip:
+                    body = gzip.compress(body, compresslevel=1)
+                anon_tag = "_脱敏分享" if anonymize else ""
+                safe = f"全部群聊总结_{len(blocks)}群{anon_tag}.{ext}"
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                if use_gzip:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
+                self.send_header(
+                    "Content-Disposition",
+                    f'attachment; filename="summaries.{ext}"; filename*=UTF-8\'\'{urllib.parse.quote(safe)}',
+                )
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self._send_security_headers()
                 self.end_headers()
                 self.wfile.write(body)
                 return
@@ -3070,7 +3300,10 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 job_id = str(payload.get("id") or payload.get("job_id") or "").strip()
                 provider_id = str(payload.get("provider_id") or "").strip()
                 custom_prompt = str(payload.get("custom_prompt") or "").strip()[:800]
-                return self._json(manager.combine_summary_job(job_id, provider_id=provider_id, custom_prompt=custom_prompt))
+                force_refresh = bool(payload.get("force_refresh", False))
+                return self._json(manager.combine_summary_job(
+                    job_id, provider_id=provider_id, custom_prompt=custom_prompt, force_refresh=force_refresh,
+                ))
             if path == "/api/summary/retry-group":
                 job_id = str(payload.get("id") or payload.get("job_id") or "").strip()
                 group_id = str(payload.get("group_id") or "").strip()

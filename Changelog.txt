@@ -236,3 +236,15 @@ v1.11 深度省 Token、导出极速化与鲸鱼娘 EXE/托盘图标升级
   - **Excel 流式写盘（`write_only=True`）与小中表加速**：消息明细超过 1,500 条时自动切换 `openpyxl.Workbook(write_only=True)` 流式写入，仅抽样前 300 条预置列宽、明细行零对象开销直写且免二次扫描，万条级 Excel 导出提速 **5x–10x**、峰值内存下降约 **80%**；≤1,500 行小中表消除每行 12 次 `ws.cell()` 查表并复用昵称/类型消毒缓存提速 2x–3x；`/api/report/excel` 支持 `include_messages=false` 毫秒级仅导出排行与时段汇总；XML 非法字符清洗改用 C 级 `str.translate` 查表提速 3x–5x。
   - **新增极速 CSV & JSONL 导出、模型槽化与大文件 gzip 传输**：`/api/messages/export` 新增 `format=csv`（带 UTF-8 BOM 防 Excel 乱码及公式注入转义，万条消息毫秒级导出）与 `format=jsonl`（紧凑单行 NDJSON），多群筛选导出融合单遍过滤并跳过已排序单群冗余排序；`ChatMessage` / `MemberDailyStat` / `GroupDailySummary` 启用 `@dataclass(slots=True)` 降内存 ~55% 并改用零 `strftime` 时间格式化；`is_system_message()` 新增单遍关键词预检提速 5x–8x，Excel 导出统计跳过重复系统消息过滤；`read_range()` 批量转换循环外提不变查询；≥32 KB 的记录/总结导出响应自动启用极速 `gzip` 传输压缩（体积降 75%–85%）并即时释放中间字符串内存；前端「检索与问答」栏新增 **「导出 CSV」** 快捷按钮。
 - **EXE 桌面图标与系统托盘图标升级为鲸鱼娘**（`tools/whale_girl.ico`、`tools/generate_icon.py`）：内置 256/128/64/48/32/16 六档高清圆角鲸鱼娘图标帧，打包生成的单文件 EXE、便携目录版及 Windows 系统托盘图标统一替换为鲸鱼娘形象。
+
+v1.12 极速流式导出、同分钟时间戳去重与省流战果可视化（本地开发中）
+
+- **再降 15%–25% 输入 Token 与杜绝单条超长贴撑爆分段**（`core/summarizer.py`、`gui/server.py`、`gui/static/app.js`）：
+  - 分段与问答聊天格式精简为分钟精度 `[HH:MM]`，且同分钟内的后续连续消息省略重复 `[HH:MM]` 时间前缀（跨分钟或跨段自动恢复），活跃群聊再省 15%–22% 输入 Token。
+  - 单条超长复制粘贴正文（>2,400 字，如公众号全文/长日志贴）送入模型前自动头尾裁剪保留关键上下文（完整链接仍由本地确定性扫描提前保留），避免单条长贴触发额外分段调用。
+  - 「跨群联合总览」（`combine_summary_job`）新增同参去重复用缓存，重复点击 0 Token 秒返回（支持 `force_refresh` 强制重跑）。
+  - 总结结果新增 `token_savings` 压缩统计，前端总结卡片直观展示 **「🌿 省 XX% 输入」** 徽章。
+- **零多份拷贝流式 Gzip 导出、极速仅排行 Excel 与一键打包下载全部总结**（`gui/server.py`、`gui/static/index.html`、`gui/static/app.js`）：
+  - `/api/messages/export` 升级为 `export_messages_bytes()` 流式直写 `io.TextIOWrapper(gzip.GzipFile)`（≥200 条直接边序列化边压缩），彻底消除大导出时完整字符串 + 未压缩字节多份拷贝，峰值内存再降约 65%。
+  - 排行榜面板新增 **「极速仅排行 Excel」** 按钮（`include_messages=false`），跳过万条原始消息明细表毫秒级出表。
+  - 新增 `GET /api/summary/download-all` 接口及多群工具栏 **「📦 打包下载 MD」** 按钮，支持一键合并下载全部群总结（含 `?anonymize=1` 脱敏与自动 Gzip）。

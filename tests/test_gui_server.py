@@ -2598,6 +2598,116 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertIn("缓存命中", js_t2)
         self.assertIn('concise: "极简省流"', js_t2)
 
+    def test_v112_streaming_gzip_export_batch_download_all_combine_dedup_and_fast_excel_ui(self):
+        import gzip
+        from core.models import ChatMessage
+
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+
+        # 1. /api/summary/download-all merges all group summaries into one downloadable Markdown/WeChat file,
+        #    and combine_summary_job deduplicates repeated calls at 0 extra LLM tokens.
+        job_id = "job-v112-batch"
+        self.manager.summary_jobs[job_id] = {
+            "id": job_id,
+            "status": "completed",
+            "provider_id": "p1",
+            "results": {
+                "g1@chatroom": {
+                    "summary": {
+                        "group_name": "研发群",
+                        "start": "2026-09-17 00:00:00",
+                        "end": "2026-09-17 23:59:00",
+                        "message_count": 10,
+                        "core_summary": "张三确认上线。",
+                        "topics": [], "decisions": [], "action_items": [],
+                        "highlights": [], "links_files": [], "open_questions": [], "active_members": [],
+                    },
+                    "markdown": "# 研发群总结\n\n张三确认上线。",
+                    "wechat_text": "📋【研发群】张三确认上线。",
+                },
+                "g2@chatroom": {
+                    "summary": {
+                        "group_name": "运营群",
+                        "start": "2026-09-17 00:00:00",
+                        "end": "2026-09-17 23:59:00",
+                        "message_count": 8,
+                        "core_summary": "李四准备公告。",
+                        "topics": [], "decisions": [], "action_items": [],
+                        "highlights": [], "links_files": [], "open_questions": [], "active_members": [],
+                    },
+                    "markdown": "# 运营群总结\n\n李四准备公告。",
+                    "wechat_text": "📋【运营群】李四准备公告。",
+                },
+            },
+            "errors": {},
+        }
+        st_all, hdr_all, body_all = self._raw_request(
+            "GET", f"/api/summary/download-all?id={job_id}&format=md", headers={"X-Session-Token": self.token},
+        )
+        self.assertEqual(st_all, 200)
+        self.assertIn("text/markdown", hdr_all.get("Content-Type", ""))
+        all_text = body_all.decode("utf-8")
+        self.assertIn("研发群总结", all_text)
+        self.assertIn("运营群总结", all_text)
+
+        st_anon, _, body_anon = self._raw_request(
+            "GET", f"/api/summary/download-all?id={job_id}&format=wechat&anonymize=1", headers={"X-Session-Token": self.token},
+        )
+        self.assertEqual(st_anon, 200)
+        anon_text = body_anon.decode("utf-8")
+        self.assertNotIn("张三", anon_text)
+
+        combine_calls = {"n": 0}
+
+        class MockCombineClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat"}
+
+            def chat(self, _s, _u):
+                combine_calls["n"] += 1
+                return {
+                    "content": json.dumps({"core_summary": "研发与运营同步完成。"}, ensure_ascii=False),
+                    "usage": {"total_tokens": 45},
+                }
+
+        with patch.object(self.manager, "_client", return_value=MockCombineClient()):
+            r1 = self.manager.combine_summary_job(job_id, provider_id="p1")
+            r2 = self.manager.combine_summary_job(job_id, provider_id="p1")
+            r3 = self.manager.combine_summary_job(job_id, provider_id="p1", force_refresh=True)
+        self.assertEqual(combine_calls["n"], 2)
+        self.assertFalse(r1.get("deduplicated", False))
+        self.assertTrue(r2.get("deduplicated", False))
+        self.assertFalse(r3.get("deduplicated", False))
+
+        # 2. Streaming gzip message export works cleanly across csv/jsonl/md without giant intermediate string.
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "研发群", "member_count": 3}
+        stream_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, i % 60, i % 60), "研发群", f"成员{i % 4}", f"流式压缩导出消息 #{i}", sender_id=f"u{i % 4}")
+            for i in range(250)
+        ]
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda _gid, _gname, _s, _e, progress=None: list(stream_msgs),
+            self_display_names=lambda _gid: [],
+        )
+        st_s, hdr_s, body_s = self._raw_request(
+            "GET",
+            "/api/messages/export?group_id=g1@chatroom&start=2026-09-17T00:00&end=2026-09-17T23:59&format=jsonl",
+            headers={"X-Session-Token": self.token, "Accept-Encoding": "gzip"},
+        )
+        self.assertEqual(st_s, 200)
+        self.assertEqual(hdr_s.get("Content-Encoding"), "gzip")
+        raw_jsonl = gzip.decompress(body_s).decode("utf-8").splitlines()
+        self.assertEqual(len(raw_jsonl), 250)
+
+        # 3. Frontend exposes fast summary-only Excel button, batch download-all link, and token-savings badge.
+        _, _, html_b = self._raw_request("GET", "/")
+        self.assertIn('id="btnExcelFast"', html_b.decode("utf-8"))
+        _, _, js_b = self._raw_request("GET", "/app.js")
+        js_t = js_b.decode("utf-8")
+        self.assertIn("/api/summary/download-all", js_t)
+        self.assertIn("token_savings", js_t)
+        self.assertIn("include_messages", js_t)
+
 
 if __name__ == "__main__":
     unittest.main()
