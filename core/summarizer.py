@@ -44,6 +44,9 @@ _BANK_CARD_RE = re.compile(r"(?<!\d)(\d{4})\d{8,11}(\d{4})(?!\d)")
 _URL_EXTRACT_RE = re.compile(r"https?://[^\s<>\"'\]）】》]+", re.I)
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2060\ufeff]")
 _PUNCT_ONLY_RE = re.compile(r"^[\s.,!?;:~`'\"，。！？；：、～…·\-—_+=()（）【】\[\]]+$")
+_CHAR_FLOOD_RE = re.compile(r"([哈呵嘿呜啊哦嗯呀啦哇!！?？~～.。…\-—_=])\1{5,}")
+_OPAQUE_BLOB_RE = re.compile(r"(?<![/:=&?%A-Za-z0-9_.\-])([A-Za-z0-9+/=_\-]{96,})(?![A-Za-z0-9+/=_\-])")
+_TRIVIAL_SUMMARY_RE = re.compile(r"^(?:本段|该段|当前分段|所选时间)?(?:暂无|无|没有)(?:实质|有效|明显|值得|重要|可总结)?")
 _TRACKING_PARAM_PREFIXES = ("utm_", "share_", "sharer_", "spm", "track")
 _TRACKING_PARAM_EXACT = frozenset({
     "chksm", "mpshare", "scene", "srcid", "wx_header", "vd_source",
@@ -209,11 +212,11 @@ def build_system_prompt(
     return "\n".join(parts)
 
 
-SCHEMA_INSTRUCTION = """固定JSON结构（无内容项返回空数组[]，仅保留关键依据）：
-{"core_summary":"核心摘要","atmosphere":{"mood":"氛围标签","score":7,"note":"简评"},"about_me":[{"type":"@提及/回复我/指派给我/我参与","summary":"与我相关","evidence":[{"sender":"人","time":"时间","quote":"<=40字原文"}]}],"topics":[{"title":"话题","summary":"概述","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"decisions":[{"text":"结论","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"action_items":[{"task":"待办","owner":"负责人或未明确","deadline":"截止或未明确","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"highlights":[{"quote":"原话金句","sender":"人","time":"时间","context":"语境"}],"links_files":[{"type":"链接/文件","value":"内容","sender":"人","time":"时间"}],"open_questions":[{"question":"未决问题","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"active_members":[{"name":"成员","contribution":"贡献"}]}"""
+SCHEMA_INSTRUCTION = """固定JSON结构（无内容项返回空数组[]，仅保留关键依据；links_files由系统本地自动提取，无补充可留空[]）：
+{"core_summary":"核心摘要","atmosphere":{"mood":"氛围标签","score":7,"note":"简评"},"about_me":[{"type":"@提及/回复我/指派给我/我参与","summary":"与我相关","evidence":[{"sender":"人","time":"时间","quote":"<=40字原文"}]}],"topics":[{"title":"话题","summary":"概述","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"decisions":[{"text":"结论","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"action_items":[{"task":"待办","owner":"负责人或未明确","deadline":"截止或未明确","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"highlights":[{"quote":"原话金句","sender":"人","time":"时间","context":"语境"}],"links_files":[],"open_questions":[{"question":"未决问题","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"active_members":[{"name":"成员","contribution":"贡献"}]}"""
 
-_SCHEMA_INSTRUCTION_NO_ABOUT_ME = """固定JSON结构（无内容项返回空数组[]，仅保留关键依据）：
-{"core_summary":"核心摘要","atmosphere":{"mood":"氛围标签","score":7,"note":"简评"},"topics":[{"title":"话题","summary":"概述","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"decisions":[{"text":"结论","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"action_items":[{"task":"待办","owner":"负责人或未明确","deadline":"截止或未明确","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"highlights":[{"quote":"原话金句","sender":"人","time":"时间","context":"语境"}],"links_files":[{"type":"链接/文件","value":"内容","sender":"人","time":"时间"}],"open_questions":[{"question":"未决问题","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"active_members":[{"name":"成员","contribution":"贡献"}]}"""
+_SCHEMA_INSTRUCTION_NO_ABOUT_ME = """固定JSON结构（无内容项返回空数组[]，仅保留关键依据；links_files由系统本地自动提取，无补充可留空[]）：
+{"core_summary":"核心摘要","atmosphere":{"mood":"氛围标签","score":7,"note":"简评"},"topics":[{"title":"话题","summary":"概述","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"decisions":[{"text":"结论","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"action_items":[{"task":"待办","owner":"负责人或未明确","deadline":"截止或未明确","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"highlights":[{"quote":"原话金句","sender":"人","time":"时间","context":"语境"}],"links_files":[],"open_questions":[{"question":"未决问题","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"active_members":[{"name":"成员","contribution":"贡献"}]}"""
 
 
 def estimate_tokens(text: str) -> int:
@@ -628,20 +631,60 @@ def _compress_quotes_in_text(text: str, seen_quotes: set) -> str:
     return _QUOTE_BLOCK_RE.sub(_repl, text)
 
 
+def _compress_noise_for_llm(text: str) -> str:
+    """Collapse character floods (e.g. 哈哈哈哈哈+) and gigantic opaque Base64/Hex blobs before LLM calls."""
+    if not text:
+        return text
+    cleaned = _CHAR_FLOOD_RE.sub(r"\1\1\1", text)
+    if len(cleaned) >= 96 and "http://" not in cleaned and "https://" not in cleaned:
+        def _repl_blob(match: re.Match) -> str:
+            token = match.group(1)
+            # Only collapse high-entropy encoded blobs (digits + letters/base64), not normal English prose.
+            has_digit = any(ch.isdigit() for ch in token)
+            has_alpha = any(ch.isalpha() for ch in token)
+            if has_digit and has_alpha:
+                return f"[长编码串已略({len(token)}字)]"
+            return token
+
+        cleaned = _OPAQUE_BLOB_RE.sub(_repl_blob, cleaned)
+    return cleaned
+
+
+def _is_trivial_partial_summary(item: Dict) -> bool:
+    """Return True if a partial chunk summary contains zero structured items and no substantive core summary."""
+    if not isinstance(item, dict):
+        return True
+    for key in ("about_me", "topics", "decisions", "action_items", "highlights", "open_questions"):
+        if item.get(key):
+            return False
+    core = str(item.get("core_summary") or "").strip()
+    if not core or len(core) <= 8:
+        return True
+    return bool(_TRIVIAL_SUMMARY_RE.match(core))
+
+
 def format_message_compact(
     message: ChatMessage,
     *,
     redact_pii: bool = False,
     seen_quotes: Optional[set] = None,
+    seen_long_texts: Optional[set] = None,
     strip_url_tracking: bool = True,
 ) -> str:
-    """Compact same-day format omitting repeated YYYY-MM-DD prefix and URL tracking bloat."""
+    """Compact same-day format omitting repeated YYYY-MM-DD prefix, URL bloat, and repeated long reposts."""
     clean = _ZERO_WIDTH_RE.sub("", message.content.replace("\x00", ""))
     clean = _MULTI_NEWLINE_RE.sub("\n\n", clean.strip())
+    if seen_long_texts is not None and len(clean) >= 36:
+        long_key = " ".join(clean.split()).casefold()
+        if long_key in seen_long_texts:
+            preview = clean.replace("\n", " ")[:20]
+            return f"[{message.timestamp:%H:%M:%S}] {message.sender_nickname}: [重复前文，略去{len(clean)}字: {preview}…]"
+        seen_long_texts.add(long_key)
     if redact_pii:
         clean = redact_sensitive_text(clean)
     if strip_url_tracking:
         clean = _strip_url_tracking_for_llm(clean)
+    clean = _compress_noise_for_llm(clean)
     if seen_quotes is not None:
         clean = _compress_quotes_in_text(clean, seen_quotes)
     return f"[{message.timestamp:%H:%M:%S}] {message.sender_nickname}: {clean}"
@@ -660,6 +703,7 @@ def chunk_messages(
     current_tokens = 0
     current_day = ""
     chunk_seen_quotes: set = set()
+    chunk_seen_long: set = set()
     recent_tail_lines: List[str] = []
     overlap_budget = min(220, safe_limit // 6) if safe_limit >= 600 else 0
     prepared = (
@@ -677,6 +721,7 @@ def chunk_messages(
             message,
             redact_pii=redact_pii,
             seen_quotes=chunk_seen_quotes if deduplicate_spam else None,
+            seen_long_texts=chunk_seen_long if deduplicate_spam else None,
         )
         if repeat_count > 1:
             formatted = f"{formatted} (连续发送×{repeat_count})"
@@ -689,6 +734,7 @@ def chunk_messages(
                 chunks.append("\n".join(current))
                 current, current_tokens = [], 0
                 chunk_seen_quotes.clear()
+                chunk_seen_long.clear()
                 # Carry up to 2 short trailing lines from the previous chunk as continuity context
                 # (within overlap_budget) to reduce cross-chunk speaker/topic fragmentation.
                 if overlap_budget > 0 and recent_tail_lines:
@@ -1138,6 +1184,16 @@ def _accumulate_usage(target: Dict[str, int], usage: Dict | None) -> None:
     target["prompt_tokens"] += max(0, prompt_tokens)
     target["completion_tokens"] += max(0, completion_tokens)
     target["total_tokens"] += max(0, total_tokens)
+    # Track Prompt Caching hits across DeepSeek (prompt_cache_hit_tokens) & OpenAI/Kimi/Qwen/Gemini.
+    details = usage.get("prompt_tokens_details")
+    cached = int(
+        usage.get("prompt_cache_hit_tokens")
+        or usage.get("cached_tokens")
+        or (details.get("cached_tokens") if isinstance(details, dict) else 0)
+        or 0
+    )
+    if cached > 0:
+        target["cached_tokens"] = target.get("cached_tokens", 0) + cached
 
 
 def _invoke_chat(
@@ -1189,12 +1245,14 @@ def _call_and_parse(
     if not cleaned:
         return parsed
     repair_prompt = (
-        "上一次输出未能解析为合法 JSON。请仅将以下内容修复并转换为符合要求的合法 JSON，"
+        "上一次输出未能解析为合法 JSON。请仅按系统提示中的固定 JSON 结构修复并转换以下内容，"
         "不得新增事实，不要包含解释或 Markdown 代码围栏。\n"
-        f"{SCHEMA_INSTRUCTION}\n\n待修复内容：\n{cleaned[:24_000]}"
+        f"待修复内容：\n{cleaned[:16_000]}"
     )
     try:
-        repair_resp = _invoke_chat(client, system_prompt, repair_prompt, cancel_event=cancel_event)
+        repair_resp = _invoke_chat(
+            client, system_prompt, repair_prompt, cancel_event=cancel_event, prefer_json_mode=True,
+        )
     except APIClientError:
         return parsed
     with usage_lock:
@@ -1205,13 +1263,14 @@ def _call_and_parse(
 
 
 def _group_partials_by_token_limit(partials: List[Dict], limit: int) -> List[List[Dict]]:
-    """Pack partial summaries into token-bounded batches, ensuring strict reduction."""
+    """Pack compacted partial summaries into token-bounded batches, minimizing reduce rounds."""
     safe_limit = max(1_000, int(limit or CHUNK_TOKEN_LIMIT))
     groups: List[List[Dict]] = []
     current: List[Dict] = []
     current_tokens = 0
     for partial in partials:
-        serialized = json.dumps(partial, ensure_ascii=False, separators=(",", ":"))
+        compacted = _compact_summary_for_llm(partial)
+        serialized = json.dumps(compacted, ensure_ascii=False, separators=(",", ":"))
         cost = estimate_tokens(serialized) + 8
         if current and current_tokens + cost > safe_limit:
             groups.append(current)
@@ -1874,6 +1933,23 @@ def summarize_messages(
             tolerate_partial_failures=allow_partial,
             max_failed_chunks=max_allowed_chunk_failures,
         )
+
+    # Zero-LLM fast reduce: if multiple chunks collapse to <=1 substantive partial (others had zero
+    # topics/decisions/tasks/questions and empty/trivial summaries), skip the redundant reduce API call!
+    if len(current_level) > 1:
+        substantive = [p for p in current_level if not _is_trivial_partial_summary(p)]
+        if len(substantive) == 1:
+            primary = copy.deepcopy(substantive[0])
+            for trivial in current_level:
+                if trivial is substantive[0]:
+                    continue
+                if trivial.get("active_members"):
+                    primary["active_members"] = list(primary.get("active_members") or []) + list(trivial["active_members"])
+                if trivial.get("links_files"):
+                    primary["links_files"] = list(primary.get("links_files") or []) + list(trivial["links_files"])
+            current_level = [primary]
+            with progress_lock:
+                emit_progress(total_calls, total_calls, "其余分段无实质讨论，已免调用合并（省 Token）")
 
     # Hierarchical reduce: keep every merge payload within effective_merge_limit.
     round_num = 0

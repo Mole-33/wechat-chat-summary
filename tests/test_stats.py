@@ -1662,6 +1662,102 @@ class TestStatsAndPrivacy(unittest.TestCase):
             finally:
                 wb.close()
 
+    def test_v111_wave2_long_repost_dedup_flood_blob_compress_zero_llm_reduce_and_gzip_client(self):
+        import gzip
+        import json
+        from unittest.mock import patch
+        from core.ai_client import CompatibleAIClient
+        from core.summarizer import _accumulate_usage, _compress_noise_for_llm, summarize_messages
+
+        # 1. Identical long reposts (>=36 chars) inside a chunk collapse on repeat;
+        #    character floods and opaque Base64/Hex blobs shrink dramatically.
+        announcement = "【系统公告】本周五晚八点进行数据库主从切换维护，预计影响约十分钟，请各业务线提前做好降级预案并通知值班同事。"
+        long_blob = "aB3dE5fG7hJ9kL2mN4pQ6rS8tU0vW1xY3zA5bC7dE9fG2hJ4kL6mN8pQ0rS2tU4vW6xY8zA0bC2dE4fG6hJ8kL0mN2pQ4rS6tU8vW"
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "运维A", announcement, sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 2), "研发群", "运维B", announcement, sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 10, 3), "研发群", "张三", f"哈哈哈哈哈哈哈哈哈哈 太好了！！！！！！ {long_blob}", sender_id="u3"),
+        ]
+        chunks = chunk_messages(msgs, limit=4000)
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual(chunks[0].count("数据库主从切换维护"), 1)
+        self.assertIn("[重复前文，略去", chunks[0])
+        self.assertIn("哈哈哈", chunks[0])
+        self.assertNotIn("哈哈哈哈哈哈", chunks[0])
+        self.assertIn("[长编码串已略(", chunks[0])
+        self.assertNotIn(long_blob, chunks[0])
+        self.assertIn("https://example.com/" + long_blob, _compress_noise_for_llm("https://example.com/" + long_blob))
+
+        # 2. Zero-LLM fast reduce skips the merge API call when all other chunks are empty/trivial;
+        #    Prompt Cache hit tokens are accumulated across DeepSeek & OpenAI usage shapes.
+        calls = {"n": 0}
+        multi_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 9, i % 60), "研发群", "张三", f"第 {i} 条较长的讨论正文 " * 45, sender_id="u1")
+            for i in range(1, 10)
+        ]
+
+        class OneSubstantiveChunkClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat"}
+
+            def chat(self, _sys, user):
+                calls["n"] += 1
+                if "第 1/" in user:
+                    return {
+                        "content": json.dumps({
+                            "core_summary": "确定周五晚八点维护。",
+                            "topics": [{"title": "主从切换维护", "summary": "周五晚八点执行", "evidence": []}],
+                        }, ensure_ascii=False),
+                        "usage": {"prompt_tokens": 300, "completion_tokens": 50, "prompt_cache_hit_tokens": 180},
+                    }
+                return {
+                    "content": json.dumps({"core_summary": "本段无实质讨论", "topics": []}, ensure_ascii=False),
+                    "usage": {"prompt_tokens": 300, "completion_tokens": 15, "prompt_tokens_details": {"cached_tokens": 220}},
+                }
+
+        res = summarize_messages(
+            OneSubstantiveChunkClient(),
+            "研发群",
+            datetime(2026, 9, 17, 9, 0),
+            datetime(2026, 9, 17, 10, 0),
+            multi_msgs,
+            chunk_token_limit=1000,
+            max_workers=1,
+        )
+        self.assertGreaterEqual(res["chunk_count"], 2)
+        # Exactly chunk_count calls: ZERO extra merge LLM call!
+        self.assertEqual(calls["n"], res["chunk_count"])
+        self.assertEqual(res["topics"][0]["title"], "主从切换维护")
+        self.assertGreaterEqual(res["usage"].get("cached_tokens", 0), 400)
+
+        usage_acc = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "api_calls": 0}
+        _accumulate_usage(usage_acc, {"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 80}})
+        self.assertEqual(usage_acc["cached_tokens"], 80)
+
+        # 3. CompatibleAIClient transparently decompresses gzip API responses.
+        gz_payload = gzip.compress(json.dumps({
+            "choices": [{"message": {"content": '{"core_summary":"ok"}'}}],
+            "usage": {"total_tokens": 12},
+        }).encode("utf-8"))
+
+        class FakeGzipResp:
+            headers = {"Content-Encoding": "gzip"}
+
+            def read(self, _n=-1):
+                return gz_payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        ai_client = CompatibleAIClient({"kind": "deepseek", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat", "api_key": "sk-test"})
+        with patch.object(ai_client.opener, "open", return_value=FakeGzipResp()) as mock_open:
+            out = ai_client.chat("sys", "usr")
+        self.assertEqual(out["content"], '{"core_summary":"ok"}')
+        req_sent = mock_open.call_args.args[0]
+        self.assertIn("gzip", req_sent.get_header("Accept-encoding") or "")
+
 
 if __name__ == "__main__":
     unittest.main()

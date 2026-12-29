@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import email.utils
+import gzip
 import http.client
+import io
 import ipaddress
 import json
 import random
@@ -296,6 +298,7 @@ class CompatibleAIClient:
         body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {
             "Accept": "application/json",
+            "Accept-Encoding": "gzip",
             "User-Agent": f"WeChat-AI-Summary/{APP_VERSION}",
         }
         if self.api_key:
@@ -320,6 +323,18 @@ class CompatibleAIClient:
                         raw_bytes = response.read()
                     if len(raw_bytes) > MAX_RESPONSE_BYTES:
                         raise APIClientError("AI 平台响应内容过大，已中止读取")
+                    resp_headers = getattr(response, "headers", None) or {}
+                    content_encoding = str(resp_headers.get("Content-Encoding") or "").strip().lower()
+                    if "gzip" in content_encoding and raw_bytes:
+                        try:
+                            with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes)) as gz:
+                                raw_bytes = gz.read(MAX_RESPONSE_BYTES + 1)
+                            if len(raw_bytes) > MAX_RESPONSE_BYTES:
+                                raise APIClientError("AI 平台响应内容过大，已中止读取")
+                        except APIClientError:
+                            raise
+                        except OSError:
+                            pass
                     raw = raw_bytes.decode("utf-8", errors="replace")
                 if cancel_event is not None and cancel_event.is_set():
                     raise APIClientCancelledError("请求已取消")
