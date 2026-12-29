@@ -2398,10 +2398,10 @@ class TestStatsAndPrivacy(unittest.TestCase):
         repeat_body = "关于下周四全量灰度发布与回滚演练的核心结论与检查清单：" + ("系统核验步骤明细" * 28)
         dup_boundary = [
             ChatMessage(datetime(2026, 9, 17, 9, 0), "研发群", "张三", repeat_body, sender_id="u1"),
-            ChatMessage(datetime(2026, 9, 17, 9, 2), "研发群", "李四", "补充说明：" + ("接口压测指标数据" * 40), sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 9, 2), "研发群", "李四", "补充说明：" + ("接口压测指标数据" * 42), sender_id="u2"),
             ChatMessage(datetime(2026, 9, 17, 9, 4), "研发群", "王五", repeat_body, sender_id="u3"),
         ]
-        bd_chunks = chunk_messages(dup_boundary, limit=750)
+        bd_chunks = chunk_messages(dup_boundary, limit=725)
         self.assertGreaterEqual(len(bd_chunks), 2)
         self.assertNotIn("[重复前文", bd_chunks[-1])
 
