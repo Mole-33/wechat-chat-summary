@@ -569,6 +569,9 @@ class EphemeralWeChatDB(WeChatDB):
         if not changed_by_rel:
             return {user: [] for user in clean}
 
+        if len(changed_by_rel) >= 2:
+            self._prewarm_shards_parallel([rel for rel, _, _ in changed_by_rel])
+
         rows_by_user: Dict[str, list] = {user: [] for user in clean}
         completed_marks: List[Tuple[str, str, tuple]] = []
         for rel, gen_key, users_needed in changed_by_rel:
@@ -1163,10 +1166,20 @@ class WeChat4Reader:
             latest_keys = set(list(latest_keys)[-4096:])
 
         members = self._members_for_rows(group_id, unique_rows)
-        converted = [
-            self._convert(group_id, group_name, row, members)
-            for row in unique_rows if row.get("type") in _RICH_TEXT_TYPE_MAP
-        ]
+        if unique_rows:
+            db = self._require_db()
+            is_private = group_id in getattr(self, "_private_chat_ids", ())
+            self_ident = self._self_identity(db)
+            convert = self._convert
+            converted = [
+                convert(
+                    group_id, group_name, row, members,
+                    db=db, is_private=is_private, self_identity=self_ident,
+                )
+                for row in unique_rows if row.get("type") in _RICH_TEXT_TYPE_MAP
+            ]
+        else:
+            converted = []
         converted.sort(key=lambda item: (item.timestamp, item.id or 0))
         # Advance the in-memory dedupe cursor only after name resolution and
         # conversion succeed. A transient contact DB error must be retryable.

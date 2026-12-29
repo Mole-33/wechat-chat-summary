@@ -216,6 +216,52 @@ class TestMCPServer(unittest.TestCase):
         self.assertNotIn("pass123", err_txt)
         self.assertIn("%USERPROFILE%", err_txt)
 
+    def test_v112_mcp_summarize_group_shares_zero_token_dedup_cache(self):
+        mgr = self._make_manager()
+        mgr._summary_dedup_cache = {}
+        mgr._summary_job_lock = threading.RLock()
+        calls = {"n": 0}
+
+        class FakeClient:
+            profile = {"model": "deepseek-chat"}
+
+            def chat(self, system_prompt, user_prompt, **_kwargs):
+                calls["n"] += 1
+                return {
+                    "content": json.dumps({
+                        "core_summary": "完成发布确认",
+                        "topics": [],
+                        "decisions": ["确认发布"],
+                        "action_items": [],
+                        "highlights": [],
+                        "links_files": [],
+                    }, ensure_ascii=False),
+                    "usage": {"total_tokens": 120, "prompt_tokens": 90, "completion_tokens": 30},
+                }
+
+        mgr._client = lambda _pid, require_model=True: FakeClient()
+        req = {
+            "jsonrpc": "2.0", "id": 301, "method": "tools/call",
+            "params": {
+                "name": "summarize_group",
+                "arguments": {
+                    "group_id": "g1@chatroom",
+                    "start": "2026-09-17T09:00:00",
+                    "end": "2026-09-17T18:00:00",
+                },
+            },
+        }
+        r1 = handle_mcp_request(mgr, req)
+        self.assertFalse(r1["result"].get("isError"))
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(len(mgr._summary_dedup_cache), 1)
+
+        # Second identical call hits shared 0-Token session dedup cache (0 additional LLM calls).
+        r2 = handle_mcp_request(mgr, {**req, "id": 302})
+        self.assertFalse(r2["result"].get("isError"))
+        self.assertEqual(calls["n"], 1)
+        self.assertIn("完成发布确认", r2["result"]["content"][0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

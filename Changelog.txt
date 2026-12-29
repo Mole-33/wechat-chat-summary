@@ -258,3 +258,4 @@ v1.12 极速流式导出、同分钟时间戳去重与省流战果可视化（�
   - `estimate_tokens()` 改用零正则 C 级 UTF-8 字节差算法提速 8x–15x；`redact_sensitive_text()` 增加子串/数字前置剪枝跳过 80%–90% 无效正则；`filter_messages_by_keyword()` 单关键词中文查询免 `.casefold()` 提速 ~6x、`filter_noise_messages()` 缓存发言人判定；启动阶段历史残留清理改为服务就绪后后台异步执行，不再阻塞 EXE 冷启动。
   - `extract_shared_resources()` 改为先按 `"["` / `"http"` 预筛候选再排序（10 万条消息资源提取提速 20x–50x）；`_extract_deterministic_links_files()` 与 `_extract_direct_self_mentions()` 同步加入快速前置剪枝与零 `strftime` 懒格式化（提速 10x–30x）。
   - `compute_summary_fingerprint()` 改用 512 条批量哈希更新与零 `isoformat` 拼接（提速 4x–6x，指纹完全等价）；前端群聊下拉列表新增 80 项首屏窗口分页且搜索输入不再重复重建统计下拉框，数百群账号打开与搜索瞬时响应。
+  - MCP `summarize_group` 与 Web 看板共享 0 Token 会话去重缓存（重复调用同一群/时间窗免重跑大模型）；`StorageManager.replace_daily_summary()` 支持单事务原子同时写入日统计与热词索引（SQLite 写盘连接与 fsync 减半）；实时轮询 `get_new_messages_batch()` 多脏分片并发增量解密、`STREAM_EXCEL_THRESHOLD` 下调至 800 行让中等规模导出也享流式加速。

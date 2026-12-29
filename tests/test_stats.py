@@ -2040,6 +2040,25 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertEqual(parsed_tf[1].sender_nickname, "李四")
         self.assertEqual(parsed_tf[1].content, "收到，负责监控")
 
+        # 5. Atomic single-transaction replace_daily_summary(hot_words=...) persists stats + topics together.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StorageManager(Path(tmp) / "atomic_stats.db")
+            day_msgs = [
+                ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", "发版压测完成", sender_id="u1"),
+            ]
+            day_summary = self.engine.compute_daily_summary(day_msgs, "研发群", "2026-09-17")
+            store.replace_daily_summary(
+                "g1@chatroom",
+                day_summary,
+                hot_words=[{"word": "压测", "count": 4}, {"word": "发版", "count": 2}],
+            )
+            loaded = store.get_daily_summary("g1@chatroom", "2026-09-17")
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded.total_messages, 1)
+            topics = store.search_topic_history("压测", group_id="g1@chatroom")
+            self.assertEqual(len(topics), 1)
+            self.assertEqual(topics[0]["hit_count"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

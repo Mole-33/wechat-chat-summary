@@ -319,8 +319,34 @@ class StorageManager:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
 
-    def replace_daily_summary(self, group_id: str, summary: GroupDailySummary) -> None:
-        """Replace one day's aggregates without persisting any message content."""
+    @staticmethod
+    def _normalize_topic_rows(
+        group_id: str, date_str: str, hot_words: List[Dict[str, Any]],
+    ) -> List[tuple]:
+        rows = []
+        seen = set()
+        for item in (hot_words or [])[:24]:
+            if not isinstance(item, dict):
+                continue
+            term = str(item.get("word") or item.get("term") or "").strip()[:32]
+            try:
+                cnt = int(item.get("count") or item.get("hit_count") or 0)
+            except (TypeError, ValueError):
+                cnt = 0
+            if not term or cnt <= 0 or term.casefold() in seen:
+                continue
+            seen.add(term.casefold())
+            rows.append((group_id, date_str, term, cnt))
+        return rows
+
+    def replace_daily_summary(
+        self,
+        group_id: str,
+        summary: GroupDailySummary,
+        *,
+        hot_words: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        """Replace one day's aggregates (and optional hot-word index) atomically without message bodies."""
         with self._write_transaction() as conn:
             conn.execute(
                 """INSERT INTO daily_group_stats
@@ -367,6 +393,17 @@ class StorageManager:
                 "INSERT INTO daily_hour_stats(group_id,date_str,hour_no,message_count) VALUES(?,?,?,?)",
                 [(group_id, summary.date_str, hour, count) for hour, count in summary.hourly_distribution.items()],
             )
+            if hot_words is not None and group_id and summary.date_str:
+                topic_rows = self._normalize_topic_rows(group_id, summary.date_str, hot_words)
+                conn.execute(
+                    "DELETE FROM daily_topic_index WHERE group_id=? AND date_str=?",
+                    (group_id, summary.date_str),
+                )
+                if topic_rows:
+                    conn.executemany(
+                        "INSERT INTO daily_topic_index(group_id, date_str, term, hit_count) VALUES(?,?,?,?)",
+                        topic_rows,
+                    )
 
     def get_daily_summary(self, group_id: str, date_str: str) -> Optional[GroupDailySummary]:
         with self._read_snapshot() as conn:
@@ -418,20 +455,7 @@ class StorageManager:
         """Persist aggregate hot-word frequency index (zero message bodies) for offline topic recall."""
         if not group_id or not date_str:
             return
-        rows = []
-        seen = set()
-        for item in (hot_words or [])[:24]:
-            if not isinstance(item, dict):
-                continue
-            term = str(item.get("word") or item.get("term") or "").strip()[:32]
-            try:
-                cnt = int(item.get("count") or item.get("hit_count") or 0)
-            except (TypeError, ValueError):
-                cnt = 0
-            if not term or cnt <= 0 or term.casefold() in seen:
-                continue
-            seen.add(term.casefold())
-            rows.append((group_id, date_str, term, cnt))
+        rows = self._normalize_topic_rows(group_id, date_str, hot_words)
         with self._write_transaction() as conn:
             conn.execute(
                 "DELETE FROM daily_topic_index WHERE group_id=? AND date_str=?",

@@ -1441,11 +1441,16 @@ class GUIStateManager:
                 summary = self.engine.compute_daily_summary(
                     valid_msgs, group["name"], day, assume_filtered=True,
                 )
-                self.storage.replace_daily_summary(group_id, summary)
                 hot_words = extract_hot_words(valid_msgs, top_n=12)
                 interactions = extract_interactions(valid_msgs, top_n=8)
-                if hot_words and hasattr(self.storage, "replace_daily_topics"):
-                    self.storage.replace_daily_topics(group_id, day, hot_words)
+                try:
+                    self.storage.replace_daily_summary(
+                        group_id, summary, hot_words=hot_words or None,
+                    )
+                except TypeError:
+                    self.storage.replace_daily_summary(group_id, summary)
+                    if hot_words and hasattr(self.storage, "replace_daily_topics"):
+                        self.storage.replace_daily_topics(group_id, day, hot_words)
             finally:
                 messages.clear()
         if summary is None:

@@ -10,10 +10,12 @@ from typing import Any, Dict, List, Optional
 from config import APP_NAME, APP_VERSION
 from core.summarizer import (
     anonymize_summary,
+    compute_summary_fingerprint,
     extract_shared_resources,
     redact_sensitive_text,
     summarize_messages,
     summary_to_markdown,
+    summary_to_wechat_text,
 )
 
 
@@ -389,7 +391,7 @@ def _dispatch_tool(
                 "redacted_pii": redact_pii,
                 "messages": [
                     {
-                        "time": m.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+                        "time": m.time_str,
                         "sender": m.sender_nickname,
                         "type": m.msg_type,
                         "content": redact_sensitive_text(m.content) if redact_pii else m.content,
@@ -475,19 +477,48 @@ def _dispatch_tool(
             ensure_state = getattr(manager, "_ensure_summary_job_state", None)
             if callable(ensure_state):
                 ensure_state()
-            result = summarize_messages(
-                client,
-                group["name"],
-                start,
-                end,
-                msgs,
-                template_id=tpl,
-                redact_pii=redact_pii,
-                self_names=self_names,
-                custom_templates=custom_tpls,
-                chunk_cache=getattr(manager, "_chunk_checkpoint_cache", None),
-                chunk_cache_lock=getattr(manager, "_chunk_checkpoint_lock", None),
+            model_name = str((getattr(client, "profile", {}) or {}).get("model") or "").strip()
+            dedup_cache = getattr(manager, "_summary_dedup_cache", None)
+            dedup_lock = getattr(manager, "_summary_job_lock", None)
+            dedup_key = (
+                compute_summary_fingerprint(
+                    gid, start, end, msgs,
+                    template_id=tpl, redact_pii=redact_pii, model=model_name,
+                )
+                if isinstance(dedup_cache, dict) and dedup_lock is not None
+                else ""
             )
+            result = None
+            if dedup_key:
+                with dedup_lock:
+                    cached = dedup_cache.get(dedup_key)
+                    if isinstance(cached, dict) and isinstance(cached.get("summary"), dict):
+                        result = dict(cached["summary"])
+                        result["deduplicated"] = True
+            if result is None:
+                result = summarize_messages(
+                    client,
+                    group["name"],
+                    start,
+                    end,
+                    msgs,
+                    template_id=tpl,
+                    redact_pii=redact_pii,
+                    self_names=self_names,
+                    custom_templates=custom_tpls,
+                    chunk_cache=getattr(manager, "_chunk_checkpoint_cache", None),
+                    chunk_cache_lock=getattr(manager, "_chunk_checkpoint_lock", None),
+                )
+                if dedup_key and not result.get("partial_failures"):
+                    fresh_entry = {
+                        "summary": dict(result),
+                        "markdown": summary_to_markdown(result),
+                        "wechat_text": summary_to_wechat_text(result),
+                    }
+                    with dedup_lock:
+                        dedup_cache[dedup_key] = fresh_entry
+                        while len(dedup_cache) > 64:
+                            dedup_cache.pop(next(iter(dedup_cache)), None)
             if bool(args.get("anonymize", False)):
                 result = anonymize_summary(result)
             return summary_to_markdown(result)
