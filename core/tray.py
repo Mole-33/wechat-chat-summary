@@ -122,7 +122,7 @@ class WindowsTrayIcon:
         hwnd = self._hwnd
         if hwnd and sys.platform == "win32":
             try:
-                user32 = ctypes.windll.user32
+                user32 = ctypes.WinDLL("user32", use_last_error=True)
                 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
                 user32.PostMessageW.restype = wintypes.BOOL
                 user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0)
@@ -133,9 +133,9 @@ class WindowsTrayIcon:
 
     def _run_loop(self) -> None:
         try:
-            user32 = ctypes.windll.user32
-            shell32 = ctypes.windll.shell32
-            kernel32 = ctypes.windll.kernel32
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
             kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
             kernel32.GetModuleHandleW.restype = wintypes.HMODULE
@@ -143,6 +143,12 @@ class WindowsTrayIcon:
             user32.DefWindowProcW.restype = ctypes.c_ssize_t
             user32.RegisterClassW.argtypes = [ctypes.POINTER(_WNDCLASSW)]
             user32.RegisterClassW.restype = wintypes.ATOM
+            user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+            user32.UnregisterClassW.restype = wintypes.BOOL
+            user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+            user32.RegisterWindowMessageW.restype = wintypes.UINT
+            user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.PostMessageW.restype = wintypes.BOOL
             user32.CreateWindowExW.argtypes = [
                 wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
                 ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -183,6 +189,8 @@ class WindowsTrayIcon:
 
             hinst = kernel32.GetModuleHandleW(None)
             class_name = f"WeChatAISummaryTray_{threading.get_ident()}"
+            wm_taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
+            nid_holder = [None]
 
             def _show_menu(hwnd: int) -> None:
                 menu = user32.CreatePopupMenu()
@@ -198,10 +206,16 @@ class WindowsTrayIcon:
                     user32.GetCursorPos(ctypes.byref(pt))
                     user32.SetForegroundWindow(hwnd)
                     user32.TrackPopupMenu(menu, _TPM_LEFTALIGN | _TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None)
+                    # Required by Win32 docs so clicking outside reliably dismisses future popup menus.
+                    user32.PostMessageW(hwnd, 0, 0, 0)
                 finally:
                     user32.DestroyMenu(menu)
 
             def _wnd_proc(hwnd, msg, wparam, lparam):
+                if wm_taskbar_created and msg == wm_taskbar_created:
+                    if nid_holder[0] is not None and not self._stopped.is_set():
+                        shell32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(nid_holder[0]))
+                    return 0
                 if msg == _WM_TRAYICON:
                     event = lparam & 0xFFFF
                     if event == _WM_LBUTTONDBLCLK:
@@ -219,7 +233,8 @@ class WindowsTrayIcon:
                         threading.Thread(target=self._on_exit, daemon=True).start()
                     return 0
                 if msg == _WM_CLOSE:
-                    user32.DestroyWindow(hwnd)
+                    # Exit message loop first so finally: runs _NIM_DELETE while hwnd is still valid (no ghost icon).
+                    user32.PostQuitMessage(0)
                     return 0
                 if msg == _WM_DESTROY:
                     user32.PostQuitMessage(0)
@@ -231,15 +246,21 @@ class WindowsTrayIcon:
             wc.lpfnWndProc = wnd_proc
             wc.hInstance = hinst
             wc.lpszClassName = class_name
-            user32.RegisterClassW(ctypes.byref(wc))
+            registered = bool(user32.RegisterClassW(ctypes.byref(wc)))
 
             if self._stopped.is_set():
+                if registered:
+                    user32.UnregisterClassW(class_name, hinst)
                 return
             hwnd = user32.CreateWindowExW(0, class_name, class_name, 0, 0, 0, 0, 0, None, None, hinst, None)
             if not hwnd:
+                if registered:
+                    user32.UnregisterClassW(class_name, hinst)
                 return
             if self._stopped.is_set():
                 user32.DestroyWindow(hwnd)
+                if registered:
+                    user32.UnregisterClassW(class_name, hinst)
                 return
             self._hwnd = hwnd
 
@@ -252,6 +273,7 @@ class WindowsTrayIcon:
             nid.uCallbackMessage = _WM_TRAYICON
             nid.hIcon = icon_handle
             nid.szTip = self.tooltip
+            nid_holder[0] = nid
             shell32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(nid))
             try:
                 msg_struct = wintypes.MSG()
@@ -260,6 +282,7 @@ class WindowsTrayIcon:
                     user32.DispatchMessageW(ctypes.byref(msg_struct))
             finally:
                 shell32.Shell_NotifyIconW(_NIM_DELETE, ctypes.byref(nid))
+                nid_holder[0] = None
                 if owns_icon and icon_handle:
                     try:
                         user32.DestroyIcon(icon_handle)
@@ -269,6 +292,11 @@ class WindowsTrayIcon:
                     user32.DestroyWindow(hwnd)
                 except Exception:
                     pass
+                if registered:
+                    try:
+                        user32.UnregisterClassW(class_name, hinst)
+                    except Exception:
+                        pass
                 self._hwnd = None
         except Exception as exc:
             LOGGER.debug("系统托盘初始化失败（已忽略）：%s", exc)

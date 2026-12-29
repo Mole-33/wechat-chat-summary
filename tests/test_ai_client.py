@@ -608,6 +608,145 @@ class TestCompatibleAIClient(unittest.TestCase):
             self.assertTrue(store._secrets_load_failed)
             self.assertEqual(secrets_p.read_bytes(), original_cipher)
 
+    def test_v112_shared_ssl_context_keepalive_pool_and_parallel_shard_prewarm(self):
+        import threading
+        from core.ai_client import _HTTPSConnectionPool, _PooledHTTPSHandler, _get_shared_ssl_context
+        from listeners.wechat4_reader import EphemeralWeChatDB
+
+        # 1. Shared SSLContext is cached per-process (zero repeated Windows cert-store reloads).
+        ctx1 = _get_shared_ssl_context()
+        ctx2 = _get_shared_ssl_context()
+        self.assertIs(ctx1, ctx2)
+
+        # 2. Direct (non-proxied) clients share one process-wide Keep-Alive pool and reuse live idle sockets.
+        client = CompatibleAIClient({"base_url": "https://api.deepseek.com/v1", "api_key": "sk-test"})
+        client2 = CompatibleAIClient({"base_url": "https://api.deepseek.com/v1", "api_key": "sk-test"})
+        self.assertIs(client._https_pool, client2._https_pool)
+        self.assertTrue(any(isinstance(h, _PooledHTTPSHandler) for h in client.opener.handlers))
+
+        class FakeSock:
+            def __init__(self):
+                self.timeout = None
+
+            def settimeout(self, t):
+                self.timeout = t
+
+        class FakeConn:
+            def __init__(self):
+                self.sock = FakeSock()
+                self.timeout = None
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+                self.sock = None
+
+        pool = _HTTPSConnectionPool(max_per_host=2, idle_ttl=30.0)
+        c1 = FakeConn()
+        pool.checkin("api.deepseek.com", c1)
+        got = pool.checkout("api.deepseek.com", 15.0)
+        self.assertIs(got, c1)
+        self.assertEqual(pool.reused_count, 1)
+        self.assertEqual(c1.sock.timeout, 15.0)
+        pool.checkin("api.deepseek.com", c1)
+        pool.close_all()
+        self.assertTrue(c1.closed)
+
+        from core.ai_client import close_shared_https_pool
+
+        close_shared_https_pool()
+
+        # 3. EphemeralWeChatDB._prewarm_shards_parallel decrypts uncached shards concurrently.
+        with tempfile.TemporaryDirectory() as tmp:
+            db = EphemeralWeChatDB.__new__(EphemeralWeChatDB)
+            db.workdir = tmp
+            db._keys = {"msg/message_0.db": b"k0", "msg/message_1.db": b"k1", "msg/message_2.db": b"k2"}
+            opened_threads = []
+            opened_rels = []
+            lock = threading.Lock()
+
+            class DummyConn:
+                def close(self):
+                    pass
+
+            def fake_open(rel):
+                with lock:
+                    opened_rels.append(rel)
+                    opened_threads.append(threading.get_ident())
+                return DummyConn()
+
+            db._open = fake_open
+            db._prewarm_shards_parallel(["msg/message_0.db", "msg/message_1.db", "msg/message_2.db"])
+            self.assertEqual(set(opened_rels), {"msg/message_0.db", "msg/message_1.db", "msg/message_2.db"})
+
+    def test_v112_wave13_gzip_error_body_restores_http400_fallback_and_feishu_headings(self):
+        import gzip
+        import io
+        import urllib.error
+        import zlib
+        from email.message import Message
+        from core.ai_client import _decompress_http_body
+        from core.webhook import build_webhook_request
+
+        # 1. _decompress_http_body handles both gzip and deflate cleanly.
+        payload_bytes = json.dumps({"error": {"message": "response_format json_object unsupported"}}).encode("utf-8")
+        gz_bytes = gzip.compress(payload_bytes)
+        df_bytes = zlib.compress(payload_bytes)
+        self.assertEqual(_decompress_http_body(gz_bytes, {"Content-Encoding": "gzip"}, 65536), payload_bytes)
+        self.assertEqual(_decompress_http_body(df_bytes, {"Content-Encoding": "deflate"}, 65536), payload_bytes)
+
+        # 2. Gzipped HTTP 400 error body is decoded so chat() strips response_format and succeeds!
+        client = CompatibleAIClient({
+            "kind": "custom", "base_url": "https://api.example.com/v1",
+            "api_key": "sk-test", "model": "demo-model",
+        })
+        seen_bodies = []
+
+        class FakeOK:
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def read(self, *_a):
+                return json.dumps({
+                    "choices": [{"message": {"content": '{"core_summary":"ok"}'}, "finish_reason": "stop"}],
+                    "usage": {"total_tokens": 10},
+                }).encode("utf-8")
+
+        def fake_open(req, timeout=None):
+            body = json.loads(req.data.decode("utf-8"))
+            seen_bodies.append(body)
+            if len(seen_bodies) == 1:
+                hdrs = Message()
+                hdrs["Content-Encoding"] = "gzip"
+                raise urllib.error.HTTPError(
+                    req.full_url, 400, "Bad Request", hdrs, io.BytesIO(gz_bytes),
+                )
+            return FakeOK()
+
+        with patch.object(client.opener, "open", side_effect=fake_open):
+            out = client.chat("sys", "user", json_mode=True)
+        self.assertEqual(len(seen_bodies), 2)
+        self.assertIn("response_format", seen_bodies[0])
+        self.assertNotIn("response_format", seen_bodies[1])
+        self.assertIn("ok", out["content"])
+
+        # 3. Feishu card converts ATX headings & blockquotes so raw '## ' isn't shown literally.
+        _url, feishu_payload = build_webhook_request(
+            "feishu",
+            "https://open.feishu.cn/open-apis/bot/v2/hook/abc1234567890",
+            "日报",
+            "## 核心摘要\n> 重点提示\n- 完成发布",
+        )
+        card_md = feishu_payload["card"]["elements"][0]["content"]
+        self.assertNotIn("## 核心摘要", card_md)
+        self.assertIn("**核心摘要**", card_md)
+        self.assertIn("｜ 重点提示", card_md)
+
 
 if __name__ == "__main__":
     unittest.main()

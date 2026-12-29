@@ -1523,7 +1523,7 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertIn("今晚发版；先跑全量回归；再更新发版说明", body)
         self.assertNotIn("\u200b", body)
         self.assertNotIn("？？？", body)
-        self.assertIn("[10:02:00] 张三: 超过45秒的新话题", body)
+        self.assertIn("[10:02] 张三: 超过45秒的新话题", body)
 
         # 2. URL tracking params stripped for LLM prompt, while full URL is still harvested deterministically.
         tracked_url = "https://mp.weixin.qq.com/s/abc123?utm_source=wechat&chksm=99887766&mpshare=1&id=42"
@@ -1865,6 +1865,298 @@ class TestStatsAndPrivacy(unittest.TestCase):
             )
         self.assertEqual(res["template_id"], "concise")
         self.assertEqual(captured_bodies[0].get("max_tokens"), 900)
+
+    def test_v112_same_minute_timestamp_omission_wall_of_text_trim_and_token_savings_telemetry(self):
+        import json
+        from core.summarizer import summarize_messages
+
+        # 1. Minute-level [HH:MM] format omits repeated [HH:MM] within the same minute across speakers
+        #    and restores [HH:MM] when minute changes or new chunk starts.
+        same_min_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 5, 1), "研发群", "张三", "准备发版", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 5, 19), "研发群", "李四", "测试已通过", sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 10, 5, 42), "研发群", "王五", "监控看板正常", sender_id="u3"),
+            ChatMessage(datetime(2026, 9, 17, 10, 6, 3), "研发群", "张三", "开始灰度", sender_id="u1"),
+        ]
+        chunks = chunk_messages(same_min_msgs, limit=4000)
+        self.assertEqual(len(chunks), 1)
+        lines = chunks[0].splitlines()
+        self.assertIn("[10:05] 张三: 准备发版", lines)
+        self.assertIn("李四: 测试已通过", lines)
+        self.assertIn("王五: 监控看板正常", lines)
+        self.assertNotIn("[10:05] 李四:", chunks[0])
+        self.assertIn("[10:06] 张三: 开始灰度", lines)
+
+        # 2. Single pasted wall-of-text >2,400 chars is head+tail trimmed cleanly before LLM calls.
+        wall = "开头关键结论。" + ("正文段落描述细节与背景信息" * 500) + "结尾行动项确认。"
+        wall_chunks = chunk_messages(
+            [ChatMessage(datetime(2026, 9, 17, 10, 7, 0), "研发群", "张三", wall, sender_id="u1")],
+            limit=4000,
+        )
+        self.assertEqual(len(wall_chunks), 1)
+        self.assertIn("开头关键结论。", wall_chunks[0])
+        self.assertIn("结尾行动项确认。", wall_chunks[0])
+        self.assertIn("略去中间", wall_chunks[0])
+        self.assertLess(len(wall_chunks[0]), len(wall) // 2)
+
+        # 3. summarize_messages reports token_savings telemetry accurately.
+        class StubClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat"}
+
+            def chat(self, _s, _u, **_kw):
+                return {
+                    "content": json.dumps({"core_summary": "完成灰度发版"}, ensure_ascii=False),
+                    "usage": {"total_tokens": 50},
+                }
+
+        res = summarize_messages(
+            StubClient(), "研发群", datetime(2026, 9, 17, 10, 0), datetime(2026, 9, 17, 11, 0),
+            same_min_msgs + [ChatMessage(datetime(2026, 9, 17, 10, 7, 0), "研发群", "张三", wall * 2, sender_id="u1")],
+        )
+        ts = res.get("token_savings") or {}
+        self.assertGreater(ts.get("raw_tokens", 0), ts.get("compressed_tokens", 0))
+        self.assertGreater(ts.get("saved_tokens", 0), 0)
+        self.assertGreater(ts.get("saved_pct", 0.0), 10.0)
+
+    def test_v112_long_nickname_alias_compression_and_lossless_expansion(self):
+        import json
+        from core.summarizer import _build_speaker_alias_map, summarize_messages
+
+        long_nick = "【华东大区-高级架构顾问】王小明（24h在线）"
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, i, 0), "业务群", long_nick, f"第 {i} 轮方案确认进度", sender_id="u1")
+            for i in range(1, 7)
+        ] + [
+            ChatMessage(datetime(2026, 9, 17, 10, 9, 0), "业务群", "张三", "收到，配合执行", sender_id="u2"),
+        ]
+        fwd, rev = _build_speaker_alias_map(msgs)
+        self.assertIn(long_nick, fwd)
+        self.assertNotIn("张三", fwd)
+        code = fwd[long_nick]
+        self.assertEqual(rev[code], long_nick)
+
+        captured_prompt = {}
+
+        class AliasEchoClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat"}
+
+            def chat(self, _sys, user, **_kw):
+                captured_prompt["user"] = user
+                return {
+                    "content": json.dumps({
+                        "core_summary": f"{code} 主导完成了六轮方案确认。",
+                        "topics": [{
+                            "title": "方案确认",
+                            "summary": f"{code} 同步六轮进展",
+                            "evidence": [{"sender": code, "time": "10:01", "quote": "第 1 轮方案确认进度"}],
+                        }],
+                        "decisions": [],
+                        "action_items": [{"task": "落地发布", "owner": code.strip("〔〕"), "deadline": "周五", "evidence": []}],
+                        "active_members": [{"name": code, "contribution": "推动方案"}],
+                    }, ensure_ascii=False),
+                    "usage": {"total_tokens": 45},
+                }
+
+        res = summarize_messages(
+            AliasEchoClient(), "业务群", datetime(2026, 9, 17, 10, 0), datetime(2026, 9, 17, 11, 0), msgs,
+        )
+        # Long nickname appears ONLY once in the chunk legend, replaced by 〔M1〕 in all 6 message lines!
+        self.assertEqual(captured_prompt["user"].count(long_nick), 1)
+        self.assertIn(f"成员简称：{code}={long_nick}", captured_prompt["user"])
+        # Final summary restores full original nickname everywhere with ZERO leaked short codes!
+        blob = json.dumps(res, ensure_ascii=False)
+        self.assertNotIn(code, blob)
+        self.assertIn(long_nick, res["core_summary"])
+        self.assertEqual(res["topics"][0]["evidence"][0]["sender"], long_nick)
+        self.assertEqual(res["action_items"][0]["owner"], long_nick)
+        self.assertEqual(res["active_members"][0]["name"], long_nick)
+
+    def test_v112_fast_utf8_token_estimator_redaction_prefilters_and_keyword_fast_path(self):
+        from core.summarizer import filter_messages_by_keyword, filter_noise_messages, redact_sensitive_text
+
+        # 1. Zero-regex UTF-8 estimate_tokens matches ASCII, CJK, and mixed text accurately.
+        self.assertEqual(estimate_tokens(""), 1)
+        self.assertEqual(estimate_tokens("hello world"), 2)
+        self.assertEqual(estimate_tokens("今天发布新版本"), 8)
+        self.assertEqual(estimate_tokens("中文 test"), 3)
+
+        # 2. Fast-path redact_sensitive_text preserves clean Chinese text and still scrubs every secret/PII class.
+        self.assertEqual(redact_sensitive_text("纯中文讨论没有任何敏感信息"), "纯中文讨论没有任何敏感信息")
+        mixed_pii = "联系 13812345678 / test@example.com / sk-proj-1234567890abcdef"
+        red = redact_sensitive_text(mixed_pii)
+        self.assertNotIn("13812345678", red)
+        self.assertNotIn("test@example.com", red)
+        self.assertNotIn("sk-proj-1234567890abcdef", red)
+
+        # 3. Single-term CJK & ASCII keyword fast paths and cached-sender noise filter match exact semantics.
+        sample = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "打卡机器人", "今日打卡通知", sender_id="b1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 1), "研发群", "张三", "今晚发版 DeepSeek 接入", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 2), "研发群", "李四", "普通闲聊", sender_id="u2"),
+        ]
+        self.assertEqual(len(filter_messages_by_keyword(sample, "发版")), 1)
+        self.assertEqual(len(filter_messages_by_keyword(sample, "deepseek")), 1)
+        self.assertEqual(len(filter_noise_messages(sample, ignored_senders=["机器人"])), 2)
+
+        # 4. Multi-group HTML digest renders TOC + print rules + token_savings/cached_tokens,
+        #    and parse_pasted_chat_text supports timestamp-first WeChat/QQ exports.
+        from core.summarizer import parse_pasted_chat_text, summaries_to_html, summary_to_markdown
+
+        s1 = {
+            "group_name": "研发群",
+            "start": "2026-09-17 09:00:00",
+            "end": "2026-09-17 18:00:00",
+            "message_count": 30,
+            "core_summary": "完成压测",
+            "usage": {"total_tokens": 500, "prompt_tokens": 400, "completion_tokens": 100, "cached_tokens": 260},
+            "token_savings": {"raw_tokens": 1000, "compressed_tokens": 600, "saved_tokens": 400, "saved_pct": 40.0},
+        }
+        s2 = {
+            "group_name": "运营群",
+            "start": "2026-09-17 09:00:00",
+            "end": "2026-09-17 18:00:00",
+            "message_count": 20,
+            "core_summary": "确认公告",
+        }
+        md_s1 = summary_to_markdown(s1)
+        self.assertIn("缓存命中 260", md_s1)
+        self.assertIn("40.0%", md_s1)
+        html_bundle = summaries_to_html([s1, s2])
+        self.assertIn("href=\"#grp-0\"", html_bundle)
+        self.assertIn("href=\"#grp-1\"", html_bundle)
+        self.assertIn("研发群", html_bundle)
+        self.assertIn("运营群", html_bundle)
+        self.assertIn("@media print", html_bundle)
+
+        pasted_tf = (
+            "2026-09-17 10:00:00 张三\n"
+            "周四晚八点灰度发布\n"
+            "2026/09/17 10:02:15 李四: 收到，负责监控\n"
+        )
+        parsed_tf = parse_pasted_chat_text(pasted_tf)
+        self.assertEqual(len(parsed_tf), 2)
+        self.assertEqual(parsed_tf[0].sender_nickname, "张三")
+        self.assertEqual(parsed_tf[0].content, "周四晚八点灰度发布")
+        self.assertEqual(parsed_tf[1].sender_nickname, "李四")
+        self.assertEqual(parsed_tf[1].content, "收到，负责监控")
+
+        # 5. Atomic single-transaction replace_daily_summary(hot_words=...) persists stats + topics together.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StorageManager(Path(tmp) / "atomic_stats.db")
+            day_msgs = [
+                ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", "发版压测完成", sender_id="u1"),
+            ]
+            day_summary = self.engine.compute_daily_summary(day_msgs, "研发群", "2026-09-17")
+            store.replace_daily_summary(
+                "g1@chatroom",
+                day_summary,
+                hot_words=[{"word": "压测", "count": 4}, {"word": "发版", "count": 2}],
+            )
+            loaded = store.get_daily_summary("g1@chatroom", "2026-09-17")
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded.total_messages, 1)
+            topics = store.search_topic_history("压测", group_id="g1@chatroom")
+            self.assertEqual(len(topics), 1)
+            self.assertEqual(topics[0]["hit_count"], 4)
+
+    def test_v112_wave12_url_host_compaction_cjk_alias_rich_regex_and_combine_links(self):
+        import json
+        from core.summarizer import (
+            _build_speaker_alias_map,
+            _extract_query_terms,
+            _strip_url_tracking_for_llm,
+            chunk_messages,
+            combine_group_summaries,
+            extract_shared_resources,
+            format_message_compact,
+        )
+
+        # 1. Link cards compact to host / github owner/repo; WeChat mp tracking params stripped.
+        self.assertEqual(
+            _strip_url_tracking_for_llm("[链接] 架构演进 (https://mp.weixin.qq.com/s/abc?__biz=MzA&mid=1&idx=1&sn=deadbeef)"),
+            "[链接] 架构演进 (mp.weixin.qq.com)",
+        )
+        self.assertEqual(
+            _strip_url_tracking_for_llm("[链接] 微信总结助手 (https://github.com/Mole-33/wechat-chat-summary/releases/tag/v1.11)"),
+            "[链接] 微信总结助手 (github.com/Mole-33/wechat-chat-summary)",
+        )
+        raw_mp = _strip_url_tracking_for_llm("看下 https://mp.weixin.qq.com/s?__biz=MzA&mid=9&idx=1&sn=abc&keep=1")
+        self.assertIn("keep=1", raw_mp)
+        self.assertNotIn("__biz", raw_mp)
+        self.assertNotIn("mid=9", raw_mp)
+
+        # 2. Rich message regexes match [小程序·腾讯文档] & [聊天记录], and [图片 md5=...] collapses & strips md5.
+        rich_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", "[小程序·腾讯文档] 周报收集表", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 1), "研发群", "李四", "[聊天记录] 发版评审纪要：周四上线", sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 10, 2), "研发群", "王五", "[图片 md5=0123456789abcdef0123456789abcdef]", sender_id="u3"),
+            ChatMessage(datetime(2026, 9, 17, 10, 2, 5), "研发群", "王五", "[图片 md5=fedcba9876543210fedcba9876543210]", sender_id="u3"),
+        ]
+        res = extract_shared_resources(rich_msgs, resource_type="all")
+        types_found = {r["type"] for r in res["resources"]}
+        self.assertIn("miniprogram", types_found)
+        self.assertIn("forward", types_found)
+        img_line = format_message_compact(rich_msgs[2])
+        self.assertNotIn("0123456789abcdef", img_line)
+        self.assertIn("[图片]", img_line)
+
+        # 3. CJK 5-9 char title nickname aliasing + single-hit chunk legend omission.
+        cjk_nick = "产品经理-王小明"
+        cjk_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, i, 0), "研发群", cjk_nick, f"同步第 {i} 项核心排期", sender_id="u9")
+            for i in range(1, 7)
+        ]
+        fwd, _rev = _build_speaker_alias_map(cjk_msgs)
+        self.assertIn(cjk_nick, fwd)
+        # Single-hit chunk restores raw nickname inline without emitting legend bloat.
+        single_hit_chunks = chunk_messages(cjk_msgs[:1], limit=4000, speaker_aliases=fwd)
+        self.assertEqual(len(single_hit_chunks), 1)
+        self.assertNotIn("成员简称：", single_hit_chunks[0])
+        self.assertIn(cjk_nick, single_hit_chunks[0])
+
+        # 4. Q&A query terms drop Chinese stopwords while keeping domain terms.
+        q_terms = _extract_query_terms("群里今天讨论了什么灰度发布方案？")
+        self.assertNotIn("群里", q_terms)
+        self.assertNotIn("今天", q_terms)
+        self.assertNotIn("什么", q_terms)
+        self.assertTrue(any("灰度" in t or "发布" in t for t in q_terms))
+
+        # 5. combine_group_summaries omits links_files from LLM prompt and deterministically merges them tagged.
+        captured_user = {}
+
+        class CombineInspectClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat"}
+
+            def chat(self, _sys, user, **_kw):
+                captured_user["prompt"] = user
+                return {
+                    "content": json.dumps({
+                        "core_summary": "跨群总览完成",
+                        "topics": [],
+                        "decisions": [],
+                        "action_items": [],
+                        "highlights": [],
+                        "links_files": [],
+                    }, ensure_ascii=False),
+                    "usage": {"total_tokens": 30},
+                }
+
+        combined = combine_group_summaries(CombineInspectClient(), [
+            {
+                "group_name": "研发群", "start": "2026-09-17 09:00", "end": "2026-09-17 18:00",
+                "message_count": 10, "core_summary": "压测完成",
+                "links_files": [{"type": "链接", "value": "https://example.com/spec-v1", "sender": "张三", "time": "10:00"}],
+            },
+            {
+                "group_name": "运营群", "start": "2026-09-17 09:00", "end": "2026-09-17 18:00",
+                "message_count": 8, "core_summary": "公告就绪",
+                "links_files": [{"type": "文件", "value": "活动排期.xlsx", "sender": "李四", "time": "11:00"}],
+            },
+        ])
+        self.assertNotIn("https://example.com/spec-v1", captured_user["prompt"])
+        self.assertEqual(len(combined["links_files"]), 2)
+        self.assertIn("【研发群】", combined["links_files"][0]["sender"])
+        self.assertIn("【运营群】", combined["links_files"][1]["sender"])
 
 
 if __name__ == "__main__":

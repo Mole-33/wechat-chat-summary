@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -20,8 +21,13 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from config import APP_VERSION, DATA_DIR, GITHUB_REPOSITORY
 
 try:
-    from core.ai_client import _build_proxy_url
+    from core.ai_client import _build_proxy_url, _get_shared_ssl_context
 except ImportError:  # pragma: no cover - fallback if ai_client is older
+    import ssl
+
+    def _get_shared_ssl_context():
+        return ssl.create_default_context()
+
     def _build_proxy_url(proxy_url: str, username: str = "", password: str = "") -> str:
         raw = str(proxy_url or "").strip()
         if not raw:
@@ -131,6 +137,7 @@ class UpdateManager:
         if proxy_url:
             authed = _build_proxy_url(proxy_url, proxy_username, proxy_password)
             handlers.append(urllib.request.ProxyHandler({"http": authed, "https": authed}))
+        handlers.append(urllib.request.HTTPSHandler(context=_get_shared_ssl_context()))
         return urllib.request.build_opener(*handlers)
 
     def _open_url(self, request: urllib.request.Request, *, timeout: int):
@@ -276,6 +283,9 @@ class UpdateManager:
                 raise RuntimeError("更新包哈希校验失败，文件已删除")
             os.replace(part_path, target)
             return target
+        except (http.client.IncompleteRead, socket.timeout, TimeoutError, ConnectionResetError, OSError) as exc:
+            part_path.unlink(missing_ok=True)
+            raise RuntimeError(f"更新包下载中断，请检查网络或代理后重试：{exc}") from None
         except Exception:
             part_path.unlink(missing_ok=True)
             raise

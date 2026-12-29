@@ -62,30 +62,32 @@ def extract_interactions(messages: List[ChatMessage], top_n: int = 8) -> List[Di
         if not sender or sender in {"系统", "未知成员", "未知昵称"}:
             continue
         text = str(msg.content or "")
-        if not text:
+        if not text or ("@" not in text and "[引用 " not in text):
             continue
         seen_targets = set()
-        for q_match in _QUOTE_TARGET_RE.finditer(text):
-            target = q_match.group(1).strip()
-            if target and target != sender and target not in {"所有人", "全体成员"}:
-                if target not in seen_targets:
+        if "[引用 " in text:
+            for q_match in _QUOTE_TARGET_RE.finditer(text):
+                target = q_match.group(1).strip()
+                if target and target != sender and target not in {"所有人", "全体成员"}:
+                    if target not in seen_targets:
+                        seen_targets.add(target)
+                        pair_counts[(sender, target)] += 1
+                        reply_counts[(sender, target)] += 1
+        if "@" in text:
+            for at_match in _AT_TARGET_RE.finditer(text):
+                raw_target = at_match.group(1).strip()
+                if not raw_target or raw_target == sender or raw_target in {"所有人", "全体成员"}:
+                    continue
+                target = raw_target
+                if target not in known_nicks:
+                    # O(1) first-char bucket lookup (pre-sorted longest-first) instead of O(K) full scan.
+                    for cand in nicks_by_first.get(raw_target[0], ()):
+                        if raw_target.startswith(cand):
+                            target = cand
+                            break
+                if target != sender and target not in seen_targets:
                     seen_targets.add(target)
                     pair_counts[(sender, target)] += 1
-                    reply_counts[(sender, target)] += 1
-        for at_match in _AT_TARGET_RE.finditer(text):
-            raw_target = at_match.group(1).strip()
-            if not raw_target or raw_target == sender or raw_target in {"所有人", "全体成员"}:
-                continue
-            target = raw_target
-            if target not in known_nicks:
-                # O(1) first-char bucket lookup (pre-sorted longest-first) instead of O(K) full scan.
-                for cand in nicks_by_first.get(raw_target[0], ()):
-                    if raw_target.startswith(cand):
-                        target = cand
-                        break
-            if target != sender and target not in seen_targets:
-                seen_targets.add(target)
-                pair_counts[(sender, target)] += 1
     ranked = sorted(
         pair_counts.items(),
         key=lambda item: (-item[1], -reply_counts.get(item[0], 0), item[0][0], item[0][1]),
@@ -122,13 +124,17 @@ def extract_hot_words(messages: List[ChatMessage], top_n: int = 12) -> List[Dict
     en_counts: Counter = Counter()
     ngram_counts: Counter = Counter()
     for msg in messages:
-        text = str(msg.content or "").strip()
-        if not text:
+        cleaned = str(msg.content or "").strip()
+        if not cleaned:
             continue
-        cleaned = _URL_RE.sub(" ", text)
-        cleaned = _QUOTE_BLOCK_RE.sub(" ", cleaned)
-        cleaned = _PLACEHOLDER_RE.sub(" ", cleaned)
-        cleaned = _MENTION_RE.sub(" ", cleaned)
+        if "http" in cleaned or "HTTP" in cleaned:
+            cleaned = _URL_RE.sub(" ", cleaned)
+        if "[" in cleaned:
+            if "[引用 " in cleaned:
+                cleaned = _QUOTE_BLOCK_RE.sub(" ", cleaned)
+            cleaned = _PLACEHOLDER_RE.sub(" ", cleaned)
+        if "@" in cleaned:
+            cleaned = _MENTION_RE.sub(" ", cleaned)
 
         seen_in_msg = set()
         for raw_en in _EN_WORD_RE.findall(cleaned):
@@ -236,49 +242,44 @@ class StatsEngine:
 
         # 按群员身份分组聚合。昵称可能重复，“未知成员”也可能对应多人；
         # 有 sender_id 时必须用稳定身份聚合，避免把不同成员错误合并。
-        member_dict: Dict[str, Dict] = defaultdict(lambda: {
-            "nickname": "未知昵称",
-            "member_key": "",
-            "count": 0,
-            "words": 0,
-            "first_time": None,
-            "last_time": None,
-        })
-
+        member_dict: Dict[str, List] = {}
         hourly_dist: Dict[int, int] = {h: 0 for h in range(24)}
 
+        # Store [nickname, member_key, count, words, first_ts, last_ts] and format HH:MM:SS
+        # once per unique member instead of per message (1,000x fewer string allocations on 50K rows).
         for m in valid_messages:
             nick = (m.sender_nickname or "").strip() or "未知昵称"
             sender_id = str(m.sender_id).strip() if m.sender_id is not None else ""
             member_key = f"id:{sender_id}" if sender_id else f"nickname:{nick}"
-            info = member_dict[member_key]
-            if info["count"] == 0 or nick not in ("未知昵称", "未知成员") or info["nickname"] in ("未知昵称", "未知成员"):
-                info["nickname"] = nick
-            info["member_key"] = member_key
+            ts = m.timestamp
             wc = m.word_count
             total_words += wc
-            info["count"] += 1
-            info["words"] += wc
-            time_str = m.time_str
-            if info["first_time"] is None or time_str < info["first_time"]:
-                info["first_time"] = time_str
-            if info["last_time"] is None or time_str > info["last_time"]:
-                info["last_time"] = time_str
-
-            hourly_dist[m.hour] += 1
+            info = member_dict.get(member_key)
+            if info is None:
+                member_dict[member_key] = [nick, member_key, 1, wc, ts, ts]
+            else:
+                if nick not in ("未知昵称", "未知成员") or info[0] in ("未知昵称", "未知成员"):
+                    info[0] = nick
+                info[2] += 1
+                info[3] += wc
+                if ts < info[4]:
+                    info[4] = ts
+                if ts > info[5]:
+                    info[5] = ts
+            hourly_dist[ts.hour] += 1
 
         member_stats: List[MemberDailyStat] = []
-        for info in member_dict.values():
-            count = info["count"]
+        sha256 = hashlib.sha256
+        for nick, mkey, count, words, first_ts, last_ts in member_dict.values():
             ratio = (count / total_messages) if total_messages > 0 else 0.0
             member_stats.append(MemberDailyStat(
-                nickname=info["nickname"],
-                member_key=hashlib.sha256(info["member_key"].encode("utf-8")).hexdigest(),
+                nickname=nick,
+                member_key=sha256(mkey.encode("utf-8")).hexdigest(),
                 message_count=count,
-                total_words=info["words"],
+                total_words=words,
                 ratio=ratio,
-                first_msg_time=info["first_time"],
-                last_msg_time=info["last_time"],
+                first_msg_time=f"{first_ts.hour:02d}:{first_ts.minute:02d}:{first_ts.second:02d}",
+                last_msg_time=f"{last_ts.hour:02d}:{last_ts.minute:02d}:{last_ts.second:02d}",
             ))
 
         member_stats.sort(

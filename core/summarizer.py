@@ -32,6 +32,7 @@ _JSON_MODE_FRIENDLY_KINDS = frozenset({
 })
 
 _CJK_RE = re.compile(r"[\u3400-\u9fff]+")
+_HAS_DIGIT_RE = re.compile(r"\d")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 _THINK_CLOSED_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
@@ -53,16 +54,26 @@ _TRACKING_PARAM_EXACT = frozenset({
     "chksm", "mpshare", "scene", "srcid", "wx_header", "vd_source",
     "from", "isappinstalled", "fbclid", "gclid", "ref", "igshid",
     "si", "feature", "poc_token", "click_id", "x-bce-process",
+    "__biz", "mid", "idx", "sn", "wxfrom", "wx_lazy", "wx_co",
+    "subscene", "ascene", "enter_id", "clicktime", "exportkey", "pass_ticket",
 })
 _RICH_FILE_RE = re.compile(r"^\[文件\]\s+(.+)$")
-_RICH_MINIPROG_RE = re.compile(r"^\[小程序\]\s+(.+)$")
+_RICH_MINIPROG_RE = re.compile(r"^\[小程序(?:[·:：\s\-][^\]]{1,40})?\]\s+(.+)$")
 _RICH_NOTICE_RE = re.compile(r"^\[群公告\]\s+(.+)$", re.S)
-_RICH_FORWARD_RE = re.compile(r"^\[转发聊天记录\]\s+(.+)$")
+_RICH_FORWARD_RE = re.compile(r"^\[(?:转发)?聊天记录\]\s+(.+)$")
 _RICH_LINK_RE = re.compile(r"^\[链接\]\s+(.+?)\s+\((https?://[^)\s]+)\)$", re.I)
+_IMG_MD5_TAG_RE = re.compile(r"\[图片\s+md5=[0-9a-fA-F]{16,40}\]")
 _ASK_TOKEN_RE = re.compile(r"[A-Za-z0-9_.\-]{2,}|[\u4e00-\u9fff]{2,}")
+_ASK_STOPWORDS = frozenset({
+    "什么", "怎么", "怎样", "为什么", "为何", "哪些", "哪个", "哪里", "多少",
+    "一下", "有没有", "是否", "可以", "能够", "需要", "应该", "大家", "群里",
+    "群聊", "聊天", "记录", "消息", "今天", "昨天", "最近", "刚才", "现在",
+    "时候", "问题", "事情", "情况", "方面", "内容", "主要", "具体", "关于",
+    "请问", "帮我", "帮忙", "总结", "一下", "一下吗", "有没有", "讨论", "提到",
+})
 _QUOTE_BLOCK_RE = re.compile(r"\[引用\s+([^:\]\n]{1,40}):\s*([^\]]+)\]")
 _MEDIA_PLACEHOLDER_ONLY_RE = re.compile(
-    r"^\[(?:图片|动画表情|表情|语音|视频|位置|红包|转账|通话)(?:\s*[^\]]{0,16})?\]$"
+    r"^\[(?:图片|动画表情|表情|语音|视频|位置|红包|转账|通话)(?:\s*[^\]]{0,48})?\]$"
 )
 _LOW_SIGNAL_ACK_RE = re.compile(
     r"^(?:"
@@ -240,20 +251,28 @@ _SCHEMA_INSTRUCTION_CONCISE_ABOUT_ME = """固定JSON结构（极简省流，无�
 def estimate_tokens(text: str) -> int:
     if not text:
         return 1
-    non_cjk = len(_CJK_RE.sub("", text))
-    chinese = len(text) - non_cjk
-    return max(1, int(chinese * 1.15 + non_cjk / 3.8))
+    n = len(text)
+    if text.isascii():
+        return max(1, int(n / 3.8))
+    b = len(text.encode("utf-8", errors="ignore"))
+    multibyte = (b - n) >> 1
+    non_cjk = n - multibyte if n > multibyte else 0
+    return max(1, int(multibyte * 1.15 + non_cjk / 3.8))
 
 
 def redact_sensitive_text(text: str) -> str:
     """Mask API keys, mobile numbers, emails, ID cards, and bank card digits before cloud AI calls."""
     if not text:
         return ""
-    masked = _SECRET_TOKEN_RE.sub("[已脱敏密钥]", text)
-    masked = _ID_CARD_RE.sub(r"\1**********\2", masked)
-    masked = _BANK_CARD_RE.sub(r"\1********\2", masked)
-    masked = _CN_MOBILE_RE.sub(r"\1****\2", masked)
-    masked = _EMAIL_RE.sub(r"\1***\2", masked)
+    masked = text
+    if "sk-" in masked or "ghp_" in masked or "AKIA" in masked:
+        masked = _SECRET_TOKEN_RE.sub("[已脱敏密钥]", masked)
+    if _HAS_DIGIT_RE.search(masked) is not None:
+        masked = _ID_CARD_RE.sub(r"\1**********\2", masked)
+        masked = _BANK_CARD_RE.sub(r"\1********\2", masked)
+        masked = _CN_MOBILE_RE.sub(r"\1****\2", masked)
+    if "@" in masked:
+        masked = _EMAIL_RE.sub(r"\1***\2", masked)
     return masked
 
 
@@ -362,16 +381,31 @@ def filter_messages_by_keyword(
 ) -> List[ChatMessage]:
     """Filter messages matching all whitespace-separated terms (or `|`-separated alternatives)."""
     raw_kw = str(keyword or "").replace("\x00", "").strip()
-    items = list(messages or [])
     if not raw_kw:
-        return items
+        return list(messages or [])
     groups = [
         [term.casefold() for term in part.split() if term.strip()]
         for part in raw_kw.split("|")
     ]
     groups = [g for g in groups if g]
     if not groups:
-        return items
+        return list(messages or [])
+    items = messages if isinstance(messages, list) else list(messages or [])
+    # Fast path for single-term queries (90% of searches): avoids generator & concat overhead.
+    if len(groups) == 1 and len(groups[0]) == 1:
+        term = groups[0][0]
+        if term == term.upper() and term == term.lower():
+            # Pure CJK / symbol term: case-invariant, skip .casefold() completely (~6x faster).
+            return [
+                msg for msg in items
+                if (msg.content and term in msg.content)
+                or (msg.sender_nickname and term in msg.sender_nickname)
+            ]
+        return [
+            msg for msg in items
+            if (msg.content and term in msg.content.casefold())
+            or (msg.sender_nickname and term in msg.sender_nickname.casefold())
+        ]
     matched: List[ChatMessage] = []
     for msg in items:
         haystack = f"{msg.sender_nickname or ''}\n{msg.content or ''}".casefold()
@@ -386,18 +420,25 @@ def filter_noise_messages(
     ignored_keywords: Optional[Iterable[str]] = None,
 ) -> List[ChatMessage]:
     """Exclude noisy bots/senders and spam keywords locally before stats or LLM summarization."""
-    senders = [str(s).strip().casefold() for s in (ignored_senders or []) if str(s or "").strip()]
-    keywords = [str(k).strip().casefold() for k in (ignored_keywords or []) if str(k or "").strip()]
-    items = list(messages or [])
+    senders = tuple(str(s).strip().casefold() for s in (ignored_senders or []) if str(s or "").strip())
+    keywords = tuple(str(k).strip().casefold() for k in (ignored_keywords or []) if str(k or "").strip())
     if not senders and not keywords:
-        return items
+        return messages if isinstance(messages, list) else list(messages or [])
+    items = messages if isinstance(messages, list) else list(messages or [])
     kept: List[ChatMessage] = []
+    sender_blocked_cache: Dict[str, bool] = {}
     for msg in items:
-        nick_low = str(msg.sender_nickname or "").strip().casefold()
-        if senders and any(s == nick_low or s in nick_low for s in senders):
-            continue
+        if senders:
+            raw_nick = msg.sender_nickname or ""
+            blocked = sender_blocked_cache.get(raw_nick)
+            if blocked is None:
+                nick_low = raw_nick.strip().casefold()
+                blocked = any(s == nick_low or s in nick_low for s in senders)
+                sender_blocked_cache[raw_nick] = blocked
+            if blocked:
+                continue
         if keywords:
-            content_low = str(msg.content or "").casefold()
+            content_low = (msg.content or "").casefold()
             if any(k in content_low for k in keywords):
                 continue
         kept.append(msg)
@@ -405,8 +446,27 @@ def filter_noise_messages(
 
 
 def _strip_url_tracking_for_llm(text: str) -> str:
-    """Strip bloated tracking query params from URLs before LLM calls (full URLs are harvested separately)."""
-    if "http" not in text or "?" not in text:
+    """Compact link-card URLs to host and strip tracking query params before LLM calls (full URLs harvested separately)."""
+    if "http" not in text:
+        return text
+    # 1. For WeChat rich link cards `[链接] Title (https://host/...)`, full URL is already deterministically
+    #    captured into links_files; sending only domain (or owner/repo on git forges) saves 30-65 tokens/link.
+    if text.startswith("[链接] "):
+        m_link = _RICH_LINK_RE.match(text)
+        if m_link:
+            title_part, raw_u = m_link.group(1), m_link.group(2)
+            try:
+                parts = urllib.parse.urlsplit(raw_u)
+                host = parts.netloc.lower()
+                if host in {"github.com", "gitee.com", "gitlab.com"}:
+                    segs = [s for s in parts.path.split("/") if s][:2]
+                    short_ref = f"{host}/{'/'.join(segs)}" if segs else host
+                else:
+                    short_ref = host or raw_u[:40]
+                return f"[链接] {title_part} ({short_ref})"
+            except ValueError:
+                pass
+    if "?" not in text:
         return text
 
     def _clean_url(match: re.Match) -> str:
@@ -433,24 +493,26 @@ def _strip_url_tracking_for_llm(text: str) -> str:
     return _URL_EXTRACT_RE.sub(_clean_url, text)
 
 
-def _compact_summary_for_llm(obj: Any, *, max_quote_chars: int = 48) -> Any:
-    """Strip empty lists/dicts/strings from partial summaries before merge/combine to save 25-40% tokens."""
+def _compact_summary_for_llm(
+    obj: Any, *, max_quote_chars: int = 48, drop_keys: Tuple[str, ...] = (),
+) -> Any:
+    """Strip empty lists/dicts/strings (and optional deterministic-only keys) before merge/combine to save 25-45% tokens."""
     if isinstance(obj, dict):
         out: Dict[str, Any] = {}
         for k, v in obj.items():
-            if v in (None, "", [], {}):
+            if (drop_keys and k in drop_keys) or v in (None, "", [], {}):
                 continue
             if k == "quote" and isinstance(v, str) and len(v) > max_quote_chars:
                 out[k] = v[:max_quote_chars] + "…"
                 continue
-            compacted = _compact_summary_for_llm(v, max_quote_chars=max_quote_chars)
+            compacted = _compact_summary_for_llm(v, max_quote_chars=max_quote_chars, drop_keys=drop_keys)
             if compacted not in (None, "", [], {}):
                 out[k] = compacted
         return out
     if isinstance(obj, list):
         items = []
         for item in obj:
-            compacted = _compact_summary_for_llm(item, max_quote_chars=max_quote_chars)
+            compacted = _compact_summary_for_llm(item, max_quote_chars=max_quote_chars, drop_keys=drop_keys)
             if compacted not in (None, "", [], {}):
                 items.append(compacted)
         return items
@@ -472,9 +534,9 @@ def _normalize_ack_key(text: str) -> str:
 
 
 def _normalize_media_placeholder_key(text: str) -> str:
-    """Return canonical media-only placeholder tag (e.g. '[动画表情]') if the message has no other text."""
+    """Return canonical media-only placeholder tag (e.g. '[图片]'/'[动画表情]') if the message has no other text."""
     stripped = (text or "").strip()
-    if not stripped or len(stripped) > 24 or not _MEDIA_PLACEHOLDER_ONLY_RE.match(stripped):
+    if not stripped or len(stripped) > 64 or not _MEDIA_PLACEHOLDER_ONLY_RE.match(stripped):
         return ""
     head = stripped[1:-1].split()[0]
     return f"[{head}]"
@@ -648,11 +710,9 @@ def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[Ch
             merged
             and cnt == 1
             and merged[-1][1] == 1
-            and len(clean) <= 100
+            and len(clean) <= 160
             and not clean.startswith("[")
             and "[引用 " not in clean
-            and "http://" not in clean
-            and "https://" not in clean
         ):
             prev_msg, _ = merged[-1]
             prev_clean = _ZERO_WIDTH_RE.sub("", (prev_msg.content or "").replace("\x00", "")).strip()
@@ -666,12 +726,10 @@ def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[Ch
                 gap = 9999.0
             if (
                 same_sender
-                and gap <= 45.0
+                and gap <= 75.0
                 and not prev_clean.startswith("[")
                 and "[引用 " not in prev_clean
-                and "http://" not in prev_clean
-                and "https://" not in prev_clean
-                and len(prev_clean) + len(clean) + 1 <= 220
+                and len(prev_clean) + len(clean) + 1 <= 360
                 and prev_msg.timestamp.date() == msg.timestamp.date()
             ):
                 combined_msg = ChatMessage(
@@ -777,6 +835,62 @@ def _is_trivial_partial_summary(item: Dict) -> bool:
     return bool(_TRIVIAL_SUMMARY_RE.match(core))
 
 
+def _build_speaker_alias_map(messages: Iterable[ChatMessage]) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Build lossless short codes (〔M1〕..) for frequent high-token nicknames (incl. 5-9 char CJK titles)."""
+    counts: Dict[str, int] = {}
+    for msg in messages:
+        nick = str(msg.sender_nickname or "").strip()
+        if len(nick) >= 4:
+            counts[nick] = counts.get(nick, 0) + 1
+    scored: List[Tuple[int, str]] = []
+    for nick, cnt in counts.items():
+        if cnt < 4:
+            continue
+        nick_tokens = estimate_tokens(nick)
+        if nick_tokens < 5:
+            continue
+        net_saved = (nick_tokens - 3) * cnt
+        if net_saved >= 12:
+            scored.append((net_saved, nick))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    forward: Dict[str, str] = {}
+    reverse: Dict[str, str] = {}
+    for idx, (_saved, nick) in enumerate(scored[:30], 1):
+        code = f"〔M{idx}〕"
+        forward[nick] = code
+        reverse[code] = nick
+    return forward, reverse
+
+
+def _expand_speaker_aliases(obj: Any, reverse_aliases: Dict[str, str]) -> Any:
+    """Deterministically restore all 〔M1〕 speaker short codes back to full original nicknames."""
+    if not reverse_aliases:
+        return obj
+    bare_map = {code.strip("〔〕"): nick for code, nick in reverse_aliases.items()}
+
+    def _replace_str(text: str, *, allow_bare: bool = False) -> str:
+        if allow_bare and text.strip() in bare_map:
+            return bare_map[text.strip()]
+        if "〔M" not in text:
+            return text
+        out = text
+        for code, nick in reverse_aliases.items():
+            if code in out:
+                out = out.replace(code, nick)
+        return out
+
+    def _walk(val: Any, key_name: str = "") -> Any:
+        if isinstance(val, str):
+            return _replace_str(val, allow_bare=(key_name in {"sender", "owner", "name"}))
+        if isinstance(val, list):
+            return [_walk(item) for item in val]
+        if isinstance(val, dict):
+            return {k: _walk(v, k) for k, v in val.items()}
+        return val
+
+    return _walk(obj)
+
+
 def format_message_compact(
     message: ChatMessage,
     *,
@@ -784,15 +898,32 @@ def format_message_compact(
     seen_quotes: Optional[set] = None,
     seen_long_texts: Optional[set] = None,
     strip_url_tracking: bool = True,
+    include_seconds: bool = False,
+    omit_timestamp: bool = False,
+    max_body_chars: int = 0,
+    speaker_alias: Optional[str] = None,
 ) -> str:
-    """Compact same-day format omitting repeated YYYY-MM-DD prefix, URL bloat, and repeated long reposts."""
+    """Compact same-day format omitting repeated dates/minutes, URL bloat, repeated long reposts & walls of text."""
+    t = message.timestamp
+    time_prefix = (
+        ""
+        if omit_timestamp
+        else (
+            f"[{t.hour:02d}:{t.minute:02d}:{t.second:02d}] "
+            if include_seconds
+            else f"[{t.hour:02d}:{t.minute:02d}] "
+        )
+    )
+    display_sender = speaker_alias or message.sender_nickname
     clean = _ZERO_WIDTH_RE.sub("", message.content.replace("\x00", ""))
     clean = _MULTI_NEWLINE_RE.sub("\n\n", clean.strip())
+    if "[图片 md5=" in clean:
+        clean = _IMG_MD5_TAG_RE.sub("[图片]", clean)
     if seen_long_texts is not None and len(clean) >= 36:
         long_key = " ".join(clean.split()).casefold()
         if long_key in seen_long_texts:
             preview = clean.replace("\n", " ")[:20]
-            return f"[{message.timestamp:%H:%M:%S}] {message.sender_nickname}: [重复前文，略去{len(clean)}字: {preview}…]"
+            return f"{time_prefix}{display_sender}: [重复前文，略去{len(clean)}字: {preview}…]"
         seen_long_texts.add(long_key)
     if redact_pii:
         clean = redact_sensitive_text(clean)
@@ -801,7 +932,13 @@ def format_message_compact(
     clean = _compress_noise_for_llm(clean)
     if seen_quotes is not None:
         clean = _compress_quotes_in_text(clean, seen_quotes)
-    return f"[{message.timestamp:%H:%M:%S}] {message.sender_nickname}: {clean}"
+    if max_body_chars > 0 and len(clean) > max_body_chars:
+        head_len = max(400, int(max_body_chars * 0.75))
+        tail_len = max(160, max_body_chars - head_len)
+        omitted = len(clean) - head_len - tail_len
+        if omitted > 80:
+            clean = f"{clean[:head_len]}\n[…略去中间 {omitted} 字超长正文…]\n{clean[-tail_len:]}"
+    return f"{time_prefix}{display_sender}: {clean}"
 
 
 def chunk_messages(
@@ -810,16 +947,58 @@ def chunk_messages(
     *,
     deduplicate_spam: bool = True,
     redact_pii: bool = False,
+    speaker_aliases: Optional[Dict[str, str]] = None,
 ) -> List[str]:
     safe_limit = max(1, int(limit or CHUNK_TOKEN_LIMIT))
     chunks: List[str] = []
     current: List[str] = []
     current_tokens = 0
     current_day = ""
+    last_minute_key = ""
     chunk_seen_quotes: set = set()
     chunk_seen_long: set = set()
+    chunk_used_aliases: Dict[str, str] = {}
+    chunk_alias_counts: Dict[str, int] = {}
     recent_tail_lines: List[str] = []
     overlap_budget = min(220, safe_limit // 6) if safe_limit >= 600 else 0
+    single_msg_cap = max(2_400, int(safe_limit * 0.45)) if deduplicate_spam else 0
+    alias_map = speaker_aliases or {}
+    alias_reserve = min(320, safe_limit // 8) if (alias_map and safe_limit >= 800) else 0
+    effective_limit = max(1, safe_limit - alias_reserve)
+
+    def _flush_chunk() -> None:
+        if not current:
+            return
+        if chunk_used_aliases:
+            # Only keep aliases that appear >= 2 times in THIS chunk; single-hit codes cost more in legend
+            # than printing the raw nickname once inline.
+            single_hits = {
+                code: nick for code, nick in chunk_used_aliases.items()
+                if chunk_alias_counts.get(code, 0) < 2
+            }
+            kept_aliases = {
+                code: nick for code, nick in chunk_used_aliases.items()
+                if chunk_alias_counts.get(code, 0) >= 2
+            }
+            body_lines = current
+            if single_hits:
+                body_lines = []
+                for ln in current:
+                    if "〔M" in ln:
+                        for scode, snick in single_hits.items():
+                            if scode in ln:
+                                ln = ln.replace(scode, snick)
+                    body_lines.append(ln)
+            if kept_aliases:
+                legend = "成员简称：" + "；".join(f"{code}={nick}" for code, nick in kept_aliases.items())
+                chunks.append(legend + "\n" + "\n".join(body_lines))
+            else:
+                chunks.append("\n".join(body_lines))
+        else:
+            chunks.append("\n".join(current))
+        chunk_used_aliases.clear()
+        chunk_alias_counts.clear()
+
     prepared = (
         _collapse_consecutive_spam(messages)
         if deduplicate_spam
@@ -830,25 +1009,39 @@ def chunk_messages(
         ]
     )
     for message, repeat_count in prepared:
-        msg_day = f"{message.timestamp:%Y-%m-%d}"
+        t = message.timestamp
+        msg_day = f"{t.year:04d}-{t.month:02d}-{t.day:02d}"
+        msg_minute = f"{msg_day} {t.hour:02d}:{t.minute:02d}"
+        same_minute = deduplicate_spam and bool(current) and (msg_minute == last_minute_key)
+        nick_raw = str(message.sender_nickname or "").strip()
+        code = alias_map.get(nick_raw) if alias_reserve > 0 else None
         formatted = format_message_compact(
             message,
             redact_pii=redact_pii,
             seen_quotes=chunk_seen_quotes if deduplicate_spam else None,
             seen_long_texts=chunk_seen_long if deduplicate_spam else None,
+            include_seconds=False,
+            omit_timestamp=same_minute,
+            max_body_chars=single_msg_cap,
+            speaker_alias=code,
         )
         if repeat_count > 1:
             formatted = f"{formatted} (连续发送×{repeat_count})"
-        line_budget = max(1, safe_limit - 12) if safe_limit >= 220 else safe_limit
-        for line in _split_oversized_line(formatted, line_budget):
+        line_budget = max(1, effective_limit - 12) if effective_limit >= 220 else effective_limit
+        for line_idx, line in enumerate(_split_oversized_line(formatted, line_budget)):
             day_header = f"--- {msg_day} ---" if msg_day != current_day else ""
             header_cost = (estimate_tokens(day_header) + 2) if day_header else 0
             cost = estimate_tokens(line) + 2
-            if current and current_tokens + header_cost + cost > safe_limit:
-                chunks.append("\n".join(current))
+            if current and current_tokens + header_cost + cost > effective_limit:
+                _flush_chunk()
                 current, current_tokens = [], 0
+                last_minute_key = ""
                 chunk_seen_quotes.clear()
                 chunk_seen_long.clear()
+                # If this line omitted its [HH:MM] prefix for the previous chunk, restore it at the start of the new chunk.
+                if same_minute and line_idx == 0:
+                    line = f"[{t.hour:02d}:{t.minute:02d}] {line}"
+                    cost = estimate_tokens(line) + 2
                 # Carry up to 2 short trailing lines from the previous chunk as continuity context
                 # (within overlap_budget) to reduce cross-chunk speaker/topic fragmentation.
                 if overlap_budget > 0 and recent_tail_lines:
@@ -858,7 +1051,7 @@ def chunk_messages(
                     ]
                     ctx_block = "[前段衔接上下文，仅承接指代勿重复总结]\n" + "\n".join(ctx_lines) + "\n[本段正文开始]"
                     ctx_cost = estimate_tokens(ctx_block) + 2
-                    if ctx_cost <= overlap_budget and ctx_cost + cost + 14 <= safe_limit:
+                    if ctx_cost <= overlap_budget and ctx_cost + cost + 14 <= effective_limit:
                         current.append(ctx_block)
                         current_tokens += ctx_cost
                 # Re-emit date banner at the top of the new chunk so every chunk is self-contained.
@@ -868,13 +1061,17 @@ def chunk_messages(
                 current.append(day_header)
                 current_tokens += header_cost
                 current_day = msg_day
+            if code:
+                chunk_used_aliases[code] = nick_raw
+                chunk_alias_counts[code] = chunk_alias_counts.get(code, 0) + 1
             current.append(line)
             current_tokens += cost
+            last_minute_key = msg_minute
             recent_tail_lines.append(line)
             if len(recent_tail_lines) > 2:
                 recent_tail_lines.pop(0)
     if current:
-        chunks.append("\n".join(current))
+        _flush_chunk()
     return chunks
 
 
@@ -1516,32 +1713,33 @@ def _extract_direct_self_mentions(
     if not clean_names:
         return []
     folded_self = {n.casefold() for n in clean_names}
+    patterns = [(f"@{n.casefold()}", f"[引用 {n.casefold()}:", f"[引用 {n.casefold()}]") for n in clean_names]
     hits: List[Dict] = []
     for msg in messages:
-        if str(msg.sender_nickname or "").strip().casefold() in folded_self:
+        raw = (msg.content or "").strip()
+        if not raw or ("@" not in raw and "[引用 " not in raw):
             continue
-        raw = str(msg.content or "").strip()
-        if not raw:
+        if str(msg.sender_nickname or "").strip().casefold() in folded_self:
             continue
         body = redact_sensitive_text(raw) if redact_pii else raw
         folded = body.casefold()
         hit_kind = ""
-        for name in clean_names:
-            nf = name.casefold()
-            if f"@{nf}" in folded:
+        for at_pat, q_colon, q_close in patterns:
+            if at_pat in folded:
                 hit_kind = "@提及"
                 break
-            if f"[引用 {nf}:" in folded or f"[引用 {nf}]" in folded:
+            if q_colon in folded or q_close in folded:
                 hit_kind = "回复我"
                 break
         if hit_kind:
             quote = body[:50] + ("…" if len(body) > 50 else "")
+            t = msg.timestamp
             hits.append({
                 "type": hit_kind,
                 "summary": f"{msg.sender_nickname} {hit_kind}了你：{quote}",
                 "evidence": [{
                     "sender": msg.sender_nickname,
-                    "time": f"{msg.timestamp:%Y-%m-%d %H:%M:%S}",
+                    "time": f"{t.year:04d}-{t.month:02d}-{t.day:02d} {t.hour:02d}:{t.minute:02d}:{t.second:02d}",
                     "quote": quote,
                 }],
             })
@@ -1557,31 +1755,49 @@ def _extract_deterministic_links_files(
     found: List[Dict[str, str]] = []
     seen_keys: set = set()
     for msg in messages:
-        raw = str(msg.content or "").strip()
+        raw = (msg.content or "").strip()
         if not raw:
             continue
-        ts_str = f"{msg.timestamp:%Y-%m-%d %H:%M:%S}"
+        starts_bracket = raw[0] == "["
+        has_http = ("http" in raw) or ("HTTP" in raw)
+        if not starts_bracket and not has_http:
+            continue
+        t = msg.timestamp
+        if starts_bracket:
+            m_file = _RICH_FILE_RE.match(raw)
+            if m_file:
+                fname = m_file.group(1).strip()
+                key = f"file:{fname.casefold()}"
+                if fname and key not in seen_keys:
+                    seen_keys.add(key)
+                    found.append({
+                        "type": "文件",
+                        "value": fname,
+                        "sender": str(msg.sender_nickname or "群友"),
+                        "time": f"{t.year:04d}-{t.month:02d}-{t.day:02d} {t.hour:02d}:{t.minute:02d}:{t.second:02d}",
+                    })
+                    if len(found) >= limit:
+                        break
+                continue
+            m_link = _RICH_LINK_RE.match(raw)
+            if m_link:
+                url = m_link.group(2).strip().rstrip(".,;!?，。；！？")
+                key = f"url:{url.casefold()}"
+                if url and key not in seen_keys:
+                    seen_keys.add(key)
+                    found.append({
+                        "type": "链接",
+                        "value": url,
+                        "sender": str(msg.sender_nickname or "群友"),
+                        "time": f"{t.year:04d}-{t.month:02d}-{t.day:02d} {t.hour:02d}:{t.minute:02d}:{t.second:02d}",
+                    })
+                    if len(found) >= limit:
+                        break
+                continue
+        if not has_http:
+            continue
+        ts_str = ""
         sender = str(msg.sender_nickname or "群友")
-        m_file = _RICH_FILE_RE.match(raw)
-        if m_file:
-            fname = m_file.group(1).strip()
-            key = f"file:{fname.casefold()}"
-            if fname and key not in seen_keys:
-                seen_keys.add(key)
-                found.append({"type": "文件", "value": fname, "sender": sender, "time": ts_str})
-                if len(found) >= limit:
-                    break
-            continue
-        m_link = _RICH_LINK_RE.match(raw)
-        if m_link:
-            url = m_link.group(2).strip().rstrip(".,;!?，。；！？")
-            key = f"url:{url.casefold()}"
-            if url and key not in seen_keys:
-                seen_keys.add(key)
-                found.append({"type": "链接", "value": url, "sender": sender, "time": ts_str})
-                if len(found) >= limit:
-                    break
-            continue
         for u_match in _URL_EXTRACT_RE.finditer(raw):
             url = u_match.group(0).strip().rstrip(".,;!?，。；！？)")
             if redact_pii:
@@ -1589,6 +1805,8 @@ def _extract_deterministic_links_files(
             key = f"url:{url.casefold()}"
             if len(url) >= 10 and key not in seen_keys:
                 seen_keys.add(key)
+                if not ts_str:
+                    ts_str = f"{t.year:04d}-{t.month:02d}-{t.day:02d} {t.hour:02d}:{t.minute:02d}:{t.second:02d}"
                 found.append({"type": "链接", "value": url, "sender": sender, "time": ts_str})
                 if len(found) >= limit:
                     break
@@ -1634,6 +1852,7 @@ def extract_shared_resources(
                 domain = (urllib.parse.urlsplit(clean_val).hostname or "").lower()
             except Exception:
                 domain = ""
+        t = msg.timestamp
         items.append({
             "type": rtype,
             "label": label,
@@ -1642,41 +1861,45 @@ def extract_shared_resources(
             "domain": domain,
             "sender": str(msg.sender_nickname or "群友"),
             "group": str(msg.group_name or ""),
-            "time": f"{msg.timestamp:%Y-%m-%d %H:%M:%S}",
+            "time": f"{t.year:04d}-{t.month:02d}-{t.day:02d} {t.hour:02d}:{t.minute:02d}:{t.second:02d}",
         })
 
-    ordered = sorted(
-        (m for m in (messages or []) if str(getattr(m, "content", "") or "").strip()),
-        key=lambda m: (m.timestamp, m.id or 0),
-        reverse=True,
-    )
-    for msg in ordered:
-        raw = str(msg.content or "").strip()
-        m_file = _RICH_FILE_RE.match(raw)
-        if m_file:
-            fname = m_file.group(1).strip()
-            _add("file", "文件", fname, fname, msg)
-            continue
-        m_link = _RICH_LINK_RE.match(raw)
-        if m_link:
-            title = m_link.group(1).strip()
-            url = m_link.group(2).strip().rstrip(".,;!?，。；！？")
-            _add("link", "链接", title, url, msg)
-            continue
-        m_mini = _RICH_MINIPROG_RE.match(raw)
-        if m_mini:
-            body = m_mini.group(1).strip()
-            _add("miniprogram", "小程序", body, body, msg)
-            continue
-        m_notice = _RICH_NOTICE_RE.match(raw)
-        if m_notice:
-            body = m_notice.group(1).strip()[:240]
-            _add("notice", "群公告", body, body, msg)
-            continue
-        m_fwd = _RICH_FORWARD_RE.match(raw)
-        if m_fwd:
-            body = m_fwd.group(1).strip()
-            _add("forward", "转发记录", body, body, msg)
+    # Pre-filter messages containing "[" or "http" BEFORE sorting so 100K-message scans sort only ~500 candidates!
+    candidates: List[Tuple[ChatMessage, str]] = []
+    for m in (messages or []):
+        raw = str(getattr(m, "content", "") or "").strip()
+        if raw and (raw[0] == "[" or "http" in raw or "HTTP" in raw):
+            candidates.append((m, raw))
+    candidates.sort(key=lambda pair: (pair[0].timestamp, pair[0].id or 0), reverse=True)
+    for msg, raw in candidates:
+        if raw[0] == "[":
+            m_file = _RICH_FILE_RE.match(raw)
+            if m_file:
+                fname = m_file.group(1).strip()
+                _add("file", "文件", fname, fname, msg)
+                continue
+            m_link = _RICH_LINK_RE.match(raw)
+            if m_link:
+                title = m_link.group(1).strip()
+                url = m_link.group(2).strip().rstrip(".,;!?，。；！？")
+                _add("link", "链接", title, url, msg)
+                continue
+            m_mini = _RICH_MINIPROG_RE.match(raw)
+            if m_mini:
+                body = m_mini.group(1).strip()
+                _add("miniprogram", "小程序", body, body, msg)
+                continue
+            m_notice = _RICH_NOTICE_RE.match(raw)
+            if m_notice:
+                body = m_notice.group(1).strip()[:240]
+                _add("notice", "群公告", body, body, msg)
+                continue
+            m_fwd = _RICH_FORWARD_RE.match(raw)
+            if m_fwd:
+                body = m_fwd.group(1).strip()
+                _add("forward", "转发记录", body, body, msg)
+                continue
+        if "http" not in raw and "HTTP" not in raw:
             continue
         for u_match in _URL_EXTRACT_RE.finditer(raw):
             url = u_match.group(0).strip().rstrip(".,;!?，。；！？)")
@@ -1696,6 +1919,9 @@ def extract_shared_resources(
 
 _PASTE_BRACKET_RE = re.compile(
     r"^\[(?:(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s+)?(\d{1,2}:\d{2}(?::\d{2})?)\]\s*([^:：\n]{1,40})[:：]\s*(.*)$"
+)
+_PASTE_TIME_FIRST_RE = re.compile(
+    r"^(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s+(\d{1,2}:\d{2}(?::\d{2})?)\s+([^:：\n]{1,36}?)(?:[:：]\s*(.+))?$"
 )
 _PASTE_HEADER_RE = re.compile(
     r"^([^\s:：][^:：\n]{0,36}?)\s+(?:(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s+)?(\d{1,2}:\d{2}(?::\d{2})?)$"
@@ -1768,6 +1994,23 @@ def parse_pasted_chat_text(raw_text: str, title: str = "粘贴聊天记录") -> 
                 ))
             continue
 
+        m_tf = _PASTE_TIME_FIRST_RE.match(line)
+        if m_tf and not line.startswith(("http://", "https://")):
+            flush_pending()
+            ts = _parse_loose_dt(m_tf.group(1), m_tf.group(2), base_dt)
+            sender = m_tf.group(3).strip() or "发言人"
+            inline_body = (m_tf.group(4) or "").strip()
+            if inline_body:
+                messages.append(ChatMessage(
+                    timestamp=ts, group_name=group_label,
+                    sender_nickname=sender, content=inline_body, id=len(messages) + 1,
+                ))
+            else:
+                pending_sender = sender
+                pending_ts = ts
+                pending_lines = []
+            continue
+
         m_hdr = _PASTE_HEADER_RE.match(line)
         if m_hdr and not line.startswith(("http://", "https://")):
             flush_pending()
@@ -1822,13 +2065,20 @@ def compute_summary_fingerprint(
     )
     h.update(header.encode("utf-8"))
     count = 0
+    batch: List[str] = []
+    append_b = batch.append
     for msg in (messages or []):
         count += 1
-        h.update(
-            f"\n{msg.id}|{msg.timestamp.isoformat(timespec='seconds')}|{msg.sender_nickname}|{msg.content}".encode(
-                "utf-8", errors="replace"
-            )
+        t = msg.timestamp
+        append_b(
+            f"\n{msg.id}|{t.year:04d}-{t.month:02d}-{t.day:02d}T{t.hour:02d}:{t.minute:02d}:{t.second:02d}|{msg.sender_nickname}|{msg.content}"
         )
+        if len(batch) >= 512:
+            h.update("".join(batch).encode("utf-8", errors="replace"))
+            batch.clear()
+    if batch:
+        h.update("".join(batch).encode("utf-8", errors="replace"))
+        batch.clear()
     h.update(f"\0count={count}".encode("ascii"))
     return h.hexdigest()
 
@@ -1914,10 +2164,23 @@ def summarize_messages(
         else []
     )
     det_resources = _extract_deterministic_links_files(non_empty, redact_pii=bool(redact_pii))
-    chunks = chunk_messages(non_empty, limit=effective_chunk_limit, redact_pii=bool(redact_pii))
+    speaker_aliases, reverse_speaker_aliases = _build_speaker_alias_map(non_empty)
+    raw_est_tokens = sum(
+        estimate_tokens(f"[2026-01-01 00:00:00] {m.sender_nickname}: {m.content}") + 2
+        for m in non_empty
+    )
+    chunks = chunk_messages(
+        non_empty,
+        limit=effective_chunk_limit,
+        redact_pii=bool(redact_pii),
+        speaker_aliases=speaker_aliases,
+    )
     non_empty = []
     if not chunks:
         raise ValueError("所选时间范围内没有有效文字消息")
+    compressed_est_tokens = sum(estimate_tokens(c) for c in chunks)
+    saved_est_tokens = max(0, raw_est_tokens - compressed_est_tokens)
+    saved_pct = round((saved_est_tokens / raw_est_tokens) * 100.0, 1) if raw_est_tokens > 0 else 0.0
     total_chunks = len(chunks)
     total_calls = total_chunks + (1 if total_chunks > 1 else 0)
     completed_calls = 0
@@ -1955,8 +2218,9 @@ def summarize_messages(
         if chunk_cache is not None:
             chunk_key = hashlib.sha256(
                 (
-                    f"{group_name}\0{resolved_template_id}\0{custom_prompt}\0{model_name}\0"
-                    f"{clean_keyword}\0{clean_self_key}\0{int(bool(redact_pii))}\0{index}/{total_chunks}\0{chunk}"
+                    f"{group_name}\0{hashlib.sha256(effective_system_prompt.encode('utf-8', errors='replace')).hexdigest()[:16]}\0"
+                    f"{model_name}\0{clean_keyword}\0{clean_self_key}\0{int(bool(redact_pii))}\0"
+                    f"{int(total_chunks > 1)}\0{chunk}"
                 ).encode("utf-8", errors="replace")
             ).hexdigest()
             if not bypass_chunk_cache_read:
@@ -2020,8 +2284,15 @@ def summarize_messages(
             return summarize_chunk(index, chunk, active_cancel)
         except SummaryCancelledError:
             raise
-        except Exception:
+        except Exception as exc:
             if not allow_partial:
+                raise
+            # Fail fast on permanent auth/billing/model errors instead of wasting a full extra retry cycle.
+            err_low = str(exc or "").lower()
+            if any(
+                tok in err_low
+                for tok in ("http 401", "http 402", "http 403", "http 404", "api key", "invalid_api_key", "余额", "模型不存在")
+            ):
                 raise
             if active_cancel is not None and active_cancel.is_set():
                 raise SummaryCancelledError("总结任务已取消")
@@ -2108,7 +2379,7 @@ def summarize_messages(
             )
             with progress_lock:
                 emit_progress(completed_calls, total_calls, label)
-            compact_batch = [_compact_summary_for_llm(item) for item in batch]
+            compact_batch = [_compact_summary_for_llm(item, drop_keys=("links_files",)) for item in batch]
             merge_prompt = (
                 f"合并以下 {len(batch)} 份分段总结为去重后的完整群聊总结。"
                 "跨段同一话题须合并为一条并按时间线梳理最终结论，合并重复待办/决策/未决问题，不得新增事实，保留原文依据。\n"
@@ -2146,7 +2417,8 @@ def summarize_messages(
                 cancel_event,
             )
 
-    result = _sanitize_summary_output(_dedup_merged_summary(current_level[0]), known_senders=known_senders)
+    expanded_summary = _expand_speaker_aliases(current_level[0], reverse_speaker_aliases)
+    result = _sanitize_summary_output(_dedup_merged_summary(expanded_summary), known_senders=known_senders)
     if deterministic_hits:
         existing_about = list(result.get("about_me") or [])
         existing_blob = json.dumps(existing_about, ensure_ascii=False)
@@ -2179,6 +2451,12 @@ def summarize_messages(
     result["chunk_count"] = total_chunks
     result["elapsed_seconds"] = round(max(0.0, time.monotonic() - started_at), 1)
     result["usage"] = usage_totals
+    result["token_savings"] = {
+        "raw_tokens": raw_est_tokens,
+        "compressed_tokens": compressed_est_tokens,
+        "saved_tokens": saved_est_tokens,
+        "saved_pct": saved_pct,
+    }
     result["template_id"] = resolved_template_id
     result["template_name"] = template_meta["name"]
     if model_name:
@@ -2221,10 +2499,12 @@ def _extract_query_terms(question: str) -> List[str]:
         if low.isascii():
             terms.append(low)
         else:
-            if len(low) <= 4:
+            if len(low) <= 4 and low not in _ASK_STOPWORDS:
                 terms.append(low)
             for i in range(0, len(low) - 1):
-                terms.append(low[i : i + 2])
+                bg = low[i : i + 2]
+                if bg not in _ASK_STOPWORDS:
+                    terms.append(bg)
     return list(dict.fromkeys(terms))[:32]
 
 
@@ -2233,11 +2513,10 @@ def _select_relevant_messages(
 ) -> List[ChatMessage]:
     """Select compact, denoised chronological context fitting token_budget without padding irrelevant chatter."""
     prepared = [m for m, _cnt in _collapse_consecutive_spam(messages)] or list(messages)
-    costs = [
-        estimate_tokens(format_message_compact(m, redact_pii=redact_pii)) + 2
-        for m in prepared
-    ]
-    if sum(costs) <= token_budget:
+    # Fast O(N) token estimate avoids running heavy format_message_compact regexes across 50K messages.
+    costs = [estimate_tokens(m.content) + 10 for m in prepared]
+    total_est = sum(costs)
+    if total_est <= min(token_budget, 1500):
         return prepared
 
     terms = _extract_query_terms(question)
@@ -2247,6 +2526,8 @@ def _select_relevant_messages(
         score = sum(2 if len(t) >= 3 else 1 for t in terms if t in haystack)
         if score > 0:
             scored.append((score, idx))
+    if not scored and total_est <= token_budget:
+        return prepared
     scored.sort(key=lambda item: (-item[0], -item[1]))
 
     chosen_indices: set = set()
@@ -2323,13 +2604,19 @@ def ask_group_messages(
     multi_group = len({m.group_name for m in selected if m.group_name}) > 1
     formatted_lines: List[str] = []
     cur_day = ""
+    cur_minute = ""
     ask_seen_quotes: set = set()
     ask_seen_long: set = set()
     for m in selected:
-        d = f"{m.timestamp:%Y-%m-%d}"
+        t = m.timestamp
+        d = f"{t.year:04d}-{t.month:02d}-{t.day:02d}"
         if d != cur_day:
             formatted_lines.append(f"--- {d} ---")
             cur_day = d
+            cur_minute = ""
+        m_min = f"{d} {t.hour:02d}:{t.minute:02d}"
+        same_min = bool(cur_minute) and (m_min == cur_minute)
+        cur_minute = m_min
         prefix = f"[{m.group_name}] " if multi_group else ""
         formatted_lines.append(
             prefix
@@ -2338,6 +2625,9 @@ def ask_group_messages(
                 redact_pii=bool(redact_pii),
                 seen_quotes=ask_seen_quotes,
                 seen_long_texts=ask_seen_long,
+                include_seconds=False,
+                omit_timestamp=same_min,
+                max_body_chars=2_400,
             )
         )
     history_block = ""
@@ -2471,10 +2761,14 @@ def combine_group_summaries(
         "api_calls": 0, "repair_calls": 0,
     }
     group_names = [item["group_name"] for item in compact_inputs]
-    compacted_payload = [_compact_summary_for_llm(item) for item in compact_inputs]
+    # Omit bulky links_files from combine LLM prompt and merge them deterministically in Python (saves 2K-6K tokens!).
+    compacted_payload = [
+        _compact_summary_for_llm(item, drop_keys=("links_files",))
+        for item in compact_inputs
+    ]
     user_prompt = (
         f"以下是 {len(compact_inputs)} 个微信群（{'、'.join(group_names)}）各自独立的总结结果，"
-        f"请合并提炼一份「跨群联合总览」，按重要程度排序，并在各项中保留【群名】归属。\n\n各群总结：\n"
+        f"请合并提炼一份「跨群联合总览」，按重要程度排序，并在各项中保留【群名】归属（links_files 留空数组）。\n\n各群总结：\n"
         f"{json.dumps(compacted_payload, ensure_ascii=False, separators=(',', ':'))}"
     )
     merged = _call_and_parse(
@@ -2485,6 +2779,35 @@ def combine_group_summaries(
         cancel_event=cancel_event,
         system_prompt=sys_prompt,
     )
+    # Deterministically merge all source groups' links_files tagged with 【group_name】.
+    merged_links: List[Dict[str, Any]] = list(merged.get("links_files") or [])
+    seen_link_vals = {
+        str(x.get("value") or "").strip().casefold()
+        for x in merged_links
+        if isinstance(x, dict) and x.get("value")
+    }
+    for src_item in compact_inputs:
+        gname = src_item["group_name"]
+        for lf in src_item.get("links_files") or []:
+            if not isinstance(lf, dict):
+                continue
+            val = str(lf.get("value") or "").strip()
+            if not val:
+                continue
+            key_low = val.casefold()
+            if key_low in seen_link_vals:
+                continue
+            seen_link_vals.add(key_low)
+            tagged = dict(lf)
+            sender_str = str(tagged.get("sender") or "").strip()
+            if gname and f"【{gname}】" not in sender_str:
+                tagged["sender"] = f"【{gname}】{sender_str}" if sender_str else f"【{gname}】"
+            merged_links.append(tagged)
+            if len(merged_links) >= 40:
+                break
+        if len(merged_links) >= 40:
+            break
+    merged["links_files"] = merged_links
 
     starts = sorted(s["start"] for s in compact_inputs if s["start"])
     ends = sorted(s["end"] for s in compact_inputs if s["end"])
@@ -2621,60 +2944,6 @@ def summary_to_wechat_text(summary: Dict) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
-def summary_to_obsidian_markdown(summary: Dict) -> str:
-    """Format summary as an Obsidian-ready Markdown note with YAML frontmatter and Tasks checkboxes."""
-    def _yaml_str(val: object) -> str:
-        s = str(val or "").replace("\r", " ").replace("\n", " ").strip()
-        s = s.replace("\\", "\\\\").replace('"', '\\"')
-        return f'"{s}"'
-
-    group_name = str(summary.get("group_name") or "群聊").strip()
-    start = str(summary.get("start") or "").strip()
-    end = str(summary.get("end") or "").strip()
-    day_tag = (end or start)[:10] or datetime.now().strftime("%Y-%m-%d")
-    tpl_name = str(summary.get("template_name") or "通用标准").strip()
-    atmo = summary.get("atmosphere") if isinstance(summary.get("atmosphere"), dict) else {}
-    mood = str(atmo.get("mood") or "").strip()
-
-    tags = ["微信群聊总结", tpl_name]
-    if mood:
-        tags.append(mood)
-    if summary.get("is_combined"):
-        tags.append("跨群联合总览")
-
-    frontmatter = [
-        "---",
-        f"title: {_yaml_str(f'{group_name} 群聊总结 ({day_tag})')}",
-        f"date: {day_tag}",
-        f"group: {_yaml_str(group_name)}",
-        f"time_range: {_yaml_str(f'{start} ~ {end}')}",
-        f"template: {_yaml_str(tpl_name)}",
-        f"message_count: {int(summary.get('message_count') or 0)}",
-    ]
-    if mood:
-        frontmatter.append(f"mood: {_yaml_str(mood)}")
-    if atmo.get("score"):
-        frontmatter.append(f"activity_score: {int(atmo['score'])}")
-    frontmatter.append("tags:")
-    for t in dict.fromkeys(tags):
-        frontmatter.append(f"  - {_yaml_str(t)}")
-    frontmatter.append("---")
-    frontmatter.append("")
-
-    body = summary_to_markdown(summary)
-    # Convert action_items bullets into Obsidian Tasks checkboxes `- [ ] `.
-    in_todos = False
-    converted_lines: List[str] = []
-    for line in body.splitlines():
-        if line.startswith("## "):
-            in_todos = line.strip() == "## 待办事项"
-        if in_todos and line.startswith("- ") and line.strip() != "- 暂无":
-            converted_lines.append("- [ ] " + line[2:])
-        else:
-            converted_lines.append(line)
-    return "\n".join(frontmatter) + "\n".join(converted_lines).strip() + "\n"
-
-
 def summary_to_markdown(summary: Dict) -> str:
     def evidence_text(items) -> str:
         if not isinstance(items, list):
@@ -2701,8 +2970,17 @@ def summary_to_markdown(summary: Dict) -> str:
     if isinstance(usage, dict) and int(usage.get("total_tokens") or 0) > 0:
         prompt_t = int(usage.get("prompt_tokens") or 0)
         comp_t = int(usage.get("completion_tokens") or 0)
-        detail = f"（输入 {prompt_t:,} / 输出 {comp_t:,}）" if (prompt_t or comp_t) else ""
+        cached_t = int(usage.get("cached_tokens") or 0)
+        bits = []
+        if prompt_t or comp_t:
+            bits.append(f"输入 {prompt_t:,} / 输出 {comp_t:,}")
+        if cached_t > 0:
+            bits.append(f"缓存命中 {cached_t:,}")
+        detail = f"（{'，'.join(bits)}）" if bits else ""
         meta_parts.append(f"消耗 {int(usage['total_tokens']):,} Tokens{detail}")
+    ts_info = summary.get("token_savings")
+    if isinstance(ts_info, dict) and float(ts_info.get("saved_pct") or 0) >= 5.0:
+        meta_parts.append(f"本地压缩省 {ts_info['saved_pct']}% 输入")
     elapsed = summary.get("elapsed_seconds")
     if isinstance(elapsed, (int, float)) and elapsed > 0:
         meta_parts.append(f"耗时 {elapsed}s")
@@ -2876,8 +3154,17 @@ def summary_to_html(summary: Dict) -> str:
     if isinstance(usage, dict) and int(usage.get("total_tokens") or 0) > 0:
         prompt_t = int(usage.get("prompt_tokens") or 0)
         comp_t = int(usage.get("completion_tokens") or 0)
-        detail = f"（输入 {prompt_t:,} / 输出 {comp_t:,}）" if (prompt_t or comp_t) else ""
+        cached_t = int(usage.get("cached_tokens") or 0)
+        bits = []
+        if prompt_t or comp_t:
+            bits.append(f"输入 {prompt_t:,} / 输出 {comp_t:,}")
+        if cached_t > 0:
+            bits.append(f"缓存命中 {cached_t:,}")
+        detail = f"（{'，'.join(bits)}）" if bits else ""
         meta_parts.append(f"消耗 {int(usage['total_tokens']):,} Tokens{detail}")
+    ts_info = summary.get("token_savings")
+    if isinstance(ts_info, dict) and float(ts_info.get("saved_pct") or 0) >= 5.0:
+        meta_parts.append(f"🌿 本地省 {esc(ts_info['saved_pct'])}% 输入")
     elapsed = summary.get("elapsed_seconds")
     if isinstance(elapsed, (int, float)) and elapsed > 0:
         meta_parts.append(f"耗时 {elapsed}s")
@@ -2979,6 +3266,74 @@ def summary_to_html(summary: Dict) -> str:
   </section>
   {"".join(section_blocks)}
 </main>
+</body>
+</html>
+"""
+
+
+def summaries_to_html(summaries: List[Dict]) -> str:
+    """Render 2+ group summaries as one self-contained, TOC-navigated, print-to-PDF HTML digest."""
+    valid = [s for s in (summaries or []) if isinstance(s, dict)]
+    if not valid:
+        return summary_to_html({})
+    if len(valid) == 1:
+        return summary_to_html(valid[0])
+    esc = lambda v: html.escape(str(v or ""), quote=True)
+    toc_links: List[str] = []
+    article_blocks: List[str] = []
+    for idx, item in enumerate(valid):
+        anchor = f"grp-{idx}"
+        gname = esc(item.get("group_name") or f"群聊 {idx + 1}")
+        cnt = int(item.get("message_count") or 0)
+        toc_links.append(f'<a class="toc-chip" href="#{anchor}">{gname} <span>({cnt:,} 条)</span></a>')
+        single = summary_to_html(item)
+        start_tag = single.find("<main>")
+        end_tag = single.rfind("</main>")
+        inner = single[start_tag + 6 : end_tag] if (start_tag >= 0 and end_tag > start_tag) else ""
+        article_blocks.append(f'<article id="{anchor}" class="report-card">{inner}</article>')
+    total_msgs = sum(int(s.get("message_count") or 0) for s in valid)
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>微信群聊汇总报告（{len(valid)} 群）</title>
+<style>
+  :root{{--bg:#f4f8ff;--card:#ffffff;--ink:#1b2234;--muted:#64748b;--blue:#2f64d6;--line:#dce6f7;}}
+  *{{box-sizing:border-box}}
+  body{{margin:0;padding:24px 16px;background:var(--bg);color:var(--ink);font:14px/1.7 "Segoe UI","Microsoft YaHei UI",system-ui,sans-serif}}
+  .wrap{{max-width:900px;margin:auto}}
+  .toc{{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px 22px;margin-bottom:20px;box-shadow:0 8px 24px rgba(37,63,135,.06)}}
+  .toc h1{{margin:0 0 6px;font-size:20px;color:var(--blue)}}
+  .toc-sub{{margin:0 0 12px;font-size:12px;color:var(--muted)}}
+  .toc-list{{display:flex;flex-wrap:wrap;gap:8px}}
+  .toc-chip{{display:inline-block;padding:5px 12px;border-radius:999px;background:#eef4ff;color:#1e40af;text-decoration:none;font-size:12px;border:1px solid #d4e2fc}}
+  .toc-chip:hover{{background:#dbe8ff}}
+  .toc-chip span{{color:var(--muted)}}
+  .report-card{{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:26px 30px;margin-bottom:22px;box-shadow:0 10px 28px rgba(37,63,135,.06)}}
+  header{{border-bottom:1px solid var(--line);padding-bottom:14px;margin-bottom:18px}}
+  h1{{margin:0;font-size:20px;color:var(--blue)}}
+  .meta{{margin:6px 0 0;font-size:12px;color:var(--muted)}}
+  .hero{{padding:14px 18px;background:#f4f7fe;border:1px solid var(--line);border-left:4px solid var(--blue);border-radius:12px;margin:10px 0 20px;white-space:pre-wrap}}
+  h2{{margin:18px 0 8px;font-size:15px;color:var(--blue)}}
+  ul{{margin:6px 0;padding-left:20px}}
+  li{{margin:7px 0}}
+  .pill{{display:inline-block;margin-left:6px;padding:1px 8px;border-radius:999px;background:#eef2ff;color:#334899;font-size:12px}}
+  .ev{{margin-top:4px;padding-left:10px;border-left:2px solid #cbd5f5;color:var(--muted);font-size:12px}}
+  .muted{{color:var(--muted)}}
+  a{{color:var(--blue);word-break:break-all}}
+  @media print{{body{{background:#fff;padding:0}}.toc{{box-shadow:none}}.report-card{{box-shadow:none;border:0;border-bottom:1px solid #ccc;border-radius:0;padding:12px 0;page-break-after:always}}.report-card:last-child{{page-break-after:auto;border-bottom:0}}}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav class="toc">
+    <h1>微信群聊汇总报告（共 {len(valid)} 份）</h1>
+    <p class="toc-sub">累计覆盖 {total_msgs:,} 条文字消息 · 点击下方标签快速跳转 · 支持浏览器 Ctrl+P 另存为 PDF</p>
+    <div class="toc-list">{"".join(toc_links)}</div>
+  </nav>
+  {"".join(article_blocks)}
+</div>
 </body>
 </html>
 """

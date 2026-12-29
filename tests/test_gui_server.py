@@ -2598,6 +2598,277 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertIn("缓存命中", js_t2)
         self.assertIn('concise: "极简省流"', js_t2)
 
+    def test_v112_streaming_gzip_export_batch_download_all_combine_dedup_and_fast_excel_ui(self):
+        import gzip
+        from core.models import ChatMessage
+
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+
+        # 1. /api/summary/download-all merges all group summaries into one downloadable Markdown/WeChat file,
+        #    and combine_summary_job deduplicates repeated calls at 0 extra LLM tokens.
+        job_id = "job-v112-batch"
+        self.manager.summary_jobs[job_id] = {
+            "id": job_id,
+            "status": "completed",
+            "provider_id": "p1",
+            "results": {
+                "g1@chatroom": {
+                    "summary": {
+                        "group_name": "研发群",
+                        "start": "2026-09-17 00:00:00",
+                        "end": "2026-09-17 23:59:00",
+                        "message_count": 10,
+                        "core_summary": "张三确认上线。",
+                        "topics": [], "decisions": [], "action_items": [],
+                        "highlights": [], "links_files": [], "open_questions": [],
+                        "active_members": [{"name": "张三", "contribution": "确认上线"}],
+                    },
+                    "markdown": "# 研发群总结\n\n张三确认上线。",
+                    "wechat_text": "📋【研发群】张三确认上线。",
+                },
+                "g2@chatroom": {
+                    "summary": {
+                        "group_name": "运营群",
+                        "start": "2026-09-17 00:00:00",
+                        "end": "2026-09-17 23:59:00",
+                        "message_count": 8,
+                        "core_summary": "李四准备公告。",
+                        "topics": [], "decisions": [], "action_items": [],
+                        "highlights": [], "links_files": [], "open_questions": [], "active_members": [],
+                    },
+                    "markdown": "# 运营群总结\n\n李四准备公告。",
+                    "wechat_text": "📋【运营群】李四准备公告。",
+                },
+            },
+            "errors": {},
+        }
+        st_all, hdr_all, body_all = self._raw_request(
+            "GET", f"/api/summary/download-all?id={job_id}&format=md", headers={"X-Session-Token": self.token},
+        )
+        self.assertEqual(st_all, 200)
+        self.assertIn("text/markdown", hdr_all.get("Content-Type", ""))
+        all_text = body_all.decode("utf-8")
+        self.assertIn("研发群总结", all_text)
+        self.assertIn("运营群总结", all_text)
+
+        st_anon, _, body_anon = self._raw_request(
+            "GET", f"/api/summary/download-all?id={job_id}&format=wechat&anonymize=1", headers={"X-Session-Token": self.token},
+        )
+        self.assertEqual(st_anon, 200)
+        anon_text = body_anon.decode("utf-8")
+        self.assertNotIn("张三", anon_text)
+
+        combine_calls = {"n": 0}
+
+        class MockCombineClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat"}
+
+            def chat(self, _s, _u):
+                combine_calls["n"] += 1
+                return {
+                    "content": json.dumps({"core_summary": "研发与运营同步完成。"}, ensure_ascii=False),
+                    "usage": {"total_tokens": 45},
+                }
+
+        with patch.object(self.manager, "_client", return_value=MockCombineClient()):
+            r1 = self.manager.combine_summary_job(job_id, provider_id="p1")
+            r2 = self.manager.combine_summary_job(job_id, provider_id="p1")
+            r3 = self.manager.combine_summary_job(job_id, provider_id="p1", force_refresh=True)
+        self.assertEqual(combine_calls["n"], 2)
+        self.assertFalse(r1.get("deduplicated", False))
+        self.assertTrue(r2.get("deduplicated", False))
+        self.assertFalse(r3.get("deduplicated", False))
+
+        # 2. Streaming gzip message export works cleanly across csv/jsonl/md without giant intermediate string.
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "研发群", "member_count": 3}
+        stream_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, i % 60, i % 60), "研发群", f"成员{i % 4}", f"流式压缩导出消息 #{i}", sender_id=f"u{i % 4}")
+            for i in range(250)
+        ]
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda _gid, _gname, _s, _e, progress=None: list(stream_msgs),
+            self_display_names=lambda _gid: [],
+        )
+        st_s, hdr_s, body_s = self._raw_request(
+            "GET",
+            "/api/messages/export?group_id=g1@chatroom&start=2026-09-17T00:00&end=2026-09-17T23:59&format=jsonl",
+            headers={"X-Session-Token": self.token, "Accept-Encoding": "gzip"},
+        )
+        self.assertEqual(st_s, 200)
+        self.assertEqual(hdr_s.get("Content-Encoding"), "gzip")
+        raw_jsonl = gzip.decompress(body_s).decode("utf-8").splitlines()
+        self.assertEqual(len(raw_jsonl), 250)
+
+        # 3. Frontend exposes fast summary-only Excel button, batch download-all link, and token-savings badge.
+        _, _, html_b = self._raw_request("GET", "/")
+        self.assertIn('id="btnExcelFast"', html_b.decode("utf-8"))
+        _, _, js_b = self._raw_request("GET", "/app.js")
+        js_t = js_b.decode("utf-8")
+        self.assertIn("/api/summary/download-all", js_t)
+        self.assertIn("token_savings", js_t)
+        self.assertIn("include_messages", js_t)
+
+        # 4. Cached historical day & multi-day period Excel export run directly from SQLite cache
+        #    (<2ms, zero WeChat DB reads even if WeChat is disconnected!), and MCP advertises concise template.
+        from core.models import GroupDailySummary, MemberDailyStat
+        from core.mcp_server import MCP_TOOLS
+
+        self.manager.storage.replace_daily_summary(
+            "g1@chatroom",
+            GroupDailySummary(
+                group_name="研发群",
+                date_str="2026-09-10",
+                total_messages=12,
+                total_members_spoke=2,
+                total_words=240,
+                peak_hour=10,
+                peak_hour_count=7,
+                member_stats=[MemberDailyStat(nickname="张三", member_key="k1", message_count=8, total_words=180, ratio=0.67, rank=1)],
+                hourly_distribution={h: (7 if h == 10 else 0) for h in range(24)},
+            ),
+        )
+        # Disconnect WeChat reader completely to prove zero WeChat DB touches on cached fast path!
+        self.manager.reader = SimpleNamespace(connected=False)
+        with patch("gui.server.os.startfile", create=True):
+            st_hist, _, body_hist = self._raw_request(
+                "POST",
+                "/api/report/excel",
+                body=json.dumps({"group_id": "g1@chatroom", "date": "2026-09-10", "include_messages": False}).encode("utf-8"),
+                headers=auth,
+            )
+            self.assertEqual(st_hist, 200)
+            hist_data = json.loads(body_hist.decode("utf-8"))
+            self.assertTrue(hist_data["success"])
+            self.assertTrue(hist_data["cached_fast_path"])
+
+            st_per, _, body_per = self._raw_request(
+                "POST",
+                "/api/report/excel",
+                body=json.dumps({"group_id": "g1@chatroom", "days": 30, "include_messages": False}).encode("utf-8"),
+                headers=auth,
+            )
+            self.assertEqual(st_per, 200)
+            per_data = json.loads(body_per.decode("utf-8"))
+            self.assertTrue(per_data["success"])
+            self.assertTrue(per_data["cached_fast_path"])
+
+        sum_tool = next(t for t in MCP_TOOLS if t["name"] == "summarize_group")
+        self.assertIn("concise", sum_tool["inputSchema"]["properties"]["template_id"]["description"])
+        self.assertIn("Promise.all([", js_t)
+
+        # 5. Static dashboard assets are served from RAM cache with pre-compressed gzip (~4x smaller) + 304 ETag.
+        st_gz_js, hdr_gz_js, body_gz_js = self._raw_request(
+            "GET", "/app.js", headers={"Accept-Encoding": "gzip"},
+        )
+        self.assertEqual(st_gz_js, 200)
+        self.assertEqual(hdr_gz_js.get("Content-Encoding"), "gzip")
+        raw_js = gzip.decompress(body_gz_js)
+        self.assertLess(len(body_gz_js), len(raw_js) // 3)
+        st_304, _, body_304 = self._raw_request(
+            "GET", "/app.js", headers={"If-None-Match": hdr_gz_js.get("ETag", "")},
+        )
+        self.assertEqual(st_304, 304)
+        self.assertEqual(body_304, b"")
+
+        # 6. get_meta_by_prefixes loads all group summary bookmarks in 1 SQLite query,
+        #    and search_messages bounded top-K heap returns exact newest `limit` hits.
+        self.manager.storage.set_meta("last_manual_summary_end:g1@chatroom", "2026-09-17T18:00")
+        self.manager.storage.set_meta("last_summary_success:g1@chatroom", "2026-09-17T23:30")
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "研发群", "member_count": 3}
+        bm = self.manager.get_summary_bookmarks()
+        self.assertEqual(bm.get("g1@chatroom"), "2026-09-17T23:30")
+
+        many_hits = [
+            ChatMessage(datetime(2026, 9, 17, 10, i // 60, i % 60), "研发群", f"成员{i % 3}", f"发版进度第 {i} 条", sender_id=f"u{i % 3}")
+            for i in range(120)
+        ]
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda _gid, _gname, _s, _e, progress=None: list(many_hits),
+            self_display_names=lambda _gid: [],
+        )
+        search_out = self.manager.search_messages(
+            ["g1@chatroom"], datetime(2026, 9, 17, 0, 0), datetime(2026, 9, 17, 23, 59), "发版进度", limit=15,
+        )
+        self.assertEqual(search_out["total_matched"], 120)
+        self.assertTrue(search_out["truncated"])
+        self.assertEqual(len(search_out["results"]), 15)
+        self.assertIn("第 119 条", search_out["results"][0]["content"])
+        self.assertIn("第 105 条", search_out["results"][-1]["content"])
+
+        # 7. /api/summary/download-all?format=html returns TOC-navigated multi-group HTML report,
+        #    and UI exposes resource CSV export & batch HTML download hooks.
+        st_h, hdr_h, body_h = self._raw_request(
+            "GET", f"/api/summary/download-all?id={job_id}&format=html", headers={"X-Session-Token": self.token},
+        )
+        self.assertEqual(st_h, 200)
+        self.assertIn("text/html", hdr_h.get("Content-Type", ""))
+        h_text = body_h.decode("utf-8")
+        self.assertIn('href="#grp-0"', h_text)
+        self.assertIn("研发群", h_text)
+        self.assertIn("运营群", h_text)
+
+        _, _, html_b3 = self._raw_request("GET", "/")
+        self.assertIn('id="btnExportResourcesCsv"', html_b3.decode("utf-8"))
+        _, _, js_b3 = self._raw_request("GET", "/app.js")
+        js_t3 = js_b3.decode("utf-8")
+        self.assertIn("exportResourcesCsv", js_t3)
+        self.assertIn("&format=html", js_t3)
+
+        # 8. Wave 13: lightweight get_summary_job_status + gzipped large JSON response + DPAPI atomic replace retry.
+        st_snap = self.manager.get_summary_job_status(job_id)
+        self.assertIsNotNone(st_snap)
+        self.assertEqual(st_snap["status"], "completed")
+        self.assertNotIn("results", st_snap)
+
+        # Large /api/summary/job response with Accept-Encoding: gzip compresses transparently.
+        with self.manager._summary_job_lock:
+            self.manager.summary_jobs[job_id]["results"]["g1@chatroom"]["markdown"] = "重复压测报告内容\n" * 1500
+        st_gz, hdr_gz, body_gz = self._raw_request(
+            "GET",
+            f"/api/summary/job?id={job_id}",
+            headers={"X-Session-Token": self.token, "Accept-Encoding": "gzip"},
+        )
+        self.assertEqual(st_gz, 200)
+        self.assertEqual(hdr_gz.get("Content-Encoding", "").lower(), "gzip")
+        parsed_gz = json.loads(gzip.decompress(body_gz).decode("utf-8"))
+        self.assertEqual(parsed_gz["status"], "completed")
+
+        # 9. Wave 14: frontend anti-FOUC, in-flight polling guards, poster canvas cap, print CSS & dark WCAG contrast.
+        _, _, css_b = self._raw_request("GET", "/style.css")
+        css_t = css_b.decode("utf-8")
+        self.assertIn("@media print", css_t)
+        self.assertIn("content-visibility:visible!important", css_t)
+        self.assertIn(".mode-tab.active{background:var(--ds-blue);color:var(--ds-on)", css_t)
+        _, _, js_b4 = self._raw_request("GET", "/app.js")
+        js_t4 = js_b4.decode("utf-8")
+        self.assertIn("statusInFlight", js_t4)
+        self.assertIn("liveInFlight", js_t4)
+        self.assertIn("resourceSeq", js_t4)
+        self.assertIn("searchSeq", js_t4)
+        self.assertIn("URL.revokeObjectURL", js_t4)
+
+        # 10. Wave 15: event-driven should_exit/wait_for_exit wakes immediately & build script uses --optimize 2.
+        from pathlib import Path
+
+        self.manager.should_exit = False
+        self.assertFalse(self.manager.wait_for_exit(0.001))
+        self.manager.should_exit = True
+        self.assertTrue(self.manager.wait_for_exit(0.01))
+        self.manager.should_exit = False
+        build_ps1 = (Path(__file__).resolve().parent.parent / "tools" / "build_portable.ps1").read_text(encoding="utf-8")
+        self.assertIn('"--optimize", "2"', build_ps1)
+
+        # 11. Wave 17: de-cluttered .export-dropdown menu & diagnostics https_pool_reused_count telemetry.
+        _, _, js_b5 = self._raw_request("GET", "/app.js")
+        js_t5 = js_b5.decode("utf-8")
+        self.assertIn('details class="export-dropdown"', js_t5)
+        self.assertIn("导出 / 脱敏", js_t5)
+        _, _, diag_b = self._raw_request("GET", "/api/diagnostics", headers={"X-Session-Token": self.token})
+        diag_json = json.loads(diag_b.decode("utf-8"))
+        self.assertIn("https_pool_reused_count", diag_json)
+
 
 if __name__ == "__main__":
     unittest.main()

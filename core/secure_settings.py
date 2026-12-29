@@ -9,6 +9,7 @@ import os
 import secrets
 import shutil
 import threading
+import time
 import urllib.parse
 import uuid
 from ctypes import wintypes
@@ -105,36 +106,60 @@ def _blob(data: bytes):
     return _DataBlob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_byte))), buffer
 
 
+_DPAPI_DLLS_LOCK = threading.Lock()
+_DPAPI_DLLS = None
+
+
+def _atomic_replace(tmp: Path, target: Path) -> None:
+    """Replace target with tmp, retrying briefly on transient Windows AV/indexer PermissionError."""
+    delays = (0.02, 0.05, 0.1, 0.15)
+    for idx, delay in enumerate(delays):
+        try:
+            os.replace(tmp, target)
+            return
+        except PermissionError:
+            if idx + 1 >= len(delays):
+                raise
+            time.sleep(delay)
+
+
 def _win32_dpapi_funcs():
     """Return crypt32/kernel32 functions with explicit 64-bit-safe argtypes and restype."""
-    crypt32 = ctypes.windll.crypt32
-    kernel32 = ctypes.windll.kernel32
+    global _DPAPI_DLLS
+    if _DPAPI_DLLS is not None:
+        return _DPAPI_DLLS
+    with _DPAPI_DLLS_LOCK:
+        if _DPAPI_DLLS is not None:
+            return _DPAPI_DLLS
+        crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
-    crypt32.CryptProtectData.argtypes = [
-        ctypes.POINTER(_DataBlob),
-        wintypes.LPCWSTR,
-        ctypes.POINTER(_DataBlob),
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        ctypes.POINTER(_DataBlob),
-    ]
-    crypt32.CryptProtectData.restype = wintypes.BOOL
+        crypt32.CryptProtectData.argtypes = [
+            ctypes.POINTER(_DataBlob),
+            wintypes.LPCWSTR,
+            ctypes.POINTER(_DataBlob),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(_DataBlob),
+        ]
+        crypt32.CryptProtectData.restype = wintypes.BOOL
 
-    crypt32.CryptUnprotectData.argtypes = [
-        ctypes.POINTER(_DataBlob),
-        ctypes.POINTER(wintypes.LPWSTR),
-        ctypes.POINTER(_DataBlob),
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        ctypes.POINTER(_DataBlob),
-    ]
-    crypt32.CryptUnprotectData.restype = wintypes.BOOL
+        crypt32.CryptUnprotectData.argtypes = [
+            ctypes.POINTER(_DataBlob),
+            ctypes.POINTER(wintypes.LPWSTR),
+            ctypes.POINTER(_DataBlob),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(_DataBlob),
+        ]
+        crypt32.CryptUnprotectData.restype = wintypes.BOOL
 
-    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
-    kernel32.LocalFree.restype = ctypes.c_void_p
-    return crypt32, kernel32
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+        _DPAPI_DLLS = (crypt32, kernel32)
+        return _DPAPI_DLLS
 
 
 def protect_bytes(data: bytes) -> bytes:
@@ -153,7 +178,7 @@ def protect_bytes(data: bytes) -> bytes:
         _CRYPTPROTECT_UI_FORBIDDEN,
         ctypes.byref(out_blob),
     ):
-        raise ctypes.WinError()
+        raise ctypes.WinError(ctypes.get_last_error())
     try:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
@@ -176,7 +201,7 @@ def unprotect_bytes(data: bytes) -> bytes:
         _CRYPTPROTECT_UI_FORBIDDEN,
         ctypes.byref(out_blob),
     ):
-        raise ctypes.WinError()
+        raise ctypes.WinError(ctypes.get_last_error())
     try:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
@@ -308,13 +333,18 @@ class SettingsStore:
             if secrets_changed and not self._secrets_load_failed:
                 self._save_secrets(force=True)
 
-    def _backup_corrupted_secrets(self) -> None:
-        backup = self.secrets_path.with_suffix(self.secrets_path.suffix + ".bak")
+    def _backup_corrupted_secrets(self) -> Optional[Path]:
+        if not self.secrets_path.exists():
+            return None
+        legacy_bak = self.secrets_path.with_suffix(self.secrets_path.suffix + ".bak")
+        ts_bak = self.secrets_path.with_name(f"{self.secrets_path.name}.corrupt.{int(time.time())}.bak")
+        target = legacy_bak if not legacy_bak.exists() else ts_bak
         try:
-            if self.secrets_path.exists() and not backup.exists():
-                shutil.copy2(self.secrets_path, backup)
+            shutil.copy2(self.secrets_path, target)
+            return target
         except OSError as exc:
             LOGGER.debug("备份敏感配置文件失败：%s", exc)
+            return None
 
     def _repair_provider_settings(self) -> Tuple[bool, bool]:
         """Migrate accidentally plaintext API keys / proxy credentials out of settings.json."""
@@ -367,7 +397,7 @@ class SettingsStore:
         tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, path)
+            _atomic_replace(tmp, path)
         except Exception:
             tmp.unlink(missing_ok=True)
             raise
@@ -381,12 +411,15 @@ class SettingsStore:
             if self._secrets_load_failed and not force:
                 LOGGER.warning("跳过覆盖无法解密的 secrets.bin，等待用户显式更新凭据")
                 return
+            if self._secrets_load_failed and force:
+                # Always preserve a timestamped snapshot of the unreadable secrets.bin before overwriting.
+                self._backup_corrupted_secrets()
             self.secrets_path.parent.mkdir(parents=True, exist_ok=True)
             encrypted = protect_bytes(json.dumps(self._secrets, ensure_ascii=False).encode("utf-8"))
             tmp = self.secrets_path.with_name(f"{self.secrets_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             try:
                 tmp.write_bytes(encrypted)
-                os.replace(tmp, self.secrets_path)
+                _atomic_replace(tmp, self.secrets_path)
             except Exception:
                 tmp.unlink(missing_ok=True)
                 raise
@@ -516,7 +549,7 @@ class SettingsStore:
                 secret_changed = True
             self._save_settings()
             if secret_changed:
-                self._save_secrets(force=True)
+                self._save_secrets(force=bool(rotate_token))
             return {
                 "mcp_enabled": bool(self._settings.get("mcp_enabled", False)),
                 "mcp_redact_pii": bool(self._settings.get("mcp_redact_pii", True)),

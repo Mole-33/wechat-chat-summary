@@ -8,6 +8,7 @@ import csv
 import ctypes
 import gzip
 import hashlib
+import heapq
 import hmac
 import io
 import json
@@ -56,6 +57,7 @@ from core.summarizer import (
     list_summary_templates,
     parse_pasted_chat_text,
     resolve_template_meta,
+    summaries_to_html,
     summarize_messages,
     summary_to_html,
     summary_to_markdown,
@@ -100,6 +102,43 @@ if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
     STATIC_DIR = (Path(sys._MEIPASS) / "gui" / "static").resolve()
 else:
     STATIC_DIR = (Path(__file__).resolve().parent / "static").resolve()
+
+_STATIC_COMPRESSIBLE_MIMES = frozenset({
+    "text/html", "text/css", "text/javascript", "text/plain",
+    "application/javascript", "application/x-javascript",
+    "application/json", "image/svg+xml",
+})
+_STATIC_CACHE_LOCK = threading.Lock()
+_STATIC_ASSET_CACHE: Dict[str, tuple[int, int, str, str, bytes, Optional[bytes]]] = {}
+
+
+def _load_static_asset_cached(file_path: Path) -> tuple[str, str, bytes, Optional[bytes]]:
+    """Cache static dashboard files + pre-compressed gzip bytes in RAM keyed by (mtime_ns, size)."""
+    stat = file_path.stat()
+    key = str(file_path)
+    mtime_ns, size = stat.st_mtime_ns, stat.st_size
+    with _STATIC_CACHE_LOCK:
+        cached = _STATIC_ASSET_CACHE.get(key)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+            return cached[2], cached[3], cached[4], cached[5]
+    etag = f'W/"{mtime_ns:x}-{size:x}"'
+    mime = mimetypes.guess_type(key)[0] or "application/octet-stream"
+    content_type = (
+        f"{mime}; charset=utf-8"
+        if mime.startswith("text/") or mime in _STATIC_COMPRESSIBLE_MIMES
+        else mime
+    )
+    raw = file_path.read_bytes()
+    gz = (
+        gzip.compress(raw, compresslevel=6)
+        if (len(raw) >= 1024 and (mime.startswith("text/") or mime in _STATIC_COMPRESSIBLE_MIMES))
+        else None
+    )
+    with _STATIC_CACHE_LOCK:
+        if len(_STATIC_ASSET_CACHE) >= 64:
+            _STATIC_ASSET_CACHE.clear()
+        _STATIC_ASSET_CACHE[key] = (mtime_ns, size, etag, content_type, raw, gz)
+    return etag, content_type, raw, gz
 
 
 def _parse_datetime(value: str, field: str) -> datetime:
@@ -325,7 +364,7 @@ class GUIStateManager:
         self._watch_last_notified: Dict[tuple[str, str], float] = {}
         self.monitor_error = ""
         self.is_monitoring = False
-        self.should_exit = False
+        self._exit_event = threading.Event()
         self.startup_state = "idle"
         self.startup_message = ""
         self._startup_restore_started = False
@@ -404,6 +443,31 @@ class GUIStateManager:
             "latest_summary_job_id": self.latest_summary_job_id(),
         }
 
+    @property
+    def should_exit(self) -> bool:
+        ev = getattr(self, "_exit_event", None)
+        if ev is not None:
+            return ev.is_set()
+        return bool(self.__dict__.get("_should_exit_fallback", False))
+
+    @should_exit.setter
+    def should_exit(self, value: bool) -> None:
+        ev = getattr(self, "_exit_event", None)
+        if ev is None:
+            ev = threading.Event()
+            self._exit_event = ev
+        if value:
+            ev.set()
+        else:
+            ev.clear()
+
+    def wait_for_exit(self, timeout: Optional[float] = None) -> bool:
+        """Block efficiently until shutdown is requested (eliminates 2Hz busy-sleep wakeups)."""
+        ev = getattr(self, "_exit_event", None)
+        if ev is None:
+            return False
+        return ev.wait(timeout)
+
     def _ensure_summary_job_state(self) -> None:
         if not hasattr(self, "summary_jobs"):
             self.summary_jobs = {}
@@ -426,7 +490,27 @@ class GUIStateManager:
         self._ensure_summary_job_state()
         with self._summary_job_lock:
             job = self.summary_jobs.get(job_id)
-            return copy.deepcopy(job) if job is not None else None
+            if job is None:
+                return None
+            # Each job["results"][gid] entry is replaced atomically and never mutated in place;
+            # shallow-copying the top-level dict avoids deep-copying hundreds of KB under the lock every 1s poll.
+            snap = dict(job)
+            snap["results"] = dict(job.get("results") or {})
+            snap["errors"] = dict(job.get("errors") or {})
+            snap["group_names"] = list(job.get("group_names") or [])
+            return snap
+
+    def get_summary_job_status(self, job_id: str) -> Optional[Dict[str, Any]]:
+        """Lightweight status-only snapshot for scheduler polling without copying summary payloads."""
+        self._ensure_summary_job_state()
+        with self._summary_job_lock:
+            job = self.summary_jobs.get(job_id)
+            if job is None:
+                return None
+            return {
+                "status": job.get("status"),
+                "errors": dict(job.get("errors") or {}),
+            }
 
     def get_summary_result(self, job_id: str, group_id: str) -> Optional[Dict[str, Any]]:
         self._ensure_summary_job_state()
@@ -935,19 +1019,47 @@ class GUIStateManager:
         group_name: str = "",
         event: str = "summary",
     ) -> None:
-        def _run() -> None:
-            try:
-                self.push_webhook(
-                    title,
-                    markdown,
-                    plain_text=plain_text,
-                    group_name=group_name,
-                    event=event,
-                )
-            except Exception as exc:
-                LOGGER.warning("后台 Webhook 推送失败（已忽略）：%s", exc)
+        """Queue async webhook dispatches through one paced worker to prevent burst QPS rate-limit drops."""
+        import queue as _queue
 
-        threading.Thread(target=_run, name="wx-webhook-push", daemon=True).start()
+        with self._lock:
+            wq = getattr(self, "_webhook_queue", None)
+            if wq is None:
+                wq = _queue.Queue(maxsize=64)
+                self._webhook_queue = wq
+
+                def _drain() -> None:
+                    while not getattr(self, "should_exit", False):
+                        try:
+                            item = wq.get(timeout=1.0)
+                        except _queue.Empty:
+                            continue
+                        try:
+                            self.push_webhook(
+                                item["title"],
+                                item["markdown"],
+                                plain_text=item["plain_text"],
+                                group_name=item["group_name"],
+                                event=item["event"],
+                            )
+                        except Exception as exc:
+                            LOGGER.warning("后台 Webhook 推送失败（已忽略）：%s", exc)
+                        finally:
+                            wq.task_done()
+                        if not wq.empty() and not getattr(self, "should_exit", False):
+                            time.sleep(0.4)
+
+                threading.Thread(target=_drain, name="wx-webhook-worker", daemon=True).start()
+        try:
+            wq.put_nowait({
+                "title": title,
+                "markdown": markdown,
+                "plain_text": plain_text,
+                "group_name": group_name,
+                "event": event,
+            })
+        except _queue.Full:
+            LOGGER.warning("后台 Webhook 推送队列已满（64 条），丢弃最新一条以防止积压")
 
     def push_webhook(
         self,
@@ -995,18 +1107,19 @@ class GUIStateManager:
         )
 
     def combine_summary_job(
-        self, job_id: str, provider_id: str = "", custom_prompt: str = "",
+        self, job_id: str, provider_id: str = "", custom_prompt: str = "", *, force_refresh: bool = False,
     ) -> Dict[str, Any]:
-        """Generate and attach a cross-group consolidated executive briefing for a multi-group job."""
+        """Generate and attach a cross-group consolidated executive briefing (0-Token dedup on repeat calls)."""
         job = self.get_summary_job(job_id)
         if not job:
             raise ValueError("未找到总结任务")
         results = job.get("results") or {}
-        source_summaries = [
-            item.get("summary")
+        source_pairs = [
+            (gid, item.get("summary"))
             for gid, item in results.items()
             if gid != "__combined__" and isinstance(item, dict) and isinstance(item.get("summary"), dict)
         ]
+        source_summaries = [s for _, s in source_pairs]
         if len(source_summaries) < 2:
             raise ValueError("当前任务至少需要 2 个群聊总结才能生成跨群联合总览")
         effective_provider = (
@@ -1015,6 +1128,21 @@ class GUIStateManager:
             or str(self.settings.get("active_provider_id", "") or "").strip()
         )
         client = self._client(effective_provider, require_model=True)
+        model_tag = str((getattr(client, "profile", {}) or {}).get("model") or "").strip()
+        combine_key = (
+            tuple(sorted(gid for gid, _ in source_pairs)),
+            str(custom_prompt or "").strip(),
+            model_tag,
+        )
+        if not force_refresh:
+            with self._summary_job_lock:
+                live_job = self.summary_jobs.get(job_id)
+                existing_comb = (live_job.get("results") or {}).get("__combined__") if live_job else None
+                if existing_comb and live_job.get("_combine_key") == combine_key:
+                    reused = copy.deepcopy(existing_comb)
+                    if isinstance(reused.get("summary"), dict):
+                        reused["summary"]["deduplicated"] = True
+                    return {"success": True, "group_id": "__combined__", "deduplicated": True, "result": reused}
         merged = combine_group_summaries(client, source_summaries, custom_prompt=custom_prompt)
         entry = {
             "summary": merged,
@@ -1025,6 +1153,7 @@ class GUIStateManager:
             live_job = self.summary_jobs.get(job_id)
             if live_job is not None:
                 live_job.setdefault("results", {})["__combined__"] = entry
+                live_job["_combine_key"] = combine_key
         return {"success": True, "group_id": "__combined__", "result": copy.deepcopy(entry)}
 
     def retry_summary_group(self, job_id: str, group_id: str) -> Dict[str, Any]:
@@ -1370,23 +1499,33 @@ class GUIStateManager:
         summary = None
         hot_words: List[Dict[str, Any]] = []
         interactions: List[Dict[str, Any]] = []
+        messages: Optional[List[Any]] = None
         with self._db_lock:
             if self.reader.connected:
                 messages = self.reader.read_range(group_id, group["name"], start, end)
+        # Release _db_lock before CPU-heavy stats/hot-words/interactions computation so live
+        # monitoring and concurrent AI summary reads are never stalled.
+        if messages is not None:
+            try:
+                is_sys = self.engine.is_system_message
+                valid_msgs = self._apply_noise_filters([
+                    m for m in messages if not is_sys(m.content, m.msg_type)
+                ])
+                summary = self.engine.compute_daily_summary(
+                    valid_msgs, group["name"], day, assume_filtered=True,
+                )
+                hot_words = extract_hot_words(valid_msgs, top_n=12)
+                interactions = extract_interactions(valid_msgs, top_n=8)
                 try:
-                    messages = self._apply_noise_filters(messages)
-                    summary = self.engine.compute_daily_summary(messages, group["name"], day)
+                    self.storage.replace_daily_summary(
+                        group_id, summary, hot_words=hot_words or None,
+                    )
+                except TypeError:
                     self.storage.replace_daily_summary(group_id, summary)
-                    valid_msgs = [
-                        m for m in messages
-                        if not self.engine.is_system_message(m.content, m.msg_type)
-                    ]
-                    hot_words = extract_hot_words(valid_msgs, top_n=12)
-                    interactions = extract_interactions(valid_msgs, top_n=8)
                     if hot_words and hasattr(self.storage, "replace_daily_topics"):
                         self.storage.replace_daily_topics(group_id, day, hot_words)
-                finally:
-                    messages.clear()
+            finally:
+                messages.clear()
         if summary is None:
             summary = self.storage.get_daily_summary(group_id, day)
         if summary is None:
@@ -1505,7 +1644,20 @@ class GUIStateManager:
                 if gid:
                     group_ids.append(gid)
         bookmarks: Dict[str, str] = {}
-        for gid in dict.fromkeys(group_ids):
+        unique_gids = list(dict.fromkeys(group_ids))
+        if not unique_gids:
+            return bookmarks
+        batch_loader = getattr(storage, "get_meta_by_prefixes", None)
+        if callable(batch_loader):
+            meta_map = batch_loader(("last_manual_summary_end:", "last_summary_success:")) or {}
+            for gid in unique_gids:
+                c1 = str(meta_map.get(f"last_manual_summary_end:{gid}", "") or "").strip()
+                c2 = str(meta_map.get(f"last_summary_success:{gid}", "") or "").strip()
+                best = c1 if c1 >= c2 else c2
+                if best:
+                    bookmarks[gid] = best
+            return bookmarks
+        for gid in unique_gids:
             candidates = [
                 str(storage.get_meta(f"last_manual_summary_end:{gid}", "") or "").strip(),
                 str(storage.get_meta(f"last_summary_success:{gid}", "") or "").strip(),
@@ -1538,46 +1690,60 @@ class GUIStateManager:
         if not self.reader.connected:
             raise RuntimeError("请先连接微信账号")
         cap = max(1, min(int(limit or 200), 300))
-        matched_rows: List[Dict[str, Any]] = []
+        # Maintain a bounded min-heap of size `cap` so 50K+ hits only format & allocate dicts for top `cap` rows.
+        top_heap: List[tuple] = []
+        seq = 0
+        total_matched = 0
         sender_counts: Dict[str, int] = {}
         sender_needle = clean_sender.casefold()
         self_wxid = str(self.account_info.get("wxid") or "").strip()
         engine = getattr(self, "engine", None)
+        is_sys = engine.is_system_message if engine is not None else None
         for gid in group_ids:
             group = self._group(gid)
+            gname = group["name"]
             with self._db_lock:
                 if not self.reader.connected:
                     raise RuntimeError("微信数据库已断开，请重新连接")
-                messages = self.reader.read_range(gid, group["name"], start, end)
+                messages = self.reader.read_range(gid, gname, start, end)
             try:
-                if engine is not None:
+                if is_sys is not None and sender_needle:
                     messages = [
                         m for m in messages
-                        if not engine.is_system_message(m.content, m.msg_type)
+                        if not is_sys(m.content, m.msg_type)
+                        and sender_needle in str(m.sender_nickname or "").casefold()
                     ]
+                elif is_sys is not None:
+                    messages = [m for m in messages if not is_sys(m.content, m.msg_type)]
+                elif sender_needle:
+                    messages = [m for m in messages if sender_needle in str(m.sender_nickname or "").casefold()]
                 messages = self._apply_noise_filters(messages)
-                hits = filter_messages_by_keyword(messages, clean_keyword) if clean_keyword else list(messages)
-                if sender_needle:
-                    hits = [
-                        m for m in hits
-                        if sender_needle in str(m.sender_nickname or "").casefold()
-                    ]
+                hits = filter_messages_by_keyword(messages, clean_keyword) if clean_keyword else messages
                 for msg in hits:
                     nick = str(msg.sender_nickname or "未知成员")
                     sender_counts[nick] = sender_counts.get(nick, 0) + 1
-                    matched_rows.append({
-                        "group_id": gid,
-                        "group": group["name"],
-                        "time": msg.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
-                        "timestamp": msg.timestamp.isoformat(timespec="seconds"),
-                        "sender": nick,
-                        "content": msg.content,
-                        "is_self": bool(self_wxid and msg.sender_id == self_wxid),
-                    })
+                    total_matched += 1
+                    seq += 1
+                    entry = (msg.timestamp, seq, gid, gname, nick, msg.content, msg.sender_id)
+                    if len(top_heap) < cap:
+                        heapq.heappush(top_heap, entry)
+                    elif entry[:2] > top_heap[0][:2]:
+                        heapq.heapreplace(top_heap, entry)
             finally:
                 messages.clear()
-        matched_rows.sort(key=lambda item: item.get("timestamp", ""), reverse=True)
-        total_matched = len(matched_rows)
+        top_heap.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        matched_rows = [
+            {
+                "group_id": gid,
+                "group": gname,
+                "time": _fast_dt_str(ts),
+                "timestamp": f"{ts.year:04d}-{ts.month:02d}-{ts.day:02d}T{ts.hour:02d}:{ts.minute:02d}:{ts.second:02d}",
+                "sender": nick,
+                "content": content,
+                "is_self": bool(self_wxid and sid == self_wxid),
+            }
+            for ts, _s, gid, gname, nick, content, sid in top_heap
+        ]
         top_senders = [
             {"sender": name, "count": cnt}
             for name, cnt in sorted(sender_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
@@ -1589,7 +1755,7 @@ class GUIStateManager:
             "total_matched": total_matched,
             "truncated": total_matched > cap,
             "senders": top_senders,
-            "results": matched_rows[:cap],
+            "results": matched_rows,
         }
 
     def ask_messages(
@@ -1814,6 +1980,168 @@ class GUIStateManager:
         finally:
             rows.clear()
 
+    def export_messages_bytes(
+        self,
+        group_ids: List[str],
+        start: datetime,
+        end: datetime,
+        *,
+        fmt: str = "md",
+        keyword: str = "",
+        sender: str = "",
+        accept_gzip: bool = False,
+    ) -> tuple[bytes, str, str, str, bool]:
+        """Stream-serialize chat log export directly into UTF-8 or gzip bytes without multi-copy RAM spikes."""
+        fmt_clean = str(fmt or "md").strip().lower()
+        if fmt_clean == "json" or not accept_gzip:
+            text, ext, mime, safe = self.export_messages_text(
+                group_ids, start, end, fmt=fmt_clean, keyword=keyword, sender=sender,
+            )
+            body = text.encode("utf-8")
+            del text
+            use_gzip = accept_gzip and len(body) >= 32_768
+            if use_gzip:
+                body = gzip.compress(body, compresslevel=1)
+            return body, ext, mime, safe, use_gzip
+
+        if end <= start:
+            raise ValueError("结束时间必须晚于开始时间")
+        group_ids = list(dict.fromkeys(str(gid).strip() for gid in (group_ids or []) if str(gid or "").strip()))
+        if not group_ids:
+            raise ValueError("请至少选择一个群聊")
+        if not self.reader.connected:
+            raise RuntimeError("请先连接微信账号")
+        engine = getattr(self, "engine", None)
+        clean_sender = str(sender or "").replace("\x00", "").strip()
+        sender_needle = clean_sender.casefold()
+        is_sys = engine.is_system_message if engine is not None else None
+        rows = []
+        names = []
+        try:
+            for gid in group_ids:
+                group = self._group(gid)
+                names.append(group["name"])
+                with self._db_lock:
+                    if not self.reader.connected:
+                        raise RuntimeError("微信数据库已断开，请重新连接")
+                    msgs = self.reader.read_range(gid, group["name"], start, end)
+                if is_sys is not None and sender_needle:
+                    msgs = [
+                        m for m in msgs
+                        if not is_sys(m.content, m.msg_type)
+                        and sender_needle in str(m.sender_nickname or "").casefold()
+                    ]
+                elif is_sys is not None:
+                    msgs = [m for m in msgs if not is_sys(m.content, m.msg_type)]
+                elif sender_needle:
+                    msgs = [m for m in msgs if sender_needle in str(m.sender_nickname or "").casefold()]
+                msgs = self._apply_noise_filters(msgs)
+                if keyword:
+                    msgs = filter_messages_by_keyword(msgs, keyword)
+                rows.extend(msgs)
+                msgs.clear()
+            if not rows:
+                raise ValueError("当前条件下没有可导出的文字消息")
+            if len(group_ids) > 1 or any(
+                (rows[i].timestamp, rows[i].id or 0) < (rows[i - 1].timestamp, rows[i - 1].id or 0)
+                for i in range(1, len(rows))
+            ):
+                rows.sort(key=lambda m: (m.timestamp, m.id or 0))
+            title = names[0] if len(names) == 1 else f"{names[0]}等{len(names)}群"
+            safe_part = _sanitize_filename_part(title, "聊天记录")
+            date_tag = f"{start:%Y-%m-%d}_{end:%Y-%m-%d}"
+            fmt_dt = _fast_dt_str
+            multi_grp = len(names) > 1
+            use_stream_gzip = len(rows) >= 200
+            raw_buf = io.BytesIO()
+            stream_ctx = (
+                gzip.GzipFile(fileobj=raw_buf, mode="wb", compresslevel=1)
+                if use_stream_gzip
+                else raw_buf
+            )
+            try:
+                tw = io.TextIOWrapper(stream_ctx, encoding="utf-8", newline="")
+                try:
+                    if fmt_clean == "csv":
+                        from core.reporter import _sanitize_excel_text
+
+                        tw.write("\ufeff")
+                        writer = csv.writer(tw, lineterminator="\r\n")
+                        writer.writerow(["序号", "发送时间", "群聊", "发言人", "消息类型", "消息内容", "字数"])
+                        sanitize = _sanitize_excel_text
+                        group_cache: Dict[str, str] = {}
+                        nick_cache: Dict[str, str] = {}
+                        type_cache: Dict[str, str] = {"text": "text", "quote": "quote", "link": "link", "file": "file"}
+                        for idx, m in enumerate(rows, 1):
+                            g = group_cache.get(m.group_name)
+                            if g is None:
+                                g = sanitize(m.group_name)
+                                group_cache[m.group_name] = g
+                            n = nick_cache.get(m.sender_nickname)
+                            if n is None:
+                                n = sanitize(m.sender_nickname)
+                                nick_cache[m.sender_nickname] = n
+                            t = type_cache.get(m.msg_type)
+                            if t is None:
+                                t = sanitize(m.msg_type)
+                                type_cache[m.msg_type] = t
+                            writer.writerow((idx, fmt_dt(m.timestamp), g, n, t, sanitize(m.content), m.word_count))
+                        ext, mime, safe = "csv", "text/csv; charset=utf-8", f"{safe_part}_{date_tag}_记录.csv"
+                    elif fmt_clean == "jsonl":
+                        dumps = json.dumps
+                        for m in rows:
+                            tw.write(dumps(
+                                {
+                                    "group": m.group_name,
+                                    "time": fmt_dt(m.timestamp),
+                                    "sender": m.sender_nickname,
+                                    "type": m.msg_type,
+                                    "content": m.content,
+                                },
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            ))
+                            tw.write("\n")
+                        ext, mime, safe = "jsonl", "application/x-ndjson; charset=utf-8", f"{safe_part}_{date_tag}_记录.jsonl"
+                    elif fmt_clean == "txt":
+                        tw.write(f"【{title} 聊天记录】\n时间：{fmt_dt(start)} ~ {fmt_dt(end)}（共 {len(rows)} 条）\n")
+                        if keyword:
+                            tw.write(f"筛选关键词：{keyword}\n")
+                        if clean_sender:
+                            tw.write(f"筛选发言人：{clean_sender}\n")
+                        tw.write("\n")
+                        if multi_grp:
+                            for m in rows:
+                                tw.write(f"[{fmt_dt(m.timestamp)}] [{m.group_name}] {m.sender_nickname}: {m.content}\n")
+                        else:
+                            for m in rows:
+                                tw.write(f"[{fmt_dt(m.timestamp)}] {m.sender_nickname}: {m.content}\n")
+                        ext, mime, safe = "txt", "text/plain; charset=utf-8", f"{safe_part}_{date_tag}_记录.txt"
+                    else:
+                        tw.write(f"# {title} 聊天记录\n\n")
+                        tw.write(
+                            f"> 时间：{fmt_dt(start)} 至 {fmt_dt(end)} · 共 {len(rows)} 条"
+                            + (f" · 关键词：{keyword}" if keyword else "")
+                            + (f" · 发言人：{clean_sender}" if clean_sender else "")
+                            + "\n\n"
+                        )
+                        if multi_grp:
+                            for m in rows:
+                                tw.write(f"- `{fmt_dt(m.timestamp)}` **[{m.group_name}] {m.sender_nickname}**：{m.content}\n")
+                        else:
+                            for m in rows:
+                                tw.write(f"- `{fmt_dt(m.timestamp)}` **{m.sender_nickname}**：{m.content}\n")
+                        ext, mime, safe = "md", "text/markdown; charset=utf-8", f"{safe_part}_{date_tag}_记录.md"
+                    tw.flush()
+                finally:
+                    tw.detach()
+            finally:
+                if use_stream_gzip:
+                    stream_ctx.close()
+            return raw_buf.getvalue(), ext, mime, safe, use_stream_gzip
+        finally:
+            rows.clear()
+
     def start_summary_job(
         self, group_ids: List[str], start: datetime, end: datetime,
         provider_id: str, automatic: bool = False,
@@ -1911,7 +2239,9 @@ class GUIStateManager:
 
         def mark_cancelled() -> None:
             with self._summary_job_lock:
-                job = self.summary_jobs[job_id]
+                job = self.summary_jobs.get(job_id)
+                if job is None:
+                    return
                 result_count = len(job.get("results") or {})
                 job["status"] = "cancelled"
                 job["stage"] = "cancelled"
@@ -1924,7 +2254,10 @@ class GUIStateManager:
                 job["finished_at"] = datetime.now().isoformat(timespec="seconds")
 
         def worker_body():
-            job = self.summary_jobs[job_id]
+            with self._summary_job_lock:
+                job = self.summary_jobs.get(job_id)
+            if job is None:
+                return
             if is_cancelled():
                 mark_cancelled()
                 return
@@ -2025,6 +2358,8 @@ class GUIStateManager:
                         stage="summarizing",
                     )
 
+                    group_steps_map: Dict[str, Tuple[int, int]] = job.setdefault("_group_steps", {})
+
                     def progress(call_index, total_calls, text):
                         call_ratio = max(0.0, min(call_index / max(total_calls, 1), 1.0))
                         next_stage = "merging" if "合并" in str(text or "") else "summarizing"
@@ -2038,8 +2373,9 @@ class GUIStateManager:
                                 rate_hits > 0 and int(snap.get("current_limit") or 1) < int(snap.get("max_limit") or 1)
                             )
                         with self._summary_job_lock:
-                            job["completed_steps"] = int(call_index)
-                            job["total_steps"] = int(total_calls)
+                            group_steps_map[group_id] = (int(call_index), max(int(total_calls), 1))
+                            job["completed_steps"] = sum(pair[0] for pair in group_steps_map.values())
+                            job["total_steps"] = sum(pair[1] for pair in group_steps_map.values())
                             if rate_hits > 0:
                                 job["rate_limit_hits"] = max(int(job.get("rate_limit_hits") or 0), rate_hits)
                             job["rate_limited"] = in_cooldown
@@ -2220,13 +2556,14 @@ class GUIStateManager:
             except Exception as exc:
                 LOGGER.exception("总结任务意外失败：%s", job_id)
                 with self._summary_job_lock:
-                    job = self.summary_jobs[job_id]
-                    job["errors"]["_global"] = _scrub_sensitive_text(exc)
-                    job["status"] = "failed"
-                    job["stage"] = "failed"
-                    job["progress"] = 100
-                    job["message"] = "总结任务意外失败"
-                    job["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                    job = self.summary_jobs.get(job_id)
+                    if job is not None:
+                        job["errors"]["_global"] = _scrub_sensitive_text(exc)
+                        job["status"] = "failed"
+                        job["stage"] = "failed"
+                        job["progress"] = 100
+                        job["message"] = "总结任务意外失败"
+                        job["finished_at"] = datetime.now().isoformat(timespec="seconds")
             finally:
                 with self._summary_job_lock:
                     if self._current_summary_job_id == job_id:
@@ -2312,19 +2649,37 @@ class GUIStateManager:
             for group_id, start in runnable:
                 if self.should_exit:
                     return
-                while self.active_summary_job_id() and not self.should_exit:
-                    if wait_tick():
+                job_id = ""
+                while not self.should_exit:
+                    while self.active_summary_job_id() and not self.should_exit:
+                        if wait_tick():
+                            return
+                    if self.should_exit or not self.settings.get("schedule_enabled", False) or not self.reader.connected:
                         return
-                if self.should_exit:
-                    return
-                try:
-                    job_id = self.start_summary_job([group_id], start, now, provider_id, automatic=True)
-                except Exception as exc:
-                    last_error_text = str(exc)
-                    LOGGER.exception("定时总结启动失败：%s", exc)
+                    try:
+                        job_id = self.start_summary_job([group_id], start, now, provider_id, automatic=True)
+                        break
+                    except ValueError as exc:
+                        # Retry wait cleanly if a manual summary won the TOCTOU window right before start_summary_job.
+                        if "已有总结任务正在运行" in str(exc):
+                            if wait_tick():
+                                return
+                            continue
+                        last_error_text = str(exc)
+                        LOGGER.warning("定时总结跳过（%s）：%s", group_id, exc)
+                        break
+                    except Exception as exc:
+                        last_error_text = str(exc)
+                        LOGGER.exception("定时总结启动失败：%s", exc)
+                        break
+                if not job_id:
                     continue
                 while True:
-                    job = self.get_summary_job(job_id) or {}
+                    job = (
+                        self.get_summary_job(job_id)
+                        if "get_summary_job" in getattr(self, "__dict__", {})
+                        else self.get_summary_job_status(job_id)
+                    ) or {}
                     if job.get("status") not in {"queued", "running", "cancelling"} or self.should_exit:
                         if job.get("status") == "completed":
                             succeeded_any = True
@@ -2408,10 +2763,19 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
 
     def _json(self, data: Any, status: int = 200):
-        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        use_gzip = (
+            len(body) >= 16_384
+            and "gzip" in str(self.headers.get("Accept-Encoding") or "").lower()
+        )
+        if use_gzip:
+            body = gzip.compress(body, compresslevel=1)
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self._send_security_headers()
@@ -2596,6 +2960,12 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 with manager._lock:
                     groups_loaded = len(manager.groups)
                     live_buffered = len(manager.live_messages)
+                try:
+                    import core.ai_client as _ai_mod
+                    _pool = getattr(_ai_mod, "_SHARED_HTTPS_POOL", None)
+                    https_reused = int(getattr(_pool, "reused_count", 0) or 0)
+                except Exception:
+                    https_reused = 0
                 return self._json({
                     "app_name": APP_NAME,
                     "app_version": APP_VERSION,
@@ -2622,6 +2992,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     "summary_jobs_in_memory": jobs_count,
                     "chunk_checkpoint_entries": chunk_cache_count,
                     "dedup_cache_entries": dedup_count,
+                    "https_pool_reused_count": https_reused,
                     "storage": storage_info,
                 })
             if path == "/api/settings/export":
@@ -2734,17 +3105,10 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 fmt = str(query.get("format", ["md"])[0] or "md")
                 keyword = str(query.get("keyword", [""])[0] or "")
                 sender = str(query.get("sender", [""])[0] or "")
-                text, ext, mime, safe = manager.export_messages_text(
-                    group_ids, start, end, fmt=fmt, keyword=keyword, sender=sender,
+                wants_gzip = "gzip" in str(self.headers.get("Accept-Encoding") or "").lower()
+                body, ext, mime, safe, use_gzip = manager.export_messages_bytes(
+                    group_ids, start, end, fmt=fmt, keyword=keyword, sender=sender, accept_gzip=wants_gzip,
                 )
-                body = text.encode("utf-8")
-                del text
-                use_gzip = (
-                    len(body) >= 32_768
-                    and "gzip" in str(self.headers.get("Accept-Encoding") or "").lower()
-                )
-                if use_gzip:
-                    body = gzip.compress(body, compresslevel=1)
                 self.send_response(200)
                 self.send_header("Content-Type", mime)
                 if use_gzip:
@@ -2845,36 +3209,106 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            if path == "/api/summary/download-all":
+                job_id = query.get("id", [""])[0]
+                fmt = str(query.get("format", ["md"])[0] or "md").strip().lower()
+                anonymize = str(query.get("anonymize", ["0"])[0] or "").strip().lower() in {"1", "true", "yes"}
+                job = manager.get_summary_job(job_id)
+                if not job or not (job.get("results") or {}):
+                    raise ValueError("未找到可打包导出的总结")
+                raw_results = job.get("results") or {}
+                ordered_items = [
+                    item for gid, item in raw_results.items() if gid == "__combined__" and isinstance(item, dict)
+                ] + [
+                    item for gid, item in raw_results.items() if gid != "__combined__" and isinstance(item, dict)
+                ]
+                if fmt == "html":
+                    metas = [
+                        anonymize_summary(item.get("summary") or {}) if anonymize else (item.get("summary") or {})
+                        for item in ordered_items
+                        if isinstance(item.get("summary"), dict)
+                    ]
+                    if not metas:
+                        raise ValueError("当前任务没有可导出的总结内容")
+                    merged_text = summaries_to_html(metas)
+                    block_count = len(metas)
+                    ext = "html"
+                    mime = "text/html; charset=utf-8"
+                else:
+                    blocks: List[str] = []
+                    for item in ordered_items:
+                        raw_meta = item.get("summary") or {}
+                        meta = anonymize_summary(raw_meta) if anonymize else raw_meta
+                        if fmt == "wechat":
+                            chunk_txt = (
+                                summary_to_wechat_text(meta)
+                                if anonymize
+                                else (item.get("wechat_text") or summary_to_wechat_text(meta))
+                            )
+                        else:
+                            chunk_txt = summary_to_markdown(meta) if anonymize else (item.get("markdown") or summary_to_markdown(meta))
+                        if chunk_txt and chunk_txt.strip():
+                            blocks.append(chunk_txt.strip())
+                    if not blocks:
+                        raise ValueError("当前任务没有可导出的总结内容")
+                    sep = "\n\n────────────\n\n" if fmt == "wechat" else "\n\n---\n\n"
+                    merged_text = sep.join(blocks) + "\n"
+                    block_count = len(blocks)
+                    ext = "txt" if fmt == "wechat" else "md"
+                    mime = "text/plain; charset=utf-8" if fmt == "wechat" else "text/markdown; charset=utf-8"
+                body = merged_text.encode("utf-8")
+                del merged_text
+                use_gzip = (
+                    len(body) >= 32_768
+                    and "gzip" in str(self.headers.get("Accept-Encoding") or "").lower()
+                )
+                if use_gzip:
+                    body = gzip.compress(body, compresslevel=1)
+                anon_tag = "_脱敏分享" if anonymize else ""
+                safe = f"全部群聊总结_{block_count}群{anon_tag}.{ext}"
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                if use_gzip:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
+                self.send_header(
+                    "Content-Disposition",
+                    f'attachment; filename="summaries.{ext}"; filename*=UTF-8\'\'{urllib.parse.quote(safe)}',
+                )
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self._send_security_headers(is_html=(ext == "html"))
+                self.end_headers()
+                self.wfile.write(body)
+                return
 
             file_path = (STATIC_DIR / ("index.html" if path in ("", "/") else path.lstrip("/"))).resolve()
             if file_path.exists() and file_path.is_file() and STATIC_DIR in file_path.parents:
-                stat = file_path.stat()
-                etag = f'W/"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
-                mime = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
+                etag, content_type, raw_content, gz_content = _load_static_asset_cached(file_path)
+                is_html = content_type.startswith("text/html")
                 if self.headers.get("If-None-Match") == etag:
                     self.send_response(304)
                     self.send_header("ETag", etag)
                     self.send_header("Cache-Control", "no-cache")
-                    self._send_security_headers(is_html=(mime == "text/html"))
+                    self._send_security_headers(is_html=is_html)
                     self.end_headers()
                     return
-                content = file_path.read_bytes()
-                content_type = (
-                    f"{mime}; charset=utf-8"
-                    if mime.startswith("text/") or mime in {
-                        "application/javascript", "application/x-javascript",
-                        "application/json", "image/svg+xml",
-                    }
-                    else mime
+                use_gzip = (
+                    gz_content is not None
+                    and "gzip" in str(self.headers.get("Accept-Encoding") or "").lower()
                 )
+                payload = gz_content if use_gzip else raw_content
                 self.send_response(200)
                 self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(content)))
+                if use_gzip:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
+                self.send_header("Content-Length", str(len(payload)))
                 self.send_header("ETag", etag)
                 self.send_header("Cache-Control", "no-cache")
-                self._send_security_headers(is_html=(mime == "text/html"))
+                self._send_security_headers(is_html=is_html)
                 self.end_headers()
-                self.wfile.write(content)
+                self.wfile.write(payload)
                 return
             if path.startswith("/api/"):
                 return self._json({"success": False, "message": "接口不存在"}, 404)
@@ -3070,7 +3504,10 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 job_id = str(payload.get("id") or payload.get("job_id") or "").strip()
                 provider_id = str(payload.get("provider_id") or "").strip()
                 custom_prompt = str(payload.get("custom_prompt") or "").strip()[:800]
-                return self._json(manager.combine_summary_job(job_id, provider_id=provider_id, custom_prompt=custom_prompt))
+                force_refresh = bool(payload.get("force_refresh", False))
+                return self._json(manager.combine_summary_job(
+                    job_id, provider_id=provider_id, custom_prompt=custom_prompt, force_refresh=force_refresh,
+                ))
             if path == "/api/summary/retry-group":
                 job_id = str(payload.get("id") or payload.get("job_id") or "").strip()
                 group_id = str(payload.get("group_id") or "").strip()
@@ -3485,36 +3922,67 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 })
                 return self._json({"success": True})
             if path == "/api/report/excel":
-                if not manager.reader.connected:
-                    raise ValueError("请先连接微信账号")
                 group_id = str(payload.get("group_id") or "")
                 day = str(payload.get("date") or date.today().isoformat())
-                group = manager._group(group_id)
-                target = date.fromisoformat(day)
-                start, end = datetime.combine(target, dt_time.min), datetime.combine(target, dt_time.max)
-                with manager._db_lock:
-                    messages = manager.reader.read_range(group_id, group["name"], start, end)
+                raw_days = payload.get("days")
                 try:
-                    is_sys = manager.engine.is_system_message
-                    messages = [m for m in messages if not is_sys(m.content, m.msg_type)]
-                    if not messages:
-                        raise ValueError("该日期没有文字消息")
-                    summary = manager.engine.compute_daily_summary(
-                        messages, group["name"], day, assume_filtered=True,
+                    period_days = int(raw_days) if raw_days not in (None, "", "day") else 1
+                except (TypeError, ValueError):
+                    period_days = 1
+                include_messages = payload.get("include_messages", True)
+                if isinstance(include_messages, str):
+                    include_messages = include_messages.strip().lower() not in {"0", "false", "no"}
+                else:
+                    include_messages = bool(include_messages)
+                storage = getattr(manager, "storage", None)
+                cached_fast_path = False
+
+                # Ultra-fast SQLite cache path (<2 ms, zero WeChat DB reads):
+                # 1) Multi-day period leaderboard (e.g. 7-day / 30-day)
+                # 2) Summary-only Excel for an already-cached historical day (< today)
+                if period_days > 1:
+                    if storage is None:
+                        raise ValueError("当前未初始化统计缓存数据库")
+                    period_days = max(2, min(period_days, 90))
+                    summary, covered = storage.get_period_summary(group_id, days=period_days)
+                    if summary is None or covered <= 0 or summary.total_messages <= 0:
+                        raise ValueError(f"近 {period_days} 天暂无已缓存的统计数据，请先在单日模式下查看或刷新统计")
+                    path_out = manager.reporter.export_to_excel(summary, None)
+                    cached_fast_path = True
+                else:
+                    target = date.fromisoformat(day)
+                    cached_summary = (
+                        storage.get_daily_summary(group_id, day)
+                        if (not include_messages and storage is not None and day < date.today().isoformat())
+                        else None
                     )
-                    storage = getattr(manager, "storage", None)
-                    if storage is not None:
-                        storage.replace_daily_summary(group_id, summary)
-                    include_messages = payload.get("include_messages", True)
-                    if isinstance(include_messages, str):
-                        include_messages = include_messages.strip().lower() not in {"0", "false", "no"}
+                    if cached_summary is not None and cached_summary.total_messages > 0:
+                        path_out = manager.reporter.export_to_excel(cached_summary, None)
+                        cached_fast_path = True
                     else:
-                        include_messages = bool(include_messages)
-                    path_out = manager.reporter.export_to_excel(
-                        summary, messages if include_messages else None,
-                    )
-                finally:
-                    messages.clear()
+                        if not manager.reader.connected:
+                            raise ValueError("请先连接微信账号")
+                        group = manager._group(group_id)
+                        start, end = datetime.combine(target, dt_time.min), datetime.combine(target, dt_time.max)
+                        with manager._db_lock:
+                            messages = manager.reader.read_range(group_id, group["name"], start, end)
+                        try:
+                            is_sys = manager.engine.is_system_message
+                            messages = manager._apply_noise_filters([
+                                m for m in messages if not is_sys(m.content, m.msg_type)
+                            ])
+                            if not messages:
+                                raise ValueError("该日期没有文字消息")
+                            summary = manager.engine.compute_daily_summary(
+                                messages, group["name"], day, assume_filtered=True,
+                            )
+                            if storage is not None:
+                                storage.replace_daily_summary(group_id, summary)
+                            path_out = manager.reporter.export_to_excel(
+                                summary, messages if include_messages else None,
+                            )
+                        finally:
+                            messages.clear()
                 try:
                     os.startfile(path_out)
                 except OSError:
@@ -3523,6 +3991,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     "success": True,
                     "filename": path_out.name,
                     "path": _scrub_sensitive_text(path_out),
+                    "cached_fast_path": cached_fast_path,
                 })
             if path == "/api/report/open-folder":
                 REPORTS_DIR.mkdir(parents=True, exist_ok=True)

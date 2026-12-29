@@ -10,6 +10,7 @@ import io
 import ipaddress
 import json
 import random
+import select
 import socket
 import ssl
 import threading
@@ -17,6 +18,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from typing import Dict, List, Optional
 
 from config import APP_VERSION
@@ -46,6 +48,269 @@ _TRANSIENT_STREAM_ERRORS = (
     BrokenPipeError,
     ssl.SSLEOFError,
 )
+_SHARED_SSL_LOCK = threading.Lock()
+_SHARED_SSL_CONTEXT: Optional[ssl.SSLContext] = None
+_SHARED_HTTPS_POOL: Optional["_HTTPSConnectionPool"] = None
+
+
+def _get_shared_ssl_context() -> ssl.SSLContext:
+    """Cache one default SSLContext per process to avoid reloading Windows CryptoAPI root certs every call."""
+    global _SHARED_SSL_CONTEXT
+    if _SHARED_SSL_CONTEXT is None:
+        with _SHARED_SSL_LOCK:
+            if _SHARED_SSL_CONTEXT is None:
+                _SHARED_SSL_CONTEXT = ssl.create_default_context()
+    return _SHARED_SSL_CONTEXT
+
+
+def _get_shared_https_pool() -> "_HTTPSConnectionPool":
+    """Share one process-wide HTTP/1.1 Keep-Alive pool across transient CompatibleAIClient instances."""
+    global _SHARED_HTTPS_POOL
+    if _SHARED_HTTPS_POOL is None:
+        with _SHARED_SSL_LOCK:
+            if _SHARED_HTTPS_POOL is None:
+                _SHARED_HTTPS_POOL = _HTTPSConnectionPool(max_per_host=8, idle_ttl=45.0)
+    return _SHARED_HTTPS_POOL
+
+
+def close_shared_https_pool() -> None:
+    """Close all idle Keep-Alive HTTPS sockets cleanly on application shutdown."""
+    global _SHARED_HTTPS_POOL
+    with _SHARED_SSL_LOCK:
+        pool = _SHARED_HTTPS_POOL
+    if pool is not None:
+        pool.close_all()
+
+
+class _HTTPSConnectionPool:
+    """Thread-safe bounded HTTP/1.1 Keep-Alive connection pool for direct HTTPS API calls."""
+
+    def __init__(self, max_per_host: int = 6, idle_ttl: float = 45.0):
+        self._max_per_host = max(1, int(max_per_host))
+        self._idle_ttl = float(idle_ttl)
+        self._lock = threading.Lock()
+        self._idle: Dict[str, List[tuple[http.client.HTTPSConnection, float]]] = {}
+        self.reused_count = 0
+
+    def checkout(self, host: str, timeout: float) -> Optional[http.client.HTTPSConnection]:
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._idle.get(host)
+            while bucket:
+                conn, ts = bucket.pop()
+                if (now - ts) > self._idle_ttl or conn.sock is None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    continue
+                # Fast <0.1ms non-blocking probe: if an idle socket is readable, the server sent FIN/RST.
+                try:
+                    if hasattr(conn.sock, "fileno") and select.select([conn.sock], [], [], 0)[0]:
+                        conn.close()
+                        continue
+                except (OSError, ValueError, TypeError):
+                    pass
+                try:
+                    conn.timeout = timeout
+                    conn.sock.settimeout(timeout)
+                    self.reused_count += 1
+                    return conn
+                except OSError:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        return None
+
+    def checkin(self, host: str, conn: http.client.HTTPSConnection) -> None:
+        if conn.sock is None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        with self._lock:
+            bucket = self._idle.setdefault(host, [])
+            if len(bucket) >= self._max_per_host:
+                old_conn, _ = bucket.pop(0)
+                try:
+                    old_conn.close()
+                except Exception:
+                    pass
+            bucket.append((conn, time.monotonic()))
+
+    def close_all(self) -> None:
+        with self._lock:
+            for bucket in self._idle.values():
+                for conn, _ in bucket:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            self._idle.clear()
+
+
+class _PooledResponseWrapper:
+    """Proxy wrapping http.client.HTTPResponse that returns clean Keep-Alive sockets back to the pool."""
+
+    def __init__(
+        self,
+        resp: http.client.HTTPResponse,
+        conn: http.client.HTTPSConnection,
+        pool: _HTTPSConnectionPool,
+        host: str,
+        url: str,
+    ):
+        self._resp = resp
+        self._conn = conn
+        self._pool = pool
+        self._host = host
+        self._released = False
+        self.headers = resp.msg
+        self.msg = resp.reason
+        self.status = resp.status
+        self.code = resp.status
+        self.url = url
+
+    def info(self):
+        return self.headers
+
+    def geturl(self) -> str:
+        return self.url
+
+    def getcode(self) -> int:
+        return self.status
+
+    def _release(self, reusable: bool) -> None:
+        if self._released:
+            return
+        self._released = True
+        if reusable and not self._resp.will_close and self._resp.isclosed():
+            self._pool.checkin(self._host, self._conn)
+        else:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+    def read(self, amt: Optional[int] = None) -> bytes:
+        try:
+            data = self._resp.read() if amt is None else self._resp.read(amt)
+            if self._resp.isclosed():
+                self._release(True)
+            return data
+        except Exception:
+            self._release(False)
+            raise
+
+    def close(self) -> None:
+        reusable = not self._resp.will_close and self._resp.isclosed()
+        try:
+            self._resp.close()
+        finally:
+            self._release(reusable)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, _exc, _tb):
+        if exc_type is not None:
+            self._release(False)
+        self.close()
+        return False
+
+    def __getattr__(self, name: str):
+        return getattr(self._resp, name)
+
+
+class _PooledHTTPSHandler(urllib.request.HTTPSHandler):
+    """urllib HTTPSHandler backed by a shared SSLContext and HTTP/1.1 Keep-Alive connection pool."""
+
+    def __init__(self, context: ssl.SSLContext, pool: _HTTPSConnectionPool):
+        super().__init__(context=context)
+        self._ssl_context = context
+        self._pool = pool
+
+    def https_open(self, req: urllib.request.Request):
+        if req.has_proxy():
+            return super().https_open(req)
+        host = req.host
+        if not host:
+            raise urllib.error.URLError("no host given")
+        timeout = req.timeout if req.timeout is not None else socket._GLOBAL_DEFAULT_TIMEOUT
+        headers = {k.title(): v for k, v in req.header_items()}
+        headers["Connection"] = "keep-alive"
+        if req.data is not None and "Content-Length" not in headers:
+            headers["Content-Length"] = str(len(req.data))
+        selector = req.selector or "/"
+        method = req.get_method()
+
+        for try_reused in (True, False):
+            conn = self._pool.checkout(host, timeout) if try_reused else None
+            reused = conn is not None
+            if conn is None:
+                conn = http.client.HTTPSConnection(host, timeout=timeout, context=self._ssl_context)
+            try:
+                conn.request(method, selector, body=req.data, headers=headers)
+                resp = conn.getresponse()
+                return _PooledResponseWrapper(resp, conn, self._pool, host, req.get_full_url())
+            except (socket.timeout, TimeoutError) as exc:
+                # Never silently retry read/connect timeouts on a reused POST socket (avoids 2x latency & double-billing).
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise urllib.error.URLError(exc) from exc
+            except _TRANSIENT_STREAM_ERRORS as exc:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused:
+                    continue
+                raise urllib.error.URLError(exc) from exc
+            except (OSError, http.client.HTTPException) as exc:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused and isinstance(exc, (ConnectionError, http.client.HTTPException)):
+                    continue
+                raise urllib.error.URLError(exc) from exc
+        raise urllib.error.URLError("HTTPS connection failed")
+
+
+def _decompress_http_body(raw_bytes: bytes, headers: object, max_bytes: int) -> bytes:
+    """Safely decompress gzip/deflate HTTP bodies (both 2xx and error responses) with a zip-bomb cap."""
+    if not raw_bytes:
+        return raw_bytes
+    get_hdr = getattr(headers, "get", None)
+    content_encoding = str(get_hdr("Content-Encoding") if callable(get_hdr) else "").strip().lower()
+    if "gzip" in content_encoding or (not content_encoding and raw_bytes[:2] == b"\x1f\x8b"):
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes)) as gz:
+                out = gz.read(max_bytes + 1)
+            if len(out) > max_bytes:
+                raise APIClientError("AI 平台响应内容过大，已中止读取")
+            return out
+        except APIClientError:
+            raise
+        except OSError:
+            return raw_bytes
+    if "deflate" in content_encoding:
+        for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+            try:
+                decomp = zlib.decompressobj(wbits)
+                out = decomp.decompress(raw_bytes, max_bytes + 1)
+                if len(out) > max_bytes:
+                    raise APIClientError("AI 平台响应内容过大，已中止读取")
+                return out
+            except APIClientError:
+                raise
+            except zlib.error:
+                continue
+    return raw_bytes
 
 
 def _error_message(payload) -> str:
@@ -264,9 +529,12 @@ class CompatibleAIClient:
         except (TypeError, ValueError):
             gate_cap = DEFAULT_CLIENT_MAX_INFLIGHT
         self._concurrency_gate = _AdaptiveConcurrencyGate(max_limit=min(gate_cap, 10))
+        self._https_pool = _get_shared_https_pool()
+        shared_ssl = _get_shared_ssl_context()
         handlers: List[urllib.request.BaseHandler] = [_NoRedirectHandler()]
         if self.profile.get("bypass_system_proxy"):
             handlers.append(urllib.request.ProxyHandler({}))
+            handlers.append(_PooledHTTPSHandler(shared_ssl, self._https_pool))
         elif self._proxy_auth_url:
             handlers.append(
                 urllib.request.ProxyHandler({
@@ -274,6 +542,9 @@ class CompatibleAIClient:
                     "https": self._proxy_auth_url,
                 })
             )
+            handlers.append(urllib.request.HTTPSHandler(context=shared_ssl))
+        else:
+            handlers.append(_PooledHTTPSHandler(shared_ssl, self._https_pool))
         self.opener = urllib.request.build_opener(*handlers)
 
     def _sleep_backoff(self, delay: float, cancel_event: Optional[threading.Event]) -> None:
@@ -298,7 +569,7 @@ class CompatibleAIClient:
         body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {
             "Accept": "application/json",
-            "Accept-Encoding": "gzip",
+            "Accept-Encoding": "gzip, deflate",
             "User-Agent": f"WeChat-AI-Summary/{APP_VERSION}",
         }
         if self.api_key:
@@ -324,17 +595,7 @@ class CompatibleAIClient:
                     if len(raw_bytes) > MAX_RESPONSE_BYTES:
                         raise APIClientError("AI 平台响应内容过大，已中止读取")
                     resp_headers = getattr(response, "headers", None) or {}
-                    content_encoding = str(resp_headers.get("Content-Encoding") or "").strip().lower()
-                    if "gzip" in content_encoding and raw_bytes:
-                        try:
-                            with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes)) as gz:
-                                raw_bytes = gz.read(MAX_RESPONSE_BYTES + 1)
-                            if len(raw_bytes) > MAX_RESPONSE_BYTES:
-                                raise APIClientError("AI 平台响应内容过大，已中止读取")
-                        except APIClientError:
-                            raise
-                        except OSError:
-                            pass
+                    raw_bytes = _decompress_http_body(raw_bytes, resp_headers, MAX_RESPONSE_BYTES)
                     raw = raw_bytes.decode("utf-8", errors="replace")
                 if cancel_event is not None and cancel_event.is_set():
                     raise APIClientCancelledError("请求已取消")
@@ -404,7 +665,11 @@ class CompatibleAIClient:
                 raw_err = exc.read(65536)
             except TypeError:
                 raw_err = exc.read()
-            detail = raw_err.decode("utf-8", errors="replace")[:800]
+            if isinstance(raw_err, (bytes, bytearray)):
+                raw_err = _decompress_http_body(bytes(raw_err), getattr(exc, "headers", None) or {}, 262_144)
+                detail = raw_err.decode("utf-8", errors="replace")[:800]
+            else:
+                detail = str(raw_err or "")[:800]
             try:
                 parsed = json.loads(detail)
                 detail = _error_message(parsed) or detail
@@ -534,6 +799,9 @@ class CompatibleAIClient:
                     stripped = True
                 if "max_tokens" in request_body and "max_tokens" in msg:
                     request_body.pop("max_tokens", None)
+                    stripped = True
+                if "thinking" in request_body and "thinking" in msg:
+                    request_body.pop("thinking", None)
                     stripped = True
                 if not stripped:
                     raise

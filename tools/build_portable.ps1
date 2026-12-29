@@ -25,8 +25,8 @@ try {
 
     $CommonArgs = @(
         "--noconfirm",
-        "--clean",
         "--windowed",
+        "--optimize", "2",
         "--icon", $IconPath,
         "--version-file", $VersionFile,
         "--add-data", "gui\static;gui\static",
@@ -37,6 +37,23 @@ try {
         "--collect-all", "winotify",
         "--exclude-module", "rich",
         "--exclude-module", "pytest",
+        "--exclude-module", "_pytest",
+        "--exclude-module", "pluggy",
+        "--exclude-module", "iniconfig",
+        "--exclude-module", "pygments",
+        "--exclude-module", "PIL",
+        "--exclude-module", "lxml",
+        "--exclude-module", "defusedxml",
+        "--exclude-module", "numpy",
+        "--exclude-module", "pandas",
+        "--exclude-module", "scipy",
+        "--exclude-module", "matplotlib",
+        "--exclude-module", "asyncio",
+        "--exclude-module", "multiprocessing",
+        "--exclude-module", "pydoc_data",
+        "--exclude-module", "fractions",
+        "--exclude-module", "statistics",
+        "--exclude-module", "turtle",
         "--exclude-module", "tkinter",
         "--exclude-module", "unittest",
         "--exclude-module", "pydoc",
@@ -63,8 +80,8 @@ try {
         "--exclude-module", "test"
     )
 
-    # 1. 目录解压秒开便携版 (--onedir -> ZIP)
-    & $Python -m PyInstaller --onedir --name $Name @CommonArgs gui_app.py
+    # 1. 目录解压秒开便携版 (--onedir -> ZIP，仅首轮传 --clean，二轮复用分析缓存提速)
+    & $Python -m PyInstaller --clean --onedir --name $Name @CommonArgs gui_app.py
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller 便携目录版构建失败" }
 
     $Target = Join-Path $ProjectRoot "dist\$Name"

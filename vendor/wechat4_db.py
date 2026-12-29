@@ -26,6 +26,7 @@ import hashlib
 import hmac as hmac_mod
 import html
 import json
+import mmap
 import os
 import queue
 import re
@@ -41,7 +42,17 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+_CIPHER_MODS = None
+
+
+def _get_cipher_mods():
+    """Lazy-load cryptography AES-CBC primitives off EXE cold-start critical path."""
+    global _CIPHER_MODS
+    if _CIPHER_MODS is None:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        _CIPHER_MODS = (Cipher, algorithms, modes)
+    return _CIPHER_MODS
+
 
 PAGE_SZ = 4096
 RESERVE_SZ = 80  # IV(16) + HMAC(64)
@@ -56,13 +67,25 @@ _COMPACT_COL_RE = re.compile(r"[^a-z0-9]")
 _CDATA_RE = re.compile(r"^<!\[CDATA\[(.*)\]\]>$", re.S)
 _APPMSG_BLOCK_RE = re.compile(r"<appmsg\b[^>]*>(.*?)</appmsg>", re.S | re.I)
 _REFERMSG_BLOCK_RE = re.compile(r"<refermsg\b[^>]*>(.*?)</refermsg>", re.S | re.I)
+_IMG_MD5_RE = re.compile(rb'md5="([0-9a-fA-F]{32})"')
+_XML_TAG_RES: Dict[str, re.Pattern] = {
+    tag: re.compile(rf"<{tag}(?:\s[^>]*)?>(.*?)</{tag}>", re.S | re.I)
+    for tag in (
+        "type", "title", "des", "url", "displayname",
+        "content", "totallen", "sourcedisplayname",
+    )
+}
+_SUPPORTED_APPMSG_TYPES = frozenset({1, 4, 5, 6, 19, 24, 33, 36, 51, 57, 87})
 _TEXT_RICH_MSG_TYPES = frozenset({"文本", "引用回复", "链接", "文件", "聊天记录", "小程序", "群公告", "笔记"})
 
 
 def _xml_tag_text(xml_text: str, tag: str) -> str:
     if not xml_text:
         return ""
-    m = re.search(rf"<{tag}(?:\s[^>]*)?>(.*?)</{tag}>", xml_text, re.S | re.I)
+    pat = _XML_TAG_RES.get(tag)
+    if pat is None:
+        pat = re.compile(rf"<{tag}(?:\s[^>]*)?>(.*?)</{tag}>", re.S | re.I)
+    m = pat.search(xml_text)
     if not m:
         return ""
     val = m.group(1).strip()
@@ -91,18 +114,22 @@ def _format_file_size(raw_bytes: str) -> str:
 
 def _parse_appmsg_xml(raw_xml: str) -> Tuple[str, str]:
     """Safely parse WeChat 4.x local_type=49 AppMsg XML into (type_label, readable_text)."""
-    if not raw_xml or "<appmsg" not in raw_xml.lower():
+    if not raw_xml:
         return "", ""
-    app_match = _APPMSG_BLOCK_RE.search(raw_xml)
-    appmsg = app_match.group(1) if app_match else raw_xml
+    if "<appmsg" not in raw_xml and "<appmsg" not in raw_xml[:4096].lower():
+        return "", ""
+    # Bound pathological huge merged-forward XML blobs to prevent catastrophic scanning.
+    bounded = raw_xml[:262_144] if len(raw_xml) > 262_144 else raw_xml
+    app_match = _APPMSG_BLOCK_RE.search(bounded)
+    appmsg = app_match.group(1) if app_match else bounded
     raw_type = _xml_tag_text(appmsg, "type")
     try:
         app_type = int(raw_type) if raw_type else 0
     except ValueError:
         app_type = 0
+    if app_type not in _SUPPORTED_APPMSG_TYPES:
+        return "", ""
     title = _xml_tag_text(appmsg, "title")
-    des = _xml_tag_text(appmsg, "des")
-    url = _xml_tag_text(appmsg, "url")
 
     # 57: 引用回复 (quoted reply)
     if app_type == 57:
@@ -132,10 +159,11 @@ def _parse_appmsg_xml(raw_xml: str) -> Tuple[str, str]:
     # 4, 5, 51: 网页链接 / 公众号文章 / 视频号链接
     if app_type in (4, 5, 51):
         clean_title = " ".join(title.split())
-        clean_url = url.strip()[:300]
+        clean_url = _xml_tag_text(appmsg, "url").strip()[:300]
         if clean_title and clean_url:
             return "链接", f"[链接] {clean_title} ({clean_url})"
         if clean_title:
+            des = _xml_tag_text(appmsg, "des")
             clean_des = " ".join(des.split())[:80]
             return "链接", f"[链接] {clean_title}" + (f" - {clean_des}" if clean_des and clean_des != clean_title else "")
         if clean_url:
@@ -144,6 +172,7 @@ def _parse_appmsg_xml(raw_xml: str) -> Tuple[str, str]:
 
     # 19: 合并转发聊天记录
     if app_type == 19 and title:
+        des = _xml_tag_text(appmsg, "des")
         preview_lines = [line.strip() for line in des.splitlines() if line.strip()][:2]
         snippet = " / ".join(preview_lines)[:120]
         return "聊天记录", f"[聊天记录] {title}" + (f"：{snippet}" if snippet else "")
@@ -156,7 +185,7 @@ def _parse_appmsg_xml(raw_xml: str) -> Tuple[str, str]:
 
     # 24: 笔记, 87: 群公告
     if app_type in (24, 87):
-        body = " ".join((title or des).split())[:160]
+        body = " ".join((title or _xml_tag_text(appmsg, "des")).split())[:160]
         if body:
             label = "群公告" if app_type == 87 else "笔记"
             return label, f"[{label}] {body}"
@@ -238,6 +267,8 @@ class _MODULEENTRY32W(ctypes.Structure):
 _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _k32.OpenProcess.restype = wintypes.HANDLE
 _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_k32.CloseHandle.argtypes = [wintypes.HANDLE]
+_k32.CloseHandle.restype = wintypes.BOOL
 _k32.VirtualQueryEx.argtypes = [
     wintypes.HANDLE, ctypes.c_void_p, ctypes.POINTER(_MBI), ctypes.c_size_t,
 ]
@@ -246,6 +277,13 @@ _k32.ReadProcessMemory.argtypes = [
     wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
     ctypes.POINTER(ctypes.c_size_t),
 ]
+_k32.ReadProcessMemory.restype = wintypes.BOOL
+_k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+_k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+_k32.Module32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_MODULEENTRY32W)]
+_k32.Module32FirstW.restype = wintypes.BOOL
+_k32.Module32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_MODULEENTRY32W)]
+_k32.Module32NextW.restype = wintypes.BOOL
 
 
 def _md5_hex(data: bytes) -> str:
@@ -262,6 +300,7 @@ def _pbkdf2(passwd: bytes, salt: bytes, iters: int) -> bytes:
 
 
 def _aes_cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
+    Cipher, algorithms, modes = _get_cipher_mods()
     dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
     return dec.update(data) + dec.finalize()
 
@@ -329,56 +368,80 @@ def _sqlite_ro_uri(path: str) -> str:
 def _protobuf_fields(data: bytes) -> List[Tuple[int, int, object]]:
     """Decode the small protobuf subset used by chat_room.ext_buffer.
 
-    Unknown or malformed input returns an empty list so a WeChat schema change
-    falls back to contact names instead of breaking all message reads.
+    Unknown or malformed input returns an empty list directly (without raising
+    Python exceptions on plain text strings/blobs) so startup group listing
+    avoids hundreds of thousands of exception frames.
     """
     if isinstance(data, memoryview):
         data = data.tobytes()
     if not isinstance(data, bytes):
         return []
-
-    def read_varint(position: int) -> Tuple[int, int]:
-        value = 0
-        shift = 0
-        while position < len(data) and shift < 70:
-            current = data[position]
-            position += 1
-            value |= (current & 0x7F) << shift
-            if current < 0x80:
-                return value, position
-            shift += 7
-        raise ValueError("invalid protobuf varint")
+    n = len(data)
+    if n == 0:
+        return []
 
     fields: List[Tuple[int, int, object]] = []
     position = 0
-    try:
-        while position < len(data):
-            key, position = read_varint(position)
-            field_number, wire_type = key >> 3, key & 0x07
-            if field_number <= 0:
-                raise ValueError("invalid protobuf field")
-            if wire_type == 0:
-                value, position = read_varint(position)
-            elif wire_type == 1:
-                value = data[position:position + 8]
-                position += 8
-            elif wire_type == 2:
-                size, position = read_varint(position)
-                end = position + size
-                if size < 0 or end > len(data):
-                    raise ValueError("invalid protobuf length")
-                value = data[position:end]
-                position = end
-            elif wire_type == 5:
-                value = data[position:position + 4]
-                position += 4
+    while position < n:
+        # Inline varint decode for key
+        key = 0
+        shift = 0
+        while position < n and shift < 70:
+            current = data[position]
+            position += 1
+            key |= (current & 0x7F) << shift
+            if current < 0x80:
+                break
+            shift += 7
+        else:
+            return []
+        field_number, wire_type = key >> 3, key & 0x07
+        if field_number <= 0:
+            return []
+        if wire_type == 0:
+            value = 0
+            shift = 0
+            while position < n and shift < 70:
+                current = data[position]
+                position += 1
+                value |= (current & 0x7F) << shift
+                if current < 0x80:
+                    break
+                shift += 7
             else:
-                raise ValueError("unsupported protobuf wire type")
-            if position > len(data):
-                raise ValueError("truncated protobuf field")
-            fields.append((field_number, wire_type, value))
-    except (IndexError, TypeError, ValueError):
-        return []
+                return []
+        elif wire_type == 1:
+            end = position + 8
+            if end > n:
+                return []
+            value = data[position:end]
+            position = end
+        elif wire_type == 2:
+            size = 0
+            shift = 0
+            while position < n and shift < 70:
+                current = data[position]
+                position += 1
+                size |= (current & 0x7F) << shift
+                if current < 0x80:
+                    break
+                shift += 7
+            else:
+                return []
+            end = position + size
+            if size < 0 or end > n:
+                return []
+            value = data[position:end]
+            position = end
+        elif wire_type == 5:
+            end = position + 4
+            if end > n:
+                return []
+            value = data[position:end]
+            position = end
+        else:
+            return []
+        fields.append((field_number, wire_type, value))
     return fields
 
 
@@ -417,7 +480,8 @@ def _chatroom_member_name_index(ext_buffer) -> Dict[str, str]:
             b"",
         )
         username = decode_text(username_raw)
-        if username and _WECHAT_USERNAME_RE.fullmatch(username):
+        matched_leaf = bool(username and _WECHAT_USERNAME_RE.fullmatch(username))
+        if matched_leaf:
             display_raw = next(
                 (item for number, kind, item in fields if number == 2 and kind == 2),
                 b"",
@@ -426,8 +490,11 @@ def _chatroom_member_name_index(ext_buffer) -> Dict[str, str]:
             previous = members.get(username, "")
             if username not in members or (display_name and not previous):
                 members[username] = display_name
-        for _number, kind, value in fields:
+        for number, kind, value in fields:
             if kind == 2 and isinstance(value, (bytes, memoryview)):
+                # Skip recursing into already-decoded UTF-8 leaf strings (username & display_name).
+                if matched_leaf and number in (1, 2):
+                    continue
                 visit(value, depth + 1)
 
     visit(ext_buffer, 0)
@@ -448,45 +515,43 @@ def _chatroom_display_name_index(ext_buffer) -> Dict[str, str]:
 # ---------------------------------------------------------------------------
 def _find_weixin_module(pid: int) -> Optional[Tuple[int, int, str]]:
     """返回 (模块基址, 模块大小, 路径); weixin.dll 为微信 4.x 主模块"""
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
-    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    k32.CloseHandle.argtypes = [ctypes.c_void_p]
-    k32.Module32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MODULEENTRY32W)]
-    k32.Module32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MODULEENTRY32W)]
-    snap = k32.CreateToolhelp32Snapshot(0x08 | 0x10, pid)
+    snap = _k32.CreateToolhelp32Snapshot(0x08 | 0x10, pid)
     if not snap or snap == -1 or snap == (1 << 64) - 1:
         return None
     try:
         me = _MODULEENTRY32W()
         me.dwSize = ctypes.sizeof(me)
-        ok = k32.Module32FirstW(snap, ctypes.byref(me))
+        ok = _k32.Module32FirstW(snap, ctypes.byref(me))
         while ok:
             if me.szModule and me.szModule.lower() == "weixin.dll":
                 return (me.modBaseAddr or 0), me.modBaseSize, me.szExePath
             me.dwSize = ctypes.sizeof(me)
-            ok = k32.Module32NextW(snap, ctypes.byref(me))
+            ok = _k32.Module32NextW(snap, ctypes.byref(me))
     finally:
-        k32.CloseHandle(snap)
+        _k32.CloseHandle(snap)
     return None
 
 
 def _extract_movabs_xor_key(dll_path: str) -> Optional[bytes]:
-    """从 weixin.dll 特征码后提取 4×movabs 立即数拼接成 32 字节 XOR 材料。
+    """从 weixin.dll 特征码后提取 4×movabs 立即数拼接成 32 字节 XOR 材料（使用 mmap 零堆拷贝扫描）。
 
     特征码(sub_1803308D0 前缀)后紧跟 4 个 '48 b8 <imm64>' movabs 指令,
     立即数即主密钥的 XOR 材料。小版本通常不改此代码段, 大版本需重采。
     """
     try:
         with open(dll_path, "rb") as f:
-            data = f.read()
-    except OSError:
+            file_size = os.fstat(f.fileno()).st_size
+            if file_size < len(MASTER_DLL_PATTERN):
+                return None
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                hit = mm.find(MASTER_DLL_PATTERN)
+                if hit < 0:
+                    return None
+                take = min(200, file_size - hit)
+                chunk = mm[hit:hit + take]
+    except (OSError, ValueError):
         return None
-    hit = data.find(MASTER_DLL_PATTERN)
-    if hit < 0:
-        return None
-    take = min(200, len(data) - hit)
-    hex_txt = data[hit:hit + take].hex()
+    hex_txt = chunk.hex()
     hex_txt = hex_txt[len(MASTER_DLL_PATTERN) * 2:]  # 丢弃特征码自身
     key = ""
     for vf in MASTER_DLL_VERIFY:
@@ -625,6 +690,7 @@ def extract_master_key_from_cfg(pid: int) -> Optional[Tuple[str, int, str]]:
 def _decrypt_page(
     enc_key: bytes, page: bytes, pgno: int, *, aes_alg=None,
 ) -> bytes:
+    Cipher, algorithms, modes = _get_cipher_mods()
     iv = page[PAGE_SZ - RESERVE_SZ: PAGE_SZ - RESERVE_SZ + 16]
     if aes_alg is None:
         raw_key = enc_key[:32] if len(enc_key) == 48 else enc_key
@@ -1579,10 +1645,38 @@ class WeChatDB:
     def _find_bytes_multi(
         h, read, needles: List[bytes], *, fallback_non_private: bool = True,
     ) -> Dict[bytes, List[int]]:
-        """Scan process memory once and collect hit addresses for all needles."""
+        """Scan process memory in bounded 8 MiB streaming chunks with O(Heap) common-suffix fast path."""
         unique = list(dict.fromkeys(n for n in needles if n))
         if not unique:
             return {}
+
+        max_len = max(len(n) for n in unique)
+        overlap = max(0, max_len - 1)
+        chunk_sz = 8 * 1024 * 1024
+        # Fast-path for Pass 2: all needles are 16-byte (ptr_u64 + fixed_len_u64) sharing the same 8-byte suffix.
+        # Scanning once for the shared suffix + O(1) prefix lookup turns O(N_needles * Heap) into O(Heap).
+        shared_suffix = None
+        prefix_to_needle: Dict[bytes, bytes] = {}
+        if len(unique) >= 4 and all(len(n) == 16 for n in unique):
+            cand_suffix = unique[0][8:]
+            if all(n[8:] == cand_suffix for n in unique):
+                shared_suffix = cand_suffix
+                prefix_to_needle = {n[:8]: n for n in unique}
+
+        # Reuse one 8 MiB scratch buffer for ReadProcessMemory to avoid 256-512 MB per-region allocations.
+        scratch = bytearray(chunk_sz) if h else None
+
+        def _read_chunk(addr: int, size: int):
+            if scratch is not None and size <= chunk_sz:
+                br = ctypes.c_size_t(0)
+                cbuf = (ctypes.c_char * size).from_buffer(scratch)
+                if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), cbuf, size, ctypes.byref(br)) and br.value:
+                    return scratch, int(br.value)
+                return None, 0
+            data = read(addr, size)
+            if not data:
+                return None, 0
+            return data, len(data)
 
         def scan(private_only: bool) -> Dict[bytes, List[int]]:
             hits: Dict[bytes, List[int]] = {n: [] for n in unique}
@@ -1594,26 +1688,52 @@ class WeChatDB:
                 )
                 if r == 0 or mbi.RegionSize <= 0:
                     break
+                region_base = mbi.BaseAddress or 0
+                region_size = mbi.RegionSize
                 if (
                     mbi.State == 0x1000
                     and (not private_only or mbi.Type == 0x20000)  # MEM_PRIVATE
                     and (mbi.Protect & 0xFF) & 0xE6
                     and not (mbi.Protect & 0x100)
-                    and 0 < mbi.RegionSize < 0x10000000
+                    and 0 < region_size < 0x10000000
                 ):
-                    buf = read(mbi.BaseAddress or 0, mbi.RegionSize)
-                    if buf:
-                        base = mbi.BaseAddress or 0
-                        for needle in unique:
-                            pos = 0
-                            bucket = hits[needle]
+                    offset = 0
+                    while offset < region_size:
+                        to_read = min(chunk_sz, region_size - offset)
+                        buf, nread = _read_chunk(region_base + offset, to_read)
+                        if not buf or nread <= 0:
+                            offset += to_read
+                            continue
+                        chunk_base = region_base + offset
+                        # Avoid double-reporting hits that fall inside the overlap prefix already scanned.
+                        min_pos = overlap if offset > 0 else 0
+                        if shared_suffix is not None:
+                            pos = max(8, min_pos + 8)
                             while True:
-                                pos = buf.find(needle, pos)
+                                pos = buf.find(shared_suffix, pos, nread)
                                 if pos < 0:
                                     break
-                                bucket.append(base + pos)
+                                hit_pos = pos - 8
+                                if hit_pos >= min_pos:
+                                    matched = prefix_to_needle.get(bytes(buf[hit_pos:pos]))
+                                    if matched is not None:
+                                        hits[matched].append(chunk_base + hit_pos)
                                 pos += 1
-                addr = (mbi.BaseAddress or 0) + mbi.RegionSize
+                        else:
+                            for needle in unique:
+                                pos = min_pos
+                                bucket = hits[needle]
+                                while True:
+                                    pos = buf.find(needle, pos, nread)
+                                    if pos < 0:
+                                        break
+                                    bucket.append(chunk_base + pos)
+                                    pos += 1
+                        if offset + to_read >= region_size:
+                            break
+                        step = max(1, to_read - overlap)
+                        offset += step
+                addr = region_base + region_size
             return hits
 
         private_hits = scan(private_only=True)
@@ -1876,11 +1996,11 @@ class WeChatDB:
                 # 大型消息库逐页 quick_check 会额外完整扫描数百 MB，让用户在
                 # “正在读取”阶段等待数分钟。先验证 schema 可读；实际范围查询
                 # 使用 strict 模式，若数据页损坏仍会清缓存并完整重建重试。
-                if os.path.getsize(dst) > 64 * 1024 * 1024:
+                if os.path.getsize(dst) > 16 * 1024 * 1024:
                     conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
                     rows = [("ok",)]
                 else:
-                    rows = conn.execute("PRAGMA quick_check").fetchall()
+                    rows = conn.execute("PRAGMA quick_check(1)").fetchall()
             finally:
                 conn.close()
             return bool(rows) and all(str(r[0]) == "ok" for r in rows)
@@ -1919,6 +2039,7 @@ class WeChatDB:
                 os.remove(dst + suffix)
             except OSError:
                 pass
+        Cipher, algorithms, modes = _get_cipher_mods()
         raw_key = key[:32] if len(key) == 48 else key
         aes_alg = algorithms.AES(raw_key)
         out = open(dst, "r+b")
@@ -1926,7 +2047,8 @@ class WeChatDB:
             max_pgno = 0
             commit_db_pages = 0
             last = from_frame
-            pending_tx: List[Tuple[int, bytes]] = []
+            pending_tx: Dict[int, bytes] = {}
+            tx_corrupt = False
             with open(wal_path, "rb") as wal:
                 wal_hdr = wal.read(self.WAL_HEADER_SZ)
                 if len(wal_hdr) < self.WAL_HEADER_SZ:
@@ -1934,18 +2056,24 @@ class WeChatDB:
                 wal_salt = wal_hdr[16:24]
                 wal_size = os.path.getsize(wal_path)
                 n = (wal_size - self.WAL_HEADER_SZ) // self.WAL_FRAME_SZ
+                frame_sz = self.WAL_FRAME_SZ
                 if from_frame < n:
-                    wal.seek(self.WAL_HEADER_SZ + from_frame * self.WAL_FRAME_SZ)
-                for i in range(from_frame, n):
-                    hdr = wal.read(24)
-                    page = wal.read(PAGE_SZ)
-                    if len(hdr) < 24 or len(page) < PAGE_SZ:
-                        break
+                    wal.seek(self.WAL_HEADER_SZ + from_frame * frame_sz)
+                    tail_buf = wal.read((n - from_frame) * frame_sz)
+                else:
+                    tail_buf = b""
+                tail_mv = memoryview(tail_buf)
+                available = len(tail_buf) // frame_sz
+                for idx in range(available):
+                    i = from_frame + idx
+                    base = idx * frame_sz
+                    hdr = tail_mv[base:base + 24]
                     if hdr[8:16] != wal_salt:
                         break
                     pgno, commit_pages = struct.unpack(">II", hdr[:8])
                     if pgno == 0:
                         break
+                    page = bytes(tail_mv[base + 24:base + frame_sz])
                     pt = _decrypt_page(key, page, pgno, aes_alg=aes_alg)
                     valid = True
                     if pgno == 1:
@@ -1956,14 +2084,27 @@ class WeChatDB:
                                 valid = False
                         elif pt[:16] != _SQLITE_MAGIC:
                             valid = False
-                    elif pt[0] not in (0, 2, 5, 10, 13):
+                    elif pt[0] not in (0, 1, 2, 3, 4, 5, 10, 13):
+                        # Allow standard SQLite B-tree pages (2,5,10,13), overflow/freelist (0),
+                        # and auto_vacuum pointer-map pages (1,3,4).
                         valid = False
-                    if valid:
-                        pending_tx.append((pgno, pt))
+                    if not valid:
+                        tx_corrupt = True
+                    elif not tx_corrupt:
+                        pending_tx[pgno] = pt
                     if commit_pages > 0:
-                        for tx_pgno, tx_pt in pending_tx:
-                            out.seek((tx_pgno - 1) * PAGE_SZ)
+                        if tx_corrupt:
+                            # Abort corrupted transaction atomically instead of partial-writing pages.
+                            pending_tx.clear()
+                            tx_corrupt = False
+                            break
+                        prev_pgno = -2
+                        for tx_pgno in sorted(pending_tx):
+                            tx_pt = pending_tx[tx_pgno]
+                            if tx_pgno != prev_pgno + 1:
+                                out.seek((tx_pgno - 1) * PAGE_SZ)
                             out.write(tx_pt)
+                            prev_pgno = tx_pgno
                             if touched_pages is not None:
                                 touched_pages.add(tx_pgno)
                             if tx_pgno > max_pgno:
@@ -1997,29 +2138,52 @@ class WeChatDB:
         key: bytes,
         *,
         page_tags_out: Optional[bytearray] = None,
+        workers: Optional[int] = None,
     ) -> None:
+        Cipher, algorithms, modes = _get_cipher_mods()
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         chunk_pages = 512
         chunk_size = PAGE_SZ * chunk_pages
-        raw_key = key[:32] if len(key) == 48 else key
+        is_48b = len(key) == 48
+        raw_key = key[:32] if is_48b else key
         aes_alg = algorithms.AES(raw_key)
         collect_tags = page_tags_out is not None
+        enc_end = PAGE_SZ - RESERVE_SZ  # 4016 (exact multiple of 16)
 
         def decrypt_chunk(first_pgno: int, data: bytes):
-            page_count = (len(data) + PAGE_SZ - 1) // PAGE_SZ
+            data_len = len(data)
+            page_count = (data_len + PAGE_SZ - 1) // PAGE_SZ
+            # Pre-zeroed buffer ensures the 80-byte trailing SQLCipher reserve stays zeroed.
             out = bytearray(page_count * PAGE_SZ)
+            out_mv = memoryview(out)
+            mv = memoryview(data)
             tags = bytearray(page_count * 16) if collect_tags else None
             for idx in range(page_count):
                 offset = idx * PAGE_SZ
-                page = data[offset:offset + PAGE_SZ]
-                if len(page) < PAGE_SZ:
-                    page += b"\x00" * (PAGE_SZ - len(page))
-                if tags is not None:
-                    t_off = idx * 16
-                    tags[t_off:t_off + 16] = page[PAGE_SZ - 64:PAGE_SZ - 48]
-                out[offset:offset + PAGE_SZ] = _decrypt_page(
-                    key, page, first_pgno + idx, aes_alg=aes_alg,
-                )
+                end_off = offset + PAGE_SZ
+                pgno = first_pgno + idx
+                if end_off <= data_len:
+                    if tags is not None:
+                        t_off = idx * 16
+                        tags[t_off:t_off + 16] = mv[offset + PAGE_SZ - 64:offset + PAGE_SZ - 48]
+                    iv = bytes(mv[offset + enc_end:offset + enc_end + 16])
+                    dec = Cipher(aes_alg, modes.CBC(iv)).decryptor()
+                    if pgno == 1:
+                        out_mv[offset:offset + 16] = mv[offset:offset + 16] if is_48b else _SQLITE_MAGIC
+                        # 4000B ciphertext -> 4016B slice gives >= len+15 bytes required by update_into
+                        dec.update_into(mv[offset + 16:offset + enc_end], out_mv[offset + 16:offset + enc_end + 16])
+                    else:
+                        # 4016B ciphertext -> 4032B slice gives >= len+15 bytes required by update_into
+                        dec.update_into(mv[offset:offset + enc_end], out_mv[offset:offset + enc_end + 16])
+                    dec.finalize()
+                else:
+                    page = data[offset:] + b"\x00" * (end_off - data_len)
+                    if tags is not None:
+                        t_off = idx * 16
+                        tags[t_off:t_off + 16] = page[PAGE_SZ - 64:PAGE_SZ - 48]
+                    out_mv[offset:end_off] = _decrypt_page(key, page, pgno, aes_alg=aes_alg)
+            out_mv.release()
+            mv.release()
             return out, tags
 
         try:
@@ -2029,8 +2193,12 @@ class WeChatDB:
         tmp_dst = f"{dst}.decrypt.{os.getpid()}.{threading.get_ident()}.tmp"
         if page_tags_out is not None:
             page_tags_out.clear()
+        if workers is None:
+            tls_cap = getattr(getattr(self, "_tls", None), "decrypt_workers", None)
+            if isinstance(tls_cap, int) and tls_cap >= 1:
+                workers = tls_cap
         try:
-            if src_size <= _SMALL_DECRYPT_THRESHOLD:
+            if src_size <= _SMALL_DECRYPT_THRESHOLD or (workers is not None and workers <= 1):
                 with open(src, "rb") as fin, open(tmp_dst, "wb") as fout:
                     pgno = 1
                     while True:
@@ -2043,10 +2211,10 @@ class WeChatDB:
                             page_tags_out.extend(tag_buf)
                         pgno += (len(data) + PAGE_SZ - 1) // PAGE_SZ
             else:
-                workers = min(8, max(2, os.cpu_count() or 2))
+                pool_workers = min(8, max(2, workers if workers is not None else (os.cpu_count() or 2)))
                 pending = deque()
                 with open(src, "rb") as fin, open(tmp_dst, "wb") as fout, \
-                        ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wxdb-decrypt") as pool:
+                        ThreadPoolExecutor(max_workers=pool_workers, thread_name_prefix="wxdb-decrypt") as pool:
                     pgno = 1
                     while True:
                         data = fin.read(chunk_size)
@@ -2054,7 +2222,7 @@ class WeChatDB:
                             break
                         pending.append(pool.submit(decrypt_chunk, pgno, data))
                         pgno += (len(data) + PAGE_SZ - 1) // PAGE_SZ
-                        if len(pending) >= workers * 2:
+                        if len(pending) >= pool_workers * 2:
                             out_buf, tag_buf = pending.popleft().result()
                             fout.write(out_buf)
                             if page_tags_out is not None and tag_buf is not None:
@@ -2106,6 +2274,7 @@ class WeChatDB:
             del tags[new_total_pages * 16:]
         old_mv = memoryview(old_tags)
         dirty = dirty_pages or set()
+        _Cipher, algorithms, _modes = _get_cipher_mods()
         raw_key = key[:32] if len(key) == 48 else key
         aes_alg = algorithms.AES(raw_key)
         chunk_pages = 512
@@ -2118,6 +2287,7 @@ class WeChatDB:
                 pass
         with open(src, "rb") as fin, open(dst, "r+b") as fout:
             pgno = 1
+            last_written_pgno = -2
             while True:
                 data = fin.read(chunk_size)
                 if not data:
@@ -2140,8 +2310,10 @@ class WeChatDB:
                             plain = _decrypt_page(
                                 key, data[offset:end_off], cur_pgno, aes_alg=aes_alg,
                             )
-                            fout.seek((cur_pgno - 1) * PAGE_SZ)
+                            if cur_pgno != last_written_pgno + 1:
+                                fout.seek((cur_pgno - 1) * PAGE_SZ)
                             fout.write(plain)
+                            last_written_pgno = cur_pgno
                             tags[tag_off:tag_off + 16] = tag_mv
                             updated += 1
                     else:
@@ -2155,8 +2327,10 @@ class WeChatDB:
                             plain = _decrypt_page(
                                 key, page, cur_pgno, aes_alg=aes_alg,
                             )
-                            fout.seek((cur_pgno - 1) * PAGE_SZ)
+                            if cur_pgno != last_written_pgno + 1:
+                                fout.seek((cur_pgno - 1) * PAGE_SZ)
                             fout.write(plain)
+                            last_written_pgno = cur_pgno
                             tags[tag_off:tag_off + 16] = tag_bytes
                             updated += 1
                 pgno += page_count
@@ -2249,6 +2423,7 @@ class WeChatDB:
 
         下一次 _open 会对每份库全量解密重建。media 图片等副产物不受影响。
         """
+        self._sender_id_cache = None
         try:
             names = os.listdir(self.workdir)
         except OSError:
@@ -2682,8 +2857,9 @@ class WeChatDB:
         another row in the *same group* has authoritatively linked it to a
         username. Conflicting links are deliberately left unresolved.
         """
-        converted = [self._msg_row_to_dict(row, user) for row in rows]
-        if not str(user or "").endswith("@chatroom"):
+        is_group = str(user or "").endswith("@chatroom")
+        converted = [self._msg_row_to_dict(row, user, is_group=is_group) for row in rows]
+        if not is_group:
             return converted
 
         all_caches = getattr(self, "_group_sender_id_cache", None)
@@ -2730,7 +2906,7 @@ class WeChatDB:
             return "", content
         return match.group(1), content[match.end():]
 
-    def _msg_row_to_dict(self, r, user: str = "") -> dict:
+    def _msg_row_to_dict(self, r, user: str = "", *, is_group: Optional[bool] = None) -> dict:
         content = r["message_content"]
         mtype = WeChatDB._msg_type_name(r["local_type"])
         if isinstance(content, bytes):
@@ -2750,7 +2926,8 @@ class WeChatDB:
                     content = cc_text
         sender_id = r["real_sender_id"]
         sender_username = ""
-        is_group = str(user or "").endswith("@chatroom")
+        if is_group is None:
+            is_group = str(user or "").endswith("@chatroom")
         # Current WeChat 4.x databases use 3 for outgoing group messages;
         # older supported layouts used 2. Incoming group messages carry an
         # authoritative ``username:\n`` prefix in their body.
@@ -2759,13 +2936,19 @@ class WeChatDB:
             if not is_self:
                 sender_username, content = self._split_group_sender_prefix(content)
         elif sender_id and sender_id not in (2, "2"):
-            sender_index = self._sender_id_index()
-            sender_username = sender_index.get(int(sender_id), "")
-        if mtype == "文件/链接/卡片" and isinstance(content, str) and "<appmsg" in content.lower():
-            parsed_type, parsed_text = _parse_appmsg_xml(content)
-            if parsed_type and parsed_text:
-                mtype = parsed_type
-                content = parsed_text
+            try:
+                sender_int = int(sender_id)
+            except (TypeError, ValueError):
+                sender_int = None
+            if sender_int is not None:
+                sender_index = self._sender_id_index()
+                sender_username = sender_index.get(sender_int, "")
+        if mtype == "文件/链接/卡片" and isinstance(content, str):
+            if "<appmsg" in content or "<appmsg" in content[:4096].lower():
+                parsed_type, parsed_text = _parse_appmsg_xml(content)
+                if parsed_type and parsed_text:
+                    mtype = parsed_type
+                    content = parsed_text
         return {
             "local_id": r["local_id"],
             "server_id": r["server_id"],
@@ -2780,22 +2963,22 @@ class WeChatDB:
 
     @staticmethod
     def _friendly_content(content: bytes, mtype) -> str:
+        # Fast-path zstd magic check BEFORE decode('utf-8') to avoid raising UnicodeDecodeError on every compressed row.
+        if content[:4] == b"\x28\xb5\x2f\xfd":
+            zstd = _get_zstd_module()
+            if zstd is not None:
+                text = _zstd_decompress(zstd, content)
+                if text:
+                    return text
+            text = _extract_text_from_blob(content)
+            if text:
+                return text
+            return "[%s]" % mtype
         try:
             text = content.decode("utf-8")
         except UnicodeDecodeError:
-            if content[:4] == b"\x28\xb5\x2f\xfd":
-                # zstd 压缩的文本消息
-                zstd = _get_zstd_module()
-                if zstd is not None:
-                    text = _zstd_decompress(zstd, content)
-                    if text:
-                        return text
-                # 回退到 blob 提取（无法 zstd 解压时尝试直接剥离容器头）
-                text = _extract_text_from_blob(content)
-                if text:
-                    return text
             if mtype == "图片":
-                md5 = re.search(rb'md5="([0-9a-fA-F]{32})"', content)
+                md5 = _IMG_MD5_RE.search(content)
                 if md5:
                     return "[图片 md5=%s]" % md5.group(1).decode()
             return "[%s]" % mtype
@@ -2970,7 +3153,10 @@ class WeChatDB:
 
     @staticmethod
     def _pick_column(columns: set, *candidates: str) -> str:
-        """Resolve common snake/camel-case column spelling changes."""
+        """Resolve common snake/camel-case column spelling changes (O(1) exact-match fast path)."""
+        for candidate in candidates:
+            if candidate in columns:
+                return candidate
         folded = {str(column).casefold(): str(column) for column in columns}
         compact = {
             _COMPACT_COL_RE.sub("", str(column).casefold()): str(column)
@@ -3510,15 +3696,23 @@ class WeChatDB:
         for rel, path, _ in self._db_files:
             if os.path.basename(path).casefold() != "message_resource.db":
                 continue
-            conn = self._open(rel)
+            # Never crash 1-on-1 private chat reads if message_resource.db was skipped by early-stop key scan.
+            keys = getattr(self, "_keys", None)
+            if isinstance(keys, dict) and rel not in keys:
+                break
+            conn = None
             try:
+                conn = self._open(rel)
                 for rid, u in conn.execute(
                     "SELECT rowid, user_name FROM SenderName2Id"
                 ):
                     if u:
                         idx[int(rid)] = u
+            except (RuntimeError, sqlite3.Error, OSError):
+                pass
             finally:
-                conn.close()
+                if conn is not None:
+                    conn.close()
             break
         self._sender_id_cache = idx
         return idx

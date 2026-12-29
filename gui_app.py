@@ -389,9 +389,6 @@ def run() -> None:
             open_existing_dashboard(existing)
             return
 
-        # Single-instance ownership confirmed: safely sweep orphan .tmp files and crashed temp DB dirs.
-        cleanup_stale_temp_artifacts(max_age_seconds=0.0)
-
         from gui.server import state
 
         session_token = secrets.token_urlsafe(32)
@@ -402,6 +399,13 @@ def run() -> None:
         server_thread = threading.Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
         LOGGER.info("本地服务已启动：http://127.0.0.1:%s", port)
+        # Sweep stale crash artifacts (>60s old) asynchronously after server boot so cold start never blocks.
+        threading.Thread(
+            target=cleanup_stale_temp_artifacts,
+            kwargs={"max_age_seconds": 60.0},
+            name="wx-startup-cleanup",
+            daemon=True,
+        ).start()
         state.restore_saved_session_async()
 
         tray = None
@@ -433,12 +437,18 @@ def run() -> None:
             if not launch_default_browser(dashboard_url):
                 show_error(f"无法自动打开默认浏览器，请手动访问：\n{dashboard_url}", log_path)
             while not state.should_exit:
-                time.sleep(0.5)
+                state.wait_for_exit(5.0)
         finally:
             if tray is not None:
                 tray.stop()
             _clear_instance_record(port)
             state.cleanup()
+            try:
+                from core.ai_client import close_shared_https_pool
+
+                close_shared_https_pool()
+            except Exception:
+                pass
             cleanup_stale_temp_artifacts(max_age_seconds=0.0)
             server.shutdown()
             server.server_close()

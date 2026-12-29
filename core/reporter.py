@@ -13,7 +13,7 @@ from core.models import ChatMessage, GroupDailySummary
 MAX_COL_WIDTH = 60
 MIN_COL_WIDTH = 12
 MAX_EXCEL_CELL_CHARS = 32_767
-STREAM_EXCEL_THRESHOLD = 1500
+STREAM_EXCEL_THRESHOLD = 800
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 # Equivalent to openpyxl.cell.cell.ILLEGAL_CHARACTERS_RE (0x00-0x08, 0x0B-0x0C, 0x0E-0x1F)
 # implemented via str.translate for 3x-5x faster C-level sanitization without importing openpyxl on startup.
