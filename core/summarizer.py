@@ -1984,13 +1984,20 @@ def compute_summary_fingerprint(
     )
     h.update(header.encode("utf-8"))
     count = 0
+    batch: List[str] = []
+    append_b = batch.append
     for msg in (messages or []):
         count += 1
-        h.update(
-            f"\n{msg.id}|{msg.timestamp.isoformat(timespec='seconds')}|{msg.sender_nickname}|{msg.content}".encode(
-                "utf-8", errors="replace"
-            )
+        t = msg.timestamp
+        append_b(
+            f"\n{msg.id}|{t.year:04d}-{t.month:02d}-{t.day:02d}T{t.hour:02d}:{t.minute:02d}:{t.second:02d}|{msg.sender_nickname}|{msg.content}"
         )
+        if len(batch) >= 512:
+            h.update("".join(batch).encode("utf-8", errors="replace"))
+            batch.clear()
+    if batch:
+        h.update("".join(batch).encode("utf-8", errors="replace"))
+        batch.clear()
     h.update(f"\0count={count}".encode("ascii"))
     return h.hexdigest()
 

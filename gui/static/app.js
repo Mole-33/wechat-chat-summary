@@ -704,17 +704,19 @@ async function disconnectWechat() {
   }
 }
 
-function renderGroups() {
+function renderGroups(refreshSelects = true, showAll = false) {
   const q = $("groupSearch").value.trim().toLowerCase();
   const box = $("groupPicker");
   box.innerHTML = "";
-  const filtered = state.groups.filter((g) => g.name.toLowerCase().includes(q));
+  const filtered = q ? state.groups.filter((g) => g.name.toLowerCase().includes(q)) : state.groups;
   if (!filtered.length) {
     box.innerHTML = '<div class="empty-state compact">没有匹配的群聊</div>';
   }
+  const limit = showAll ? filtered.length : 80;
+  const visible = filtered.slice(0, limit);
   const frag = document.createDocumentFragment();
   const groupTplMap = state.settings.group_templates || {};
-  filtered.forEach((g) => {
+  visible.forEach((g) => {
     const label = document.createElement("label");
     label.className = "group-option";
     const cb = document.createElement("input");
@@ -733,9 +735,19 @@ function renderGroups() {
     label.append(cb, name, right);
     frag.appendChild(label);
   });
+  if (filtered.length > visible.length) {
+    const moreBtn = document.createElement("button");
+    moreBtn.type = "button";
+    moreBtn.className = "btn btn-secondary btn-xs";
+    moreBtn.style.width = "100%";
+    moreBtn.style.marginTop = "6px";
+    moreBtn.textContent = `展开全部 ${filtered.length} 个会话（当前显示前 ${visible.length} 个）`;
+    moreBtn.onclick = () => renderGroups(false, true);
+    frag.appendChild(moreBtn);
+  }
   box.appendChild(frag);
   updateGroupCount();
-  refreshGroupSelects();
+  if (refreshSelects) refreshGroupSelects();
 }
 
 function positionGroupDropdown() {
@@ -3737,7 +3749,7 @@ function bind() {
   if ($("btnDisconnect")) $("btnDisconnect").onclick = disconnectWechat;
   if ($("liveFilter")) $("liveFilter").oninput = debounce(renderLiveFeed, 120);
   $("groupToggle").onclick = () => toggleGroupDropdown();
-  $("groupSearch").oninput = debounce(renderGroups, 120);
+  $("groupSearch").oninput = debounce(() => renderGroups(false), 120);
   if ($("btnSelectAllGroups")) $("btnSelectAllGroups").onclick = () => {
     const q = $("groupSearch").value.trim().toLowerCase();
     state.groups.filter((g) => g.name.toLowerCase().includes(q)).forEach((g) => state.selected.add(g.id));
