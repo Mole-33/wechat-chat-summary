@@ -465,7 +465,27 @@ class GUIStateManager:
         self._ensure_summary_job_state()
         with self._summary_job_lock:
             job = self.summary_jobs.get(job_id)
-            return copy.deepcopy(job) if job is not None else None
+            if job is None:
+                return None
+            # Each job["results"][gid] entry is replaced atomically and never mutated in place;
+            # shallow-copying the top-level dict avoids deep-copying hundreds of KB under the lock every 1s poll.
+            snap = dict(job)
+            snap["results"] = dict(job.get("results") or {})
+            snap["errors"] = dict(job.get("errors") or {})
+            snap["group_names"] = list(job.get("group_names") or [])
+            return snap
+
+    def get_summary_job_status(self, job_id: str) -> Optional[Dict[str, Any]]:
+        """Lightweight status-only snapshot for scheduler polling without copying summary payloads."""
+        self._ensure_summary_job_state()
+        with self._summary_job_lock:
+            job = self.summary_jobs.get(job_id)
+            if job is None:
+                return None
+            return {
+                "status": job.get("status"),
+                "errors": dict(job.get("errors") or {}),
+            }
 
     def get_summary_result(self, job_id: str, group_id: str) -> Optional[Dict[str, Any]]:
         self._ensure_summary_job_state()
@@ -974,19 +994,47 @@ class GUIStateManager:
         group_name: str = "",
         event: str = "summary",
     ) -> None:
-        def _run() -> None:
-            try:
-                self.push_webhook(
-                    title,
-                    markdown,
-                    plain_text=plain_text,
-                    group_name=group_name,
-                    event=event,
-                )
-            except Exception as exc:
-                LOGGER.warning("后台 Webhook 推送失败（已忽略）：%s", exc)
+        """Queue async webhook dispatches through one paced worker to prevent burst QPS rate-limit drops."""
+        import queue as _queue
 
-        threading.Thread(target=_run, name="wx-webhook-push", daemon=True).start()
+        with self._lock:
+            wq = getattr(self, "_webhook_queue", None)
+            if wq is None:
+                wq = _queue.Queue(maxsize=64)
+                self._webhook_queue = wq
+
+                def _drain() -> None:
+                    while not getattr(self, "should_exit", False):
+                        try:
+                            item = wq.get(timeout=1.0)
+                        except _queue.Empty:
+                            continue
+                        try:
+                            self.push_webhook(
+                                item["title"],
+                                item["markdown"],
+                                plain_text=item["plain_text"],
+                                group_name=item["group_name"],
+                                event=item["event"],
+                            )
+                        except Exception as exc:
+                            LOGGER.warning("后台 Webhook 推送失败（已忽略）：%s", exc)
+                        finally:
+                            wq.task_done()
+                        if not wq.empty() and not getattr(self, "should_exit", False):
+                            time.sleep(0.4)
+
+                threading.Thread(target=_drain, name="wx-webhook-worker", daemon=True).start()
+        try:
+            wq.put_nowait({
+                "title": title,
+                "markdown": markdown,
+                "plain_text": plain_text,
+                "group_name": group_name,
+                "event": event,
+            })
+        except _queue.Full:
+            LOGGER.warning("后台 Webhook 推送队列已满（64 条），丢弃最新一条以防止积压")
 
     def push_webhook(
         self,
@@ -2166,7 +2214,9 @@ class GUIStateManager:
 
         def mark_cancelled() -> None:
             with self._summary_job_lock:
-                job = self.summary_jobs[job_id]
+                job = self.summary_jobs.get(job_id)
+                if job is None:
+                    return
                 result_count = len(job.get("results") or {})
                 job["status"] = "cancelled"
                 job["stage"] = "cancelled"
@@ -2179,7 +2229,10 @@ class GUIStateManager:
                 job["finished_at"] = datetime.now().isoformat(timespec="seconds")
 
         def worker_body():
-            job = self.summary_jobs[job_id]
+            with self._summary_job_lock:
+                job = self.summary_jobs.get(job_id)
+            if job is None:
+                return
             if is_cancelled():
                 mark_cancelled()
                 return
@@ -2280,6 +2333,8 @@ class GUIStateManager:
                         stage="summarizing",
                     )
 
+                    group_steps_map: Dict[str, Tuple[int, int]] = job.setdefault("_group_steps", {})
+
                     def progress(call_index, total_calls, text):
                         call_ratio = max(0.0, min(call_index / max(total_calls, 1), 1.0))
                         next_stage = "merging" if "合并" in str(text or "") else "summarizing"
@@ -2293,8 +2348,9 @@ class GUIStateManager:
                                 rate_hits > 0 and int(snap.get("current_limit") or 1) < int(snap.get("max_limit") or 1)
                             )
                         with self._summary_job_lock:
-                            job["completed_steps"] = int(call_index)
-                            job["total_steps"] = int(total_calls)
+                            group_steps_map[group_id] = (int(call_index), max(int(total_calls), 1))
+                            job["completed_steps"] = sum(pair[0] for pair in group_steps_map.values())
+                            job["total_steps"] = sum(pair[1] for pair in group_steps_map.values())
                             if rate_hits > 0:
                                 job["rate_limit_hits"] = max(int(job.get("rate_limit_hits") or 0), rate_hits)
                             job["rate_limited"] = in_cooldown
@@ -2475,13 +2531,14 @@ class GUIStateManager:
             except Exception as exc:
                 LOGGER.exception("总结任务意外失败：%s", job_id)
                 with self._summary_job_lock:
-                    job = self.summary_jobs[job_id]
-                    job["errors"]["_global"] = _scrub_sensitive_text(exc)
-                    job["status"] = "failed"
-                    job["stage"] = "failed"
-                    job["progress"] = 100
-                    job["message"] = "总结任务意外失败"
-                    job["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                    job = self.summary_jobs.get(job_id)
+                    if job is not None:
+                        job["errors"]["_global"] = _scrub_sensitive_text(exc)
+                        job["status"] = "failed"
+                        job["stage"] = "failed"
+                        job["progress"] = 100
+                        job["message"] = "总结任务意外失败"
+                        job["finished_at"] = datetime.now().isoformat(timespec="seconds")
             finally:
                 with self._summary_job_lock:
                     if self._current_summary_job_id == job_id:
@@ -2567,19 +2624,33 @@ class GUIStateManager:
             for group_id, start in runnable:
                 if self.should_exit:
                     return
-                while self.active_summary_job_id() and not self.should_exit:
-                    if wait_tick():
+                job_id = ""
+                while not self.should_exit:
+                    while self.active_summary_job_id() and not self.should_exit:
+                        if wait_tick():
+                            return
+                    if self.should_exit or not self.settings.get("schedule_enabled", False) or not self.reader.connected:
                         return
-                if self.should_exit:
-                    return
-                try:
-                    job_id = self.start_summary_job([group_id], start, now, provider_id, automatic=True)
-                except Exception as exc:
-                    last_error_text = str(exc)
-                    LOGGER.exception("定时总结启动失败：%s", exc)
+                    try:
+                        job_id = self.start_summary_job([group_id], start, now, provider_id, automatic=True)
+                        break
+                    except ValueError as exc:
+                        # Retry wait cleanly if a manual summary won the TOCTOU window right before start_summary_job.
+                        if "已有总结任务正在运行" in str(exc):
+                            if wait_tick():
+                                return
+                            continue
+                        last_error_text = str(exc)
+                        LOGGER.warning("定时总结跳过（%s）：%s", group_id, exc)
+                        break
+                    except Exception as exc:
+                        last_error_text = str(exc)
+                        LOGGER.exception("定时总结启动失败：%s", exc)
+                        break
+                if not job_id:
                     continue
                 while True:
-                    job = self.get_summary_job(job_id) or {}
+                    job = self.get_summary_job_status(job_id) or {}
                     if job.get("status") not in {"queued", "running", "cancelling"} or self.should_exit:
                         if job.get("status") == "completed":
                             succeeded_any = True
@@ -2663,10 +2734,19 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
 
     def _json(self, data: Any, status: int = 200):
-        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        use_gzip = (
+            len(body) >= 16_384
+            and "gzip" in str(self.headers.get("Accept-Encoding") or "").lower()
+        )
+        if use_gzip:
+            body = gzip.compress(body, compresslevel=1)
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self._send_security_headers()
@@ -3852,7 +3932,9 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                             messages = manager.reader.read_range(group_id, group["name"], start, end)
                         try:
                             is_sys = manager.engine.is_system_message
-                            messages = [m for m in messages if not is_sys(m.content, m.msg_type)]
+                            messages = manager._apply_noise_filters([
+                                m for m in messages if not is_sys(m.content, m.msg_type)
+                            ])
                             if not messages:
                                 raise ValueError("该日期没有文字消息")
                             summary = manager.engine.compute_daily_summary(

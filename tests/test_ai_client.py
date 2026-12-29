@@ -679,6 +679,74 @@ class TestCompatibleAIClient(unittest.TestCase):
             db._prewarm_shards_parallel(["msg/message_0.db", "msg/message_1.db", "msg/message_2.db"])
             self.assertEqual(set(opened_rels), {"msg/message_0.db", "msg/message_1.db", "msg/message_2.db"})
 
+    def test_v112_wave13_gzip_error_body_restores_http400_fallback_and_feishu_headings(self):
+        import gzip
+        import io
+        import urllib.error
+        import zlib
+        from email.message import Message
+        from core.ai_client import _decompress_http_body
+        from core.webhook import build_webhook_request
+
+        # 1. _decompress_http_body handles both gzip and deflate cleanly.
+        payload_bytes = json.dumps({"error": {"message": "response_format json_object unsupported"}}).encode("utf-8")
+        gz_bytes = gzip.compress(payload_bytes)
+        df_bytes = zlib.compress(payload_bytes)
+        self.assertEqual(_decompress_http_body(gz_bytes, {"Content-Encoding": "gzip"}, 65536), payload_bytes)
+        self.assertEqual(_decompress_http_body(df_bytes, {"Content-Encoding": "deflate"}, 65536), payload_bytes)
+
+        # 2. Gzipped HTTP 400 error body is decoded so chat() strips response_format and succeeds!
+        client = CompatibleAIClient({
+            "kind": "custom", "base_url": "https://api.example.com/v1",
+            "api_key": "sk-test", "model": "demo-model",
+        })
+        seen_bodies = []
+
+        class FakeOK:
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def read(self, *_a):
+                return json.dumps({
+                    "choices": [{"message": {"content": '{"core_summary":"ok"}'}, "finish_reason": "stop"}],
+                    "usage": {"total_tokens": 10},
+                }).encode("utf-8")
+
+        def fake_open(req, timeout=None):
+            body = json.loads(req.data.decode("utf-8"))
+            seen_bodies.append(body)
+            if len(seen_bodies) == 1:
+                hdrs = Message()
+                hdrs["Content-Encoding"] = "gzip"
+                raise urllib.error.HTTPError(
+                    req.full_url, 400, "Bad Request", hdrs, io.BytesIO(gz_bytes),
+                )
+            return FakeOK()
+
+        with patch.object(client.opener, "open", side_effect=fake_open):
+            out = client.chat("sys", "user", json_mode=True)
+        self.assertEqual(len(seen_bodies), 2)
+        self.assertIn("response_format", seen_bodies[0])
+        self.assertNotIn("response_format", seen_bodies[1])
+        self.assertIn("ok", out["content"])
+
+        # 3. Feishu card converts ATX headings & blockquotes so raw '## ' isn't shown literally.
+        _url, feishu_payload = build_webhook_request(
+            "feishu",
+            "https://open.feishu.cn/open-apis/bot/v2/hook/abc1234567890",
+            "日报",
+            "## 核心摘要\n> 重点提示\n- 完成发布",
+        )
+        card_md = feishu_payload["card"]["elements"][0]["content"]
+        self.assertNotIn("## 核心摘要", card_md)
+        self.assertIn("**核心摘要**", card_md)
+        self.assertIn("｜ 重点提示", card_md)
+
 
 if __name__ == "__main__":
     unittest.main()

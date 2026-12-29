@@ -10,6 +10,7 @@ import io
 import ipaddress
 import json
 import random
+import select
 import socket
 import ssl
 import threading
@@ -17,6 +18,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from typing import Dict, List, Optional
 
 from config import APP_VERSION
@@ -102,6 +104,13 @@ class _HTTPSConnectionPool:
                     except Exception:
                         pass
                     continue
+                # Fast <0.1ms non-blocking probe: if an idle socket is readable, the server sent FIN/RST.
+                try:
+                    if hasattr(conn.sock, "fileno") and select.select([conn.sock], [], [], 0)[0]:
+                        conn.close()
+                        continue
+                except (OSError, ValueError, TypeError):
+                    pass
                 try:
                     conn.timeout = timeout
                     conn.sock.settimeout(timeout)
@@ -246,6 +255,13 @@ class _PooledHTTPSHandler(urllib.request.HTTPSHandler):
                 conn.request(method, selector, body=req.data, headers=headers)
                 resp = conn.getresponse()
                 return _PooledResponseWrapper(resp, conn, self._pool, host, req.get_full_url())
+            except (socket.timeout, TimeoutError) as exc:
+                # Never silently retry read/connect timeouts on a reused POST socket (avoids 2x latency & double-billing).
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise urllib.error.URLError(exc) from exc
             except _TRANSIENT_STREAM_ERRORS as exc:
                 try:
                     conn.close()
@@ -259,10 +275,42 @@ class _PooledHTTPSHandler(urllib.request.HTTPSHandler):
                     conn.close()
                 except Exception:
                     pass
-                if reused and isinstance(exc, (OSError, http.client.HTTPException)):
+                if reused and isinstance(exc, (ConnectionError, http.client.HTTPException)):
                     continue
                 raise urllib.error.URLError(exc) from exc
         raise urllib.error.URLError("HTTPS connection failed")
+
+
+def _decompress_http_body(raw_bytes: bytes, headers: object, max_bytes: int) -> bytes:
+    """Safely decompress gzip/deflate HTTP bodies (both 2xx and error responses) with a zip-bomb cap."""
+    if not raw_bytes:
+        return raw_bytes
+    get_hdr = getattr(headers, "get", None)
+    content_encoding = str(get_hdr("Content-Encoding") if callable(get_hdr) else "").strip().lower()
+    if "gzip" in content_encoding or (not content_encoding and raw_bytes[:2] == b"\x1f\x8b"):
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes)) as gz:
+                out = gz.read(max_bytes + 1)
+            if len(out) > max_bytes:
+                raise APIClientError("AI 平台响应内容过大，已中止读取")
+            return out
+        except APIClientError:
+            raise
+        except OSError:
+            return raw_bytes
+    if "deflate" in content_encoding:
+        for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+            try:
+                decomp = zlib.decompressobj(wbits)
+                out = decomp.decompress(raw_bytes, max_bytes + 1)
+                if len(out) > max_bytes:
+                    raise APIClientError("AI 平台响应内容过大，已中止读取")
+                return out
+            except APIClientError:
+                raise
+            except zlib.error:
+                continue
+    return raw_bytes
 
 
 def _error_message(payload) -> str:
@@ -521,7 +569,7 @@ class CompatibleAIClient:
         body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {
             "Accept": "application/json",
-            "Accept-Encoding": "gzip",
+            "Accept-Encoding": "gzip, deflate",
             "User-Agent": f"WeChat-AI-Summary/{APP_VERSION}",
         }
         if self.api_key:
@@ -547,17 +595,7 @@ class CompatibleAIClient:
                     if len(raw_bytes) > MAX_RESPONSE_BYTES:
                         raise APIClientError("AI 平台响应内容过大，已中止读取")
                     resp_headers = getattr(response, "headers", None) or {}
-                    content_encoding = str(resp_headers.get("Content-Encoding") or "").strip().lower()
-                    if "gzip" in content_encoding and raw_bytes:
-                        try:
-                            with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes)) as gz:
-                                raw_bytes = gz.read(MAX_RESPONSE_BYTES + 1)
-                            if len(raw_bytes) > MAX_RESPONSE_BYTES:
-                                raise APIClientError("AI 平台响应内容过大，已中止读取")
-                        except APIClientError:
-                            raise
-                        except OSError:
-                            pass
+                    raw_bytes = _decompress_http_body(raw_bytes, resp_headers, MAX_RESPONSE_BYTES)
                     raw = raw_bytes.decode("utf-8", errors="replace")
                 if cancel_event is not None and cancel_event.is_set():
                     raise APIClientCancelledError("请求已取消")
@@ -627,7 +665,11 @@ class CompatibleAIClient:
                 raw_err = exc.read(65536)
             except TypeError:
                 raw_err = exc.read()
-            detail = raw_err.decode("utf-8", errors="replace")[:800]
+            if isinstance(raw_err, (bytes, bytearray)):
+                raw_err = _decompress_http_body(bytes(raw_err), getattr(exc, "headers", None) or {}, 262_144)
+                detail = raw_err.decode("utf-8", errors="replace")[:800]
+            else:
+                detail = str(raw_err or "")[:800]
             try:
                 parsed = json.loads(detail)
                 detail = _error_message(parsed) or detail
@@ -757,6 +799,9 @@ class CompatibleAIClient:
                     stripped = True
                 if "max_tokens" in request_body and "max_tokens" in msg:
                     request_body.pop("max_tokens", None)
+                    stripped = True
+                if "thinking" in request_body and "thinking" in msg:
+                    request_body.pop("thinking", None)
                     stripped = True
                 if not stripped:
                     raise

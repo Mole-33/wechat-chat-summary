@@ -8,6 +8,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import re
 import ssl
 import time
 import urllib.error
@@ -17,7 +18,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, Optional
 
 from config import APP_NAME, APP_VERSION
-from core.ai_client import _build_proxy_url, _get_shared_ssl_context
+from core.ai_client import _build_proxy_url, _get_shared_ssl_context, _parse_retry_after
 
 
 LOGGER = logging.getLogger("wechat_ai_summary")
@@ -33,6 +34,9 @@ _MAX_WECOM_BYTES = 3900
 _MAX_BODY_CHARS = 3800
 _TRANSIENT_WEBHOOK_HTTP_CODES = frozenset({429, 502, 503, 504})
 _REDIRECT_WEBHOOK_HTTP_CODES = frozenset({301, 302, 303, 307, 308})
+_TRANSIENT_PLATFORM_CODES = frozenset({45009, 130101, 11232, 9499})
+_FEISHU_HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$", re.M)
+_FEISHU_QUOTE_RE = re.compile(r"^>\s?", re.M)
 
 
 class _WebhookNoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -177,7 +181,10 @@ def build_webhook_request(
 
     if norm_kind == "feishu":
         ts_sec = int(ts_float)
-        card_body = _truncate_chars(clean_md, _MAX_BODY_CHARS)
+        # Feishu interactive card markdown doesn't render ATX headings or blockquotes; convert to bold/clean lines.
+        feishu_md = _FEISHU_HEADING_RE.sub(r"**\1**", clean_md)
+        feishu_md = _FEISHU_QUOTE_RE.sub("｜ ", feishu_md)
+        card_body = _truncate_chars(feishu_md, _MAX_BODY_CHARS)
         payload: Dict[str, Any] = {
             "msg_type": "interactive",
             "card": {
@@ -229,6 +236,26 @@ def _build_opener(proxy_config: Optional[Dict[str, str]], target_url: str) -> ur
             handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
     handlers.append(urllib.request.HTTPSHandler(context=_get_shared_ssl_context()))
     return urllib.request.build_opener(*handlers)
+
+
+def _is_platform_rate_limited(kind: str, raw_body: str) -> bool:
+    if not raw_body.strip():
+        return False
+    try:
+        parsed = json.loads(raw_body)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    raw_code = (
+        parsed.get("errcode")
+        if kind in {"wecom", "dingtalk"}
+        else parsed.get("code", parsed.get("StatusCode"))
+    )
+    try:
+        return int(raw_code) in _TRANSIENT_PLATFORM_CODES
+    except (TypeError, ValueError):
+        return False
 
 
 def _check_platform_response(kind: str, raw_body: str) -> None:
@@ -301,30 +328,36 @@ def send_webhook(
             with opener.open(req, timeout=req_timeout) as resp:
                 status_code = getattr(resp, "status", 200)
                 resp_text = resp.read(65_536).decode("utf-8", errors="replace")
+            if attempt + 1 < attempts and _is_platform_rate_limited(norm_kind, resp_text):
+                time.sleep(1.5 * (attempt + 1))
+                continue
             break
         except urllib.error.HTTPError as exc:
-            if exc.code in _REDIRECT_WEBHOOK_HTTP_CODES:
-                try:
-                    exc.close()
-                except Exception:
-                    pass
-                raise WebhookError(f"Webhook 地址返回重定向（HTTP {exc.code}），出于安全策略已拒绝跟随跳转") from None
-            if exc.code in _TRANSIENT_WEBHOOK_HTTP_CODES and attempt + 1 < attempts:
-                try:
-                    exc.close()
-                except Exception:
-                    pass
-                time.sleep(0.6 * (2 ** attempt))
-                continue
-            detail = ""
             try:
-                detail = exc.read(4096).decode("utf-8", errors="replace").strip()
-            except Exception:
-                pass
-            raise WebhookError(
-                f"Webhook 推送失败（HTTP {exc.code}）" + (f"：{detail[:200]}" if detail else "")
-            ) from None
+                if exc.code in _REDIRECT_WEBHOOK_HTTP_CODES:
+                    raise WebhookError(f"Webhook 地址返回重定向（HTTP {exc.code}），出于安全策略已拒绝跟随跳转") from None
+                if exc.code in _TRANSIENT_WEBHOOK_HTTP_CODES and attempt + 1 < attempts:
+                    retry_after = _parse_retry_after((exc.headers or {}).get("Retry-After") or "")
+                    wait_sec = min(retry_after, 10.0) if retry_after is not None else (0.6 * (2 ** attempt))
+                    time.sleep(max(0.2, wait_sec))
+                    continue
+                detail = ""
+                try:
+                    detail = exc.read(4096).decode("utf-8", errors="replace").strip()
+                except Exception:
+                    pass
+                raise WebhookError(
+                    f"Webhook 推送失败（HTTP {exc.code}）" + (f"：{detail[:200]}" if detail else "")
+                ) from None
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
         except urllib.error.URLError as exc:
+            # Never retry permanent TLS certificate verification failures.
+            if isinstance(getattr(exc, "reason", None), ssl.SSLCertVerificationError):
+                raise WebhookError(f"Webhook TLS 证书校验失败：{exc.reason}") from None
             if attempt + 1 < attempts:
                 time.sleep(0.6 * (2 ** attempt))
                 continue

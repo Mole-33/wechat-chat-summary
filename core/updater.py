@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -282,6 +283,9 @@ class UpdateManager:
                 raise RuntimeError("更新包哈希校验失败，文件已删除")
             os.replace(part_path, target)
             return target
+        except (http.client.IncompleteRead, socket.timeout, TimeoutError, ConnectionResetError, OSError) as exc:
+            part_path.unlink(missing_ok=True)
+            raise RuntimeError(f"更新包下载中断，请检查网络或代理后重试：{exc}") from None
         except Exception:
             part_path.unlink(missing_ok=True)
             raise

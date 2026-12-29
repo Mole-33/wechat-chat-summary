@@ -2815,6 +2815,25 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertIn("exportResourcesCsv", js_t3)
         self.assertIn("&format=html", js_t3)
 
+        # 8. Wave 13: lightweight get_summary_job_status + gzipped large JSON response + DPAPI atomic replace retry.
+        st_snap = self.manager.get_summary_job_status(job_id)
+        self.assertIsNotNone(st_snap)
+        self.assertEqual(st_snap["status"], "completed")
+        self.assertNotIn("results", st_snap)
+
+        # Large /api/summary/job response with Accept-Encoding: gzip compresses transparently.
+        with self.manager._summary_job_lock:
+            self.manager.summary_jobs[job_id]["results"]["g1@chatroom"]["markdown"] = "重复压测报告内容\n" * 1500
+        st_gz, hdr_gz, body_gz = self._raw_request(
+            "GET",
+            f"/api/summary/job?id={job_id}",
+            headers={"X-Session-Token": self.token, "Accept-Encoding": "gzip"},
+        )
+        self.assertEqual(st_gz, 200)
+        self.assertEqual(hdr_gz.get("Content-Encoding", "").lower(), "gzip")
+        parsed_gz = json.loads(gzip.decompress(body_gz).decode("utf-8"))
+        self.assertEqual(parsed_gz["status"], "completed")
+
 
 if __name__ == "__main__":
     unittest.main()
