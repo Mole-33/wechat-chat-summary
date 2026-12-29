@@ -2540,6 +2540,23 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         _, _, js_b = self._raw_request("GET", "/app.js")
         self.assertIn('exportFilteredMessages("csv")', js_b.decode("utf-8"))
 
+        # 4. Prebaked Whale Girl EXE/tray .ico contains all 6 standard Windows sizes and is used by write_ico().
+        import tempfile
+        from pathlib import Path
+        from tools.generate_icon import WHALE_GIRL_ICO, _load_ico_frames, write_ico
+
+        self.assertTrue(WHALE_GIRL_ICO.is_file())
+        prebaked = _load_ico_frames(WHALE_GIRL_ICO)
+        for sz in (256, 128, 64, 48, 32, 16):
+            self.assertIn(sz, prebaked)
+            self.assertTrue(prebaked[sz].startswith(b"\x89PNG\r\n\x1a\n"))
+        with tempfile.TemporaryDirectory() as tmp:
+            built_ico = Path(tmp) / "app.ico"
+            write_ico(built_ico, sizes=(256, 64, 32, 16))
+            rebuilt_frames = _load_ico_frames(built_ico)
+            self.assertEqual(set(rebuilt_frames.keys()), {256, 64, 32, 16})
+            self.assertEqual(rebuilt_frames[64], prebaked[64])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -234,3 +234,4 @@ v1.11 导出提速与深度 Token 节省优化（本地开发中）
 - **大幅提升大表导出速度并降低峰值内存**（`core/reporter.py`、`gui/server.py`、前端工作台）：
   - **Excel 流式写盘（`write_only=True`）**：消息明细超过 1,500 条时自动切换 `openpyxl.Workbook(write_only=True)` 流式写入，仅抽样前 300 条预置列宽、明细行零对象开销直写且免二次扫描，万条级 Excel 导出提速 **5x–10x**、峰值内存下降约 **80%**；XML 非法字符清洗改用 C 级 `str.translate` 查表提速 3x–5x。
   - **新增极速 CSV & JSONL 导出**：`/api/messages/export` 新增 `format=csv`（带 UTF-8 BOM 防 Excel 乱码及公式注入转义，万条消息毫秒级导出）与 `format=jsonl`（紧凑单行 NDJSON）；超 5,000 条 JSON 导出自动切换紧凑序列化；前端「检索与问答」栏新增 **「导出 CSV」** 快捷按钮。
+- **EXE 桌面图标与系统托盘图标升级为鲸鱼娘**（`tools/whale_girl.ico`、`tools/generate_icon.py`）：内置 256/128/64/48/32/16 六档高清圆角鲸鱼娘图标帧，打包生成的单文件 EXE、便携目录版及 Windows 系统托盘图标统一替换为鲸鱼娘形象。
