@@ -219,3 +219,7 @@ v1.10（本地开发中）断点精度加固、媒体刷屏降噪、托盘/SQLit
   - 新增首次启动 3 步状态引导条（连接微信 → 选择群聊 → 配置 AI Key，完成后自动收起，提供一键「配置 AI Key」与「一键测试连接」快捷按钮）；进度区新增实时 429/503 限流退避提示条；失败卡片补齐「⚙️ 检查 AI 设置」可操作恢复入口，断点补全按钮显示明确「断点补全中…」状态。
   - 收敛高开销 GPU 动效：移除全屏固定层 `filter: blur(135px)` 与空闲无限上下浮动动画，空闲零 GPU 重绘；为总结卡片、依据引文、问答与代码块全面补齐 `overflow-wrap: anywhere` 溢出防护；加固 `api()` 非 JSON/断网异常与 `loadAccounts()` 数组空安全保护。
 - **单文件 EXE 冒烟测试覆盖增强**（`.github/workflows/release.yml`）：单文件 EXE 冒烟测试扩展校验全部 7 项内置静态资源（含 `.webp` MIME 与体积）、`/api/diagnostics` 数据库健康检查，并输出冷启动至心跳就绪耗时（ms）。
+- **MCP 协议安全/并发对齐、版本比较与 DPAPI 防误覆盖加固**（`core/mcp_server.py`、`core/updater.py`、`core/secure_settings.py`、`gui_app.py`）：
+  - `core/mcp_server.py`：`summarize_group` 将 `_self_names_for_group()` 移入 `_db_lock` 临界区并复用会话级内存断点缓存（`_chunk_checkpoint_cache`）；MCP 工具异常返回统一经 `_scrub_mcp_error()` 脱敏密钥/代理密码/本地用户路径；补齐 `start >= end` 与非数字 `limit` 参数安全兜底。
+  - `core/updater.py` & `gui_app.py`：修复 `_version_tuple()` 解析预发布版本号（如 `v1.9-rc1` 误拼为 `(1, 91)` 大于 `v1.10`）的比较边界；临时产物回收新增清理中断下载遗留的 `data/updates/*.part`。
+  - `core/secure_settings.py`：修复 `secrets.bin` 解密失败时旧配置自动迁移仍调用 `_save_secrets(force=True)` 可能覆盖原凭据文件的边界缺陷。

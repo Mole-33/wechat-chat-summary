@@ -582,6 +582,30 @@ class TestCompatibleAIClient(unittest.TestCase):
         self.assertEqual(client._concurrency_gate.snapshot()["rate_limit_hits"], 1)
         self.assertLess(client._concurrency_gate.snapshot()["current_limit"], client._concurrency_gate.max_limit)
 
+    def test_v110_updater_prerelease_version_comparison_and_dpapi_reload_no_overwrite(self):
+        # 1. Pre-release suffixes like v1.9-rc1 must parse as (1, 9), NOT (1, 91) > (1, 10).
+        self.assertEqual(updater._version_tuple("v1.9-rc1"), (1, 9))
+        self.assertEqual(updater._version_tuple("v1.10"), (1, 10))
+        self.assertGreater(updater._version_tuple("v1.10"), updater._version_tuple("v1.9-rc1"))
+
+        # 2. If secrets.bin fails to decrypt during reload(), legacy settings repair must NOT overwrite secrets.bin.
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            settings_p = root / "settings.json"
+            secrets_p = root / "secrets.bin"
+            original_cipher = b"UNDECRYPTABLE_DPAPI_BLOB_FROM_OTHER_ACCOUNT"
+            secrets_p.write_bytes(original_cipher)
+            settings_p.write_text(
+                json.dumps({
+                    "providers": [{"id": "p1", "kind": "openai", "name": "OpenAI", "base_url": "sk-legacy-plain-key-1234567890", "model": "gpt-4o"}],
+                }),
+                encoding="utf-8",
+            )
+            with patch("core.secure_settings.unprotect_bytes", side_effect=RuntimeError("DPAPI decrypt failed")):
+                store = SettingsStore(settings_p, secrets_p)
+            self.assertTrue(store._secrets_load_failed)
+            self.assertEqual(secrets_p.read_bytes(), original_cipher)
+
 
 if __name__ == "__main__":
     unittest.main()
