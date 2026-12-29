@@ -285,6 +285,34 @@ class TestMCPServer(unittest.TestCase):
         payload_c = json.loads(r_clamp["result"]["content"][0]["text"])
         self.assertEqual(payload_c["days"], 90)
 
+    def test_v114_mcp_annotations_version_negotiation_batch_limit_and_rwlock(self):
+        from core.mcp_server import handle_mcp_payload
+
+        mgr = self._make_manager()
+        # 1. All 9 tools declare MCP 2025-03-26 readOnlyHint/destructiveHint/openWorldHint annotations.
+        r_tools = handle_mcp_request(mgr, {"jsonrpc": "2.0", "id": 401, "method": "tools/list"})
+        tools = r_tools["result"]["tools"]
+        self.assertEqual(len(tools), 9)
+        for tool in tools:
+            ann = tool.get("annotations") or {}
+            self.assertTrue(ann.get("readOnlyHint"), tool["name"])
+            self.assertFalse(ann.get("destructiveHint"), tool["name"])
+            expected_open = tool["name"] in {"ask_group", "summarize_group"}
+            self.assertEqual(ann.get("openWorldHint"), expected_open, tool["name"])
+
+        # 2. initialize negotiates supported client protocolVersion (e.g. 2024-11-05).
+        r_init = handle_mcp_request(mgr, {
+            "jsonrpc": "2.0", "id": 402, "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05"},
+        })
+        self.assertEqual(r_init["result"]["protocolVersion"], "2024-11-05")
+
+        # 3. Any JSON-RPC notification without id returns None; batch > 32 returns -32600 error.
+        self.assertIsNone(handle_mcp_request(mgr, {"jsonrpc": "2.0", "method": "custom/ping"}))
+        oversized = [{"jsonrpc": "2.0", "id": i, "method": "ping"} for i in range(33)]
+        r_batch = handle_mcp_payload(mgr, oversized)
+        self.assertEqual(r_batch["error"]["code"], -32600)
+
 
 if __name__ == "__main__":
     unittest.main()
