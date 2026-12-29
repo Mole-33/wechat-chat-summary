@@ -632,31 +632,71 @@ def extract_master_key_from_cfg(pid: int) -> Optional[Tuple[str, int, str]]:
                 return ctypes.string_at(buf, br.value)
             return None
 
-        image = read(base, mod_size)
-        if not image or len(image) != mod_size:
-            return None
-        # 扫 global_config SSO 地标(size==13@+16, cap==15@+24, 内容内联@+0)
-        # 用 C 级 bytes.rfind 替代逐 8 字节 Python 循环，扫描 ~160MB weixin.dll 快数百倍。
+        # Reverse-scan committed readable regions in [base, base+mod_size) using one 4 MiB scratch buffer
+        # instead of allocating 320-520 MB for the entire weixin.dll image (and tolerates guard pages).
         pos = -1
         landmark_len = len(CFG_LANDMARK)
-        image_len = len(image)
-        search_end = image_len
-        while search_end >= landmark_len:
-            idx = image.rfind(CFG_LANDMARK, 0, search_end)
-            if idx < 0:
+        mod_end = base + mod_size
+        regions: List[Tuple[int, int]] = []
+        scan_addr = base
+        while scan_addr < mod_end:
+            mbi = _MBI()
+            r = _k32.VirtualQueryEx(h, ctypes.c_void_p(scan_addr), ctypes.byref(mbi), ctypes.sizeof(mbi))
+            if r == 0 or mbi.RegionSize <= 0:
                 break
-            candidate = idx + 16
+            reg_start = max(base, mbi.BaseAddress or 0)
+            reg_end = min(mod_end, (mbi.BaseAddress or 0) + mbi.RegionSize)
             if (
-                candidate > 0
-                and (image_len - candidate) % 8 == 0
-                and candidate + 12 <= image_len
-                and struct.unpack_from("<I", image, candidate)[0] == landmark_len
+                reg_end > reg_start
+                and mbi.State == 0x1000
+                and (mbi.Protect & 0xFF) & 0xE6
+                and not (mbi.Protect & 0x100)
             ):
-                cap = struct.unpack_from("<I", image, candidate + 8)[0]
-                if cap and (cap | 0xF) == 0xF:
-                    pos = candidate
+                regions.append((reg_start, reg_end - reg_start))
+            next_addr = (mbi.BaseAddress or 0) + mbi.RegionSize
+            if next_addr <= scan_addr:
+                break
+            scan_addr = next_addr
+
+        chunk_sz = 4 * 1024 * 1024
+        overlap = 32
+        scratch = bytearray(chunk_sz)
+        for reg_start, reg_size in reversed(regions):
+            if pos >= 0:
+                break
+            chunk_end_off = reg_size
+            while chunk_end_off > 0 and pos < 0:
+                chunk_start_off = max(0, chunk_end_off - chunk_sz)
+                read_len = chunk_end_off - chunk_start_off
+                br = ctypes.c_size_t(0)
+                cbuf = (ctypes.c_char * read_len).from_buffer(scratch)
+                ok = _k32.ReadProcessMemory(
+                    h, ctypes.c_void_p(reg_start + chunk_start_off), cbuf, read_len, ctypes.byref(br),
+                )
+                if ok and br.value >= landmark_len:
+                    nread = int(br.value)
+                    chunk_base_rel = (reg_start + chunk_start_off) - base
+                    search_end = nread
+                    while search_end >= landmark_len:
+                        idx = scratch.rfind(CFG_LANDMARK, 0, search_end)
+                        if idx < 0:
+                            break
+                        cand_local = idx + 16
+                        cand_rel = chunk_base_rel + cand_local
+                        if (
+                            cand_rel > 0
+                            and (mod_size - cand_rel) % 8 == 0
+                            and cand_local + 12 <= nread
+                            and struct.unpack_from("<I", scratch, cand_local)[0] == landmark_len
+                        ):
+                            cap = struct.unpack_from("<I", scratch, cand_local + 8)[0]
+                            if cap and (cap | 0xF) == 0xF:
+                                pos = cand_rel
+                                break
+                        search_end = idx + landmark_len - 1
+                if chunk_start_off == 0:
                     break
-            search_end = idx + landmark_len - 1
+                chunk_end_off = chunk_start_off + overlap
         if pos < 0:
             return None
         # 指针链: v18 = *(base + pos - CFG_PTR_BACK); cfg = *(v18 + CFG_OFFSET)
@@ -2334,7 +2374,12 @@ class WeChatDB:
                             tags[tag_off:tag_off + 16] = tag_bytes
                             updated += 1
                 pgno += page_count
-            expected_size = new_total_pages * PAGE_SZ
+            actual_pages = max(0, pgno - 1)
+            if actual_pages * 16 < len(tags):
+                del tags[actual_pages * 16:]
+            elif actual_pages * 16 > len(tags):
+                tags.extend(b"\x00" * (actual_pages * 16 - len(tags)))
+            expected_size = actual_pages * PAGE_SZ
             fout.seek(0, os.SEEK_END)
             if fout.tell() != expected_size:
                 fout.truncate(expected_size)
@@ -2572,7 +2617,7 @@ class WeChatDB:
 
     def _shard_rows(
         self, tables, sql_ext, params=(), order_ext="", per_shard_limit=None,
-        strict=False,
+        strict=False, include_media_cols=True,
     ):
         """跨分片执行统一 SELECT，返回合并后的 sqlite3.Row 列表（调用方后续排序）。
 
@@ -2595,7 +2640,9 @@ class WeChatDB:
         for conn, table in tables:
             try:
                 columns = self._table_columns(conn, table)
-                projection = self._message_projection(conn, table, columns=columns)
+                projection = self._message_projection(
+                    conn, table, columns=columns, include_media_cols=include_media_cols,
+                )
                 table_sql_ext = self._message_sql_fragment(conn, table, sql_ext, columns=columns)
                 table_order_ext = self._message_sql_fragment(conn, table, order_ext, columns=columns)
                 rows += conn.execute(
@@ -2624,6 +2671,7 @@ class WeChatDB:
             user,
             lambda tables: self._shard_rows(
                 tables, "", order_ext=self._MSG_ORDER_DESC, per_shard_limit=cap,
+                include_media_cols=False,
             ),
         )
         if not rows:
@@ -2664,7 +2712,9 @@ class WeChatDB:
             rows = []
             for conn, table in tables:
                 columns = self._table_columns(conn, table)
-                projection = self._message_projection(conn, table, columns=columns)
+                projection = self._message_projection(
+                    conn, table, columns=columns, include_media_cols=False,
+                )
                 table_where = self._message_sql_fragment(conn, table, where, columns=columns)
                 expected_index = table + "_SORTSEQ"
                 index_names = {
@@ -3190,12 +3240,15 @@ class WeChatDB:
     @classmethod
     def _message_projection(
         cls, conn: sqlite3.Connection, table: str, *, columns: Optional[set] = None,
+        include_media_cols: bool = True,
     ) -> str:
         """Build a projection that tolerates optional message columns.
 
         Some WeChat 4.x builds omit media-only columns from older shards. Text
         reads only require the six core columns; projecting NULL/0 for optional
         fields prevents one such shard from making the whole chat unreadable.
+        Setting ``include_media_cols=False`` skips reading bulky unused XML/BLOB
+        ``source`` and ``packed_info_data`` overflow pages on 100K+ row text scans.
         """
         if columns is None:
             columns = cls._table_columns(conn, table)
@@ -3218,8 +3271,10 @@ class WeChatDB:
         return ", ".join([
             expression("local_id"), expression("local_type"),
             expression("real_sender_id"), expression("create_time"),
-            expression("message_content"), expression("source"),
-            expression("packed_info_data"), expression("compress_content"),
+            expression("message_content"),
+            expression("source") if include_media_cols else "NULL AS source",
+            expression("packed_info_data") if include_media_cols else "NULL AS packed_info_data",
+            expression("compress_content"),
             expression("server_id", "0"), expression("sort_seq"),
         ])
 
