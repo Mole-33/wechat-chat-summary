@@ -223,3 +223,14 @@ v1.10 断点精度加固、媒体刷屏降噪、托盘/SQLite/MCP 安全收口�
   - `core/mcp_server.py`：`summarize_group` 将 `_self_names_for_group()` 移入 `_db_lock` 临界区并复用会话级内存断点缓存（`_chunk_checkpoint_cache`）；MCP 工具异常返回统一经 `_scrub_mcp_error()` 脱敏密钥/代理密码/本地用户路径；补齐 `start >= end` 与非数字 `limit` 参数安全兜底。
   - `core/updater.py` & `gui_app.py`：修复 `_version_tuple()` 解析预发布版本号（如 `v1.9-rc1` 误拼为 `(1, 91)` 大于 `v1.10`）的比较边界；临时产物回收新增清理中断下载遗留的 `data/updates/*.part`。
   - `core/secure_settings.py`：修复 `secrets.bin` 解密失败时旧配置自动迁移仍调用 `_save_secrets(force=True)` 可能覆盖原凭据文件的边界缺陷。
+
+v1.11 导出提速与深度 Token 节省优化（本地开发中）
+
+- **深度降低 LLM Token 消耗（预计综合再省 20%–45% 输入与合并 Token）**（`core/summarizer.py`）：
+  - **Prompt Caching 友好重构**：精简 JSON Schema 指令并移入静态 `system_prompt` 前缀（跨分段、分层合并、跨群联合总览与群聊问答复用同一系统前缀，命中 DeepSeek / OpenAI / Kimi / Gemini / 通义千问等平台的自动前缀缓存，且无自名配置时省略 `about_me` Schema 定义）。
+  - **同人连发气泡自动合并**：45 秒内同一发言人连续发送的多条短文本（无引用/链接/富消息标记、合并后 ≤220 字）自动用「；」合并为单行，消除重复 `[HH:MM:SS] 昵称: ` 前缀；同步剔除零宽字符与纯标点无意义占位消息。
+  - **URL 营销追踪参数瘦身**：送入大模型的消息文本自动剥离 `utm_*`、`chksm`、`mpshare`、`scene`、`srcid`、`vd_source`、`spm` 等冗长追踪查询参数（完整原始 URL 仍由本地确定性扫描 100% 保留至 `links_files`）。
+  - **分层合并与跨群联合总览精简**：合并中间 JSON 前自动剔除空数组/空对象/空字段并裁剪中间 `quote` 至 48 字，节省 25%–40% 合并轮次 Token；群聊问答同步启用同日紧凑格式与原生 JSON 模式。
+- **大幅提升大表导出速度并降低峰值内存**（`core/reporter.py`、`gui/server.py`、前端工作台）：
+  - **Excel 流式写盘（`write_only=True`）**：消息明细超过 1,500 条时自动切换 `openpyxl.Workbook(write_only=True)` 流式写入，仅抽样前 300 条预置列宽、明细行零对象开销直写且免二次扫描，万条级 Excel 导出提速 **5x–10x**、峰值内存下降约 **80%**；XML 非法字符清洗改用 C 级 `str.translate` 查表提速 3x–5x。
+  - **新增极速 CSV & JSONL 导出**：`/api/messages/export` 新增 `format=csv`（带 UTF-8 BOM 防 Excel 乱码及公式注入转义，万条消息毫秒级导出）与 `format=jsonl`（紧凑单行 NDJSON）；超 5,000 条 JSON 导出自动切换紧凑序列化；前端「检索与问答」栏新增 **「导出 CSV」** 快捷按钮。

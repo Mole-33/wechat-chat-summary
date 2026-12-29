@@ -2489,6 +2489,57 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         tray.stop()
         self.assertTrue(tray._stopped.is_set())
 
+    def test_v111_fast_csv_and_jsonl_message_export_and_ui_hook(self):
+        import csv
+        import io
+        from core.models import ChatMessage
+
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "研发群", "member_count": 3}
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda _gid, gname, _s, _e, progress=None: [
+                ChatMessage(datetime(2026, 9, 17, 10, 0, 1), gname, "=恶意昵称", "=SUM(A1:A9)\x00", sender_id="u1"),
+                ChatMessage(datetime(2026, 9, 17, 10, 1, 2), gname, "李四", "普通消息,带逗号\"引号\"", sender_id="u2"),
+            ],
+            self_display_names=lambda _gid: [],
+        )
+        auth = {"X-Session-Token": self.token}
+
+        # 1. Fast CSV export emits UTF-8 BOM, valid RFC-4180 CSV, and formula-injection neutralization.
+        st_csv, hdr_csv, body_csv = self._raw_request(
+            "GET",
+            "/api/messages/export?group_id=g1@chatroom&start=2026-09-17T00:00&end=2026-09-17T23:59&format=csv",
+            headers=auth,
+        )
+        self.assertEqual(st_csv, 200)
+        self.assertIn("text/csv", hdr_csv.get("Content-Type", ""))
+        self.assertTrue(body_csv.startswith(b"\xef\xbb\xbf"))
+        parsed_rows = list(csv.reader(io.StringIO(body_csv.decode("utf-8-sig"))))
+        self.assertEqual(len(parsed_rows), 3)
+        self.assertEqual(parsed_rows[1][3], "'=恶意昵称")
+        self.assertEqual(parsed_rows[1][5], "'=SUM(A1:A9)")
+        self.assertEqual(parsed_rows[2][5], '普通消息,带逗号"引号"')
+
+        # 2. Compact JSONL export outputs one valid JSON record per line.
+        st_jl, hdr_jl, body_jl = self._raw_request(
+            "GET",
+            "/api/messages/export?group_id=g1@chatroom&start=2026-09-17T00:00&end=2026-09-17T23:59&format=jsonl",
+            headers=auth,
+        )
+        self.assertEqual(st_jl, 200)
+        self.assertIn("application/x-ndjson", hdr_jl.get("Content-Type", ""))
+        lines = [ln for ln in body_jl.decode("utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 2)
+        first_rec = json.loads(lines[0])
+        self.assertEqual(first_rec["group"], "研发群")
+        self.assertEqual(first_rec["sender"], "=恶意昵称")
+
+        # 3. Dashboard HTML & JS expose the CSV fast-export button cleanly.
+        _, _, html_b = self._raw_request("GET", "/")
+        self.assertIn('id="btnExportMsgsCsv"', html_b.decode("utf-8"))
+        _, _, js_b = self._raw_request("GET", "/app.js")
+        self.assertIn('exportFilteredMessages("csv")', js_b.decode("utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

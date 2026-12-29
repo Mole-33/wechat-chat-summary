@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import concurrent.futures
 import copy
+import csv
 import ctypes
 import hashlib
 import hmac
+import io
 import json
 import logging
 import mimetypes
@@ -1678,6 +1680,44 @@ class GUIStateManager:
             safe_part = _sanitize_filename_part(title, "聊天记录")
             date_tag = f"{start:%Y-%m-%d}_{end:%Y-%m-%d}"
             fmt_clean = str(fmt or "md").strip().lower()
+            if fmt_clean == "csv":
+                from core.reporter import _sanitize_excel_text
+
+                buf = io.StringIO()
+                buf.write("\ufeff")  # UTF-8 BOM so Windows Excel opens Chinese text without garbling.
+                writer = csv.writer(buf, lineterminator="\r\n")
+                writer.writerow(["序号", "发送时间", "群聊", "发言人", "消息类型", "消息内容", "字数"])
+                sanitize = _sanitize_excel_text
+                writer.writerows(
+                    (
+                        idx,
+                        m.timestamp.isoformat(sep=" ", timespec="seconds"),
+                        sanitize(m.group_name),
+                        sanitize(m.sender_nickname),
+                        sanitize(m.msg_type),
+                        sanitize(m.content),
+                        m.word_count,
+                    )
+                    for idx, m in enumerate(rows, 1)
+                )
+                return buf.getvalue(), "csv", "text/csv; charset=utf-8", f"{safe_part}_{date_tag}_记录.csv"
+            if fmt_clean == "jsonl":
+                dumps = json.dumps
+                ndjson = "\n".join(
+                    dumps(
+                        {
+                            "group": m.group_name,
+                            "time": m.timestamp.isoformat(sep=" ", timespec="seconds"),
+                            "sender": m.sender_nickname,
+                            "type": m.msg_type,
+                            "content": m.content,
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    for m in rows
+                )
+                return ndjson + "\n", "jsonl", "application/x-ndjson; charset=utf-8", f"{safe_part}_{date_tag}_记录.jsonl"
             if fmt_clean == "json":
                 payload = {
                     "groups": names,
@@ -1696,7 +1736,12 @@ class GUIStateManager:
                         for m in rows
                     ],
                 }
-                return json.dumps(payload, ensure_ascii=False, indent=2) + "\n", "json", "application/json; charset=utf-8", f"{safe_part}_{date_tag}_记录.json"
+                if len(rows) > 5000:
+                    rendered = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                else:
+                    rendered = json.dumps(payload, ensure_ascii=False, indent=2)
+                return rendered + "\n", "json", "application/json; charset=utf-8", f"{safe_part}_{date_tag}_记录.json"
+            multi_grp = len(names) > 1
             if fmt_clean == "txt":
                 lines = [
                     f"【{title} 聊天记录】",
@@ -1707,9 +1752,16 @@ class GUIStateManager:
                 if clean_sender:
                     lines.append(f"筛选发言人：{clean_sender}")
                 lines.append("")
-                for m in rows:
-                    prefix = f"[{m.group_name}] " if len(names) > 1 else ""
-                    lines.append(f"[{m.timestamp:%Y-%m-%d %H:%M:%S}] {prefix}{m.sender_nickname}: {m.content}")
+                if multi_grp:
+                    lines.extend(
+                        f"[{m.timestamp:%Y-%m-%d %H:%M:%S}] [{m.group_name}] {m.sender_nickname}: {m.content}"
+                        for m in rows
+                    )
+                else:
+                    lines.extend(
+                        f"[{m.timestamp:%Y-%m-%d %H:%M:%S}] {m.sender_nickname}: {m.content}"
+                        for m in rows
+                    )
                 return "\n".join(lines) + "\n", "txt", "text/plain; charset=utf-8", f"{safe_part}_{date_tag}_记录.txt"
             lines = [
                 f"# {title} 聊天记录",
@@ -1719,9 +1771,16 @@ class GUIStateManager:
                 + (f" · 发言人：{clean_sender}" if clean_sender else ""),
                 "",
             ]
-            for m in rows:
-                prefix = f"[{m.group_name}] " if len(names) > 1 else ""
-                lines.append(f"- `{m.timestamp:%Y-%m-%d %H:%M:%S}` **{prefix}{m.sender_nickname}**：{m.content}")
+            if multi_grp:
+                lines.extend(
+                    f"- `{m.timestamp:%Y-%m-%d %H:%M:%S}` **[{m.group_name}] {m.sender_nickname}**：{m.content}"
+                    for m in rows
+                )
+            else:
+                lines.extend(
+                    f"- `{m.timestamp:%Y-%m-%d %H:%M:%S}` **{m.sender_nickname}**：{m.content}"
+                    for m in rows
+                )
             return "\n".join(lines) + "\n", "md", "text/markdown; charset=utf-8", f"{safe_part}_{date_tag}_记录.md"
         finally:
             rows.clear()
@@ -3386,18 +3445,18 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 start, end = datetime.combine(target, dt_time.min), datetime.combine(target, dt_time.max)
                 with manager._db_lock:
                     messages = manager.reader.read_range(group_id, group["name"], start, end)
-                messages = [
-                    m for m in messages
-                    if not manager.engine.is_system_message(m.content, m.msg_type)
-                ]
-                if not messages:
-                    raise ValueError("该日期没有文字消息")
-                summary = manager.engine.compute_daily_summary(messages, group["name"], day)
-                storage = getattr(manager, "storage", None)
-                if storage is not None:
-                    storage.replace_daily_summary(group_id, summary)
-                path_out = manager.reporter.export_to_excel(summary, messages)
-                messages.clear()
+                try:
+                    is_sys = manager.engine.is_system_message
+                    messages = [m for m in messages if not is_sys(m.content, m.msg_type)]
+                    if not messages:
+                        raise ValueError("该日期没有文字消息")
+                    summary = manager.engine.compute_daily_summary(messages, group["name"], day)
+                    storage = getattr(manager, "storage", None)
+                    if storage is not None:
+                        storage.replace_daily_summary(group_id, summary)
+                    path_out = manager.reporter.export_to_excel(summary, messages)
+                finally:
+                    messages.clear()
                 try:
                     os.startfile(path_out)
                 except OSError:

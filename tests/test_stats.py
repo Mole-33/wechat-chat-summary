@@ -1627,6 +1627,41 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertNotIn("固定JSON：", qa_capture["user"])
         self.assertIn("--- 2026-09-17 ---", qa_capture["user"])
 
+    def test_v111_streaming_excel_export_sanitizes_formulas_and_caps_widths(self):
+        import openpyxl
+        from core.reporter import MAX_COL_WIDTH, STREAM_EXCEL_THRESHOLD, ReportGenerator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            total_rows = STREAM_EXCEL_THRESHOLD + 250
+            many_msgs = [
+                ChatMessage(
+                    datetime(2026, 9, 17, 10, i % 60, i % 60),
+                    "万条大群",
+                    "=HYPERLINK(\"http://bad\")" if i == 0 else f"成员{i % 5}",
+                    ("=1+1\x00" + "超长内容" * 40) if i == 0 else f"批量消息 #{i}",
+                )
+                for i in range(total_rows)
+            ]
+            summary = self.engine.compute_daily_summary(many_msgs[:50], "万条大群", "2026-09-17")
+            out_path = ReportGenerator(root).export_to_excel(summary, many_msgs, output_path=root / "stream.xlsx")
+            self.assertTrue(out_path.exists())
+
+            wb = openpyxl.load_workbook(out_path)
+            try:
+                self.assertEqual(wb.sheetnames, ["今日排行与概览", "24小时时段分布", "全天消息明细"])
+                ws3 = wb["全天消息明细"]
+                self.assertEqual(ws3.max_row, total_rows + 1)
+                self.assertTrue(str(ws3["C2"].value).startswith("'="))
+                self.assertTrue(str(ws3["E2"].value).startswith("'="))
+                self.assertNotIn("\x00", str(ws3["E2"].value))
+                for ws in wb.worksheets:
+                    for dim in ws.column_dimensions.values():
+                        if dim.width is not None:
+                            self.assertLessEqual(dim.width, MAX_COL_WIDTH)
+            finally:
+                wb.close()
+
 
 if __name__ == "__main__":
     unittest.main()

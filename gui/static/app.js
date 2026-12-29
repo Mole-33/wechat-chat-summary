@@ -3876,6 +3876,7 @@ function bind() {
   }
   if ($("btnExportMsgsMd")) $("btnExportMsgsMd").onclick = () => exportFilteredMessages("md");
   if ($("btnExportMsgsTxt")) $("btnExportMsgsTxt").onclick = () => exportFilteredMessages("txt");
+  if ($("btnExportMsgsCsv")) $("btnExportMsgsCsv").onclick = () => exportFilteredMessages("csv");
   if ($("btnAskChat")) $("btnAskChat").onclick = askGroupChat;
   if ($("btnResetAskHistory")) $("btnResetAskHistory").onclick = resetAskHistory;
   if ($("askInput")) {
