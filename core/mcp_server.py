@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from datetime import date, datetime, timedelta
@@ -192,7 +193,9 @@ MCP_PROMPTS: List[Dict[str, Any]] = [
 ]
 
 
-def _parse_iso_or_default(value: Any, fallback: datetime, *, field_name: str = "时间") -> datetime:
+def _parse_iso_or_default(
+    value: Any, fallback: datetime, *, field_name: str = "时间", is_end: bool = False,
+) -> datetime:
     raw = str(value or "").strip()
     if not raw:
         return fallback
@@ -202,6 +205,9 @@ def _parse_iso_or_default(value: Any, fallback: datetime, *, field_name: str = "
         raise ValueError(f"参数 {field_name} 格式无效，请使用 ISO 格式（如 2026-09-17T09:00:00）") from None
     if parsed.tzinfo is not None:
         parsed = parsed.astimezone().replace(tzinfo=None)
+    # When agents pass date-only end="2026-09-17", expand to 23:59:59 so the whole end day is included.
+    if is_end and len(raw) <= 10 and ":" not in raw:
+        parsed = parsed.replace(hour=23, minute=59, second=59)
     return parsed
 
 
@@ -234,7 +240,7 @@ def handle_mcp_request(
     method = str(payload.get("method") or "").strip()
     params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
 
-    if method == "notifications/initialized":
+    if method == "notifications/initialized" or ("id" not in payload and method.startswith("notifications/")):
         return None
     if method == "ping":
         return _rpc_result(req_id, {})
@@ -366,7 +372,7 @@ def _dispatch_tool(
         if not gid:
             raise ValueError("缺少必填参数 group_id")
         group = manager._group(gid)
-        end = _parse_iso_or_default(args.get("end"), now, field_name="end")
+        end = _parse_iso_or_default(args.get("end"), now, field_name="end", is_end=True)
         start = _parse_iso_or_default(args.get("start"), end - timedelta(hours=24), field_name="start")
         if end <= start:
             raise ValueError("结束时间必须晚于开始时间")
@@ -406,7 +412,7 @@ def _dispatch_tool(
         keyword = str(args.get("keyword") or "").strip()
         sender = str(args.get("sender") or "").strip()
         group_ids = _resolve_group_ids(manager, args.get("group_ids"))
-        end = _parse_iso_or_default(args.get("end"), now, field_name="end")
+        end = _parse_iso_or_default(args.get("end"), now, field_name="end", is_end=True)
         start = _parse_iso_or_default(args.get("start"), end - timedelta(days=7), field_name="start")
         if end <= start:
             raise ValueError("结束时间必须晚于开始时间")
@@ -431,18 +437,17 @@ def _dispatch_tool(
         gid = str(args.get("group_id") or "").strip()
         if not gid:
             raise ValueError("缺少必填参数 group_id")
-        try:
-            days = int(args.get("days") or 7)
-        except (TypeError, ValueError):
-            days = 7
+        days = _clamp_int_arg(args.get("days"), 7, low=2, high=90)
         return manager.period_stats(gid, days=days)
 
     if tool_name == "ask_group":
         question = str(args.get("question") or "").strip()
         group_ids = _resolve_group_ids(manager, args.get("group_ids"))
         provider_id = str(manager.settings.get("active_provider_id", "") or "").strip()
-        end = _parse_iso_or_default(args.get("end"), now)
-        start = _parse_iso_or_default(args.get("start"), datetime.combine(end.date(), datetime.min.time()))
+        end = _parse_iso_or_default(args.get("end"), now, field_name="end", is_end=True)
+        start = _parse_iso_or_default(args.get("start"), datetime.combine(end.date(), datetime.min.time()), field_name="start")
+        if end <= start:
+            raise ValueError("结束时间必须晚于开始时间")
         return manager.ask_messages(group_ids, start, end, provider_id, question, redact_pii=redact_pii)
 
     if tool_name == "summarize_group":
@@ -454,7 +459,7 @@ def _dispatch_tool(
         group = manager._group(gid)
         provider_id = str(manager.settings.get("active_provider_id", "") or "").strip()
         client = manager._client(provider_id, require_model=True)
-        end = _parse_iso_or_default(args.get("end"), now, field_name="end")
+        end = _parse_iso_or_default(args.get("end"), now, field_name="end", is_end=True)
         start = _parse_iso_or_default(args.get("start"), datetime.combine(end.date(), datetime.min.time()), field_name="start")
         if end <= start:
             raise ValueError("结束时间必须晚于开始时间")
@@ -493,7 +498,7 @@ def _dispatch_tool(
                 with dedup_lock:
                     cached = dedup_cache.get(dedup_key)
                     if isinstance(cached, dict) and isinstance(cached.get("summary"), dict):
-                        result = dict(cached["summary"])
+                        result = copy.deepcopy(cached["summary"])
                         result["deduplicated"] = True
             if result is None:
                 result = summarize_messages(
@@ -511,7 +516,7 @@ def _dispatch_tool(
                 )
                 if dedup_key and not result.get("partial_failures"):
                     fresh_entry = {
-                        "summary": dict(result),
+                        "summary": copy.deepcopy(result),
                         "markdown": summary_to_markdown(result),
                         "wechat_text": summary_to_wechat_text(result),
                     }
@@ -539,7 +544,7 @@ def _dispatch_tool(
 
     if tool_name == "extract_resources":
         group_ids = _resolve_group_ids(manager, args.get("group_ids"))
-        end = _parse_iso_or_default(args.get("end"), now, field_name="end")
+        end = _parse_iso_or_default(args.get("end"), now, field_name="end", is_end=True)
         start = _parse_iso_or_default(args.get("start"), end - timedelta(days=7), field_name="start")
         if end <= start:
             raise ValueError("结束时间必须晚于开始时间")
@@ -550,12 +555,20 @@ def _dispatch_tool(
             return extractor(group_ids, start, end, resource_type=rtype, limit=limit, redact_pii=redact_pii)
         if not getattr(manager.reader, "connected", False):
             raise RuntimeError("请先在看板中连接微信账号")
+        if not group_ids:
+            raise ValueError("请至少选择一个会话或传入 group_ids")
         collected = []
-        for gid in group_ids:
-            group = manager._group(gid)
-            with manager._db_lock:
-                collected.extend(manager.reader.read_range(gid, group["name"], start, end))
         try:
+            for gid in group_ids:
+                group = manager._group(gid)
+                with manager._db_lock:
+                    collected.extend(manager.reader.read_range(gid, group["name"], start, end))
+            engine = getattr(manager, "engine", None)
+            if engine is not None:
+                collected = [m for m in collected if not engine.is_system_message(m.content, m.msg_type)]
+            noise_filter = getattr(manager, "_apply_noise_filters", None)
+            if callable(noise_filter):
+                collected = noise_filter(collected)
             return extract_shared_resources(collected, resource_type=rtype, redact_pii=redact_pii, limit=limit)
         finally:
             collected.clear()

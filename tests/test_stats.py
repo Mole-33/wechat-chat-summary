@@ -2158,6 +2158,87 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertIn("【研发群】", combined["links_files"][0]["sender"])
         self.assertIn("【运营群】", combined["links_files"][1]["sender"])
 
+    def test_v113_wave20_alias_overlap_safety_concise_prompt_idf_qa_dedup_and_strict_false_json(self):
+        import json
+        from core.summarizer import (
+            _dedup_merged_summary,
+            _select_relevant_messages,
+            _try_parse_json,
+            ask_group_messages,
+            build_system_prompt,
+            chunk_messages,
+        )
+
+        # 1. Concise system prompt does not contradict schema by forcing 40-char evidence.
+        concise_sys = build_system_prompt("concise", include_schema=True, include_about_me=False)
+        self.assertNotIn("不超过40字的原文依据", concise_sys)
+        self.assertIn("安全边界", concise_sys)
+
+        # 2. strict=False parses JSON containing literal newlines without paid repair calls.
+        raw_nl = '{"core_summary": "第一行要点\n第二行要点", "topics": []}'
+        parsed_nl, ok_nl = _try_parse_json(raw_nl)
+        self.assertTrue(ok_nl)
+        self.assertIn("第一行要点\n第二行要点", parsed_nl["core_summary"])
+
+        # 3. Near-duplicate topics, action_items, and about_me consolidate cleanly while merging evidence.
+        merged = _dedup_merged_summary({
+            "topics": [
+                {"title": "v1.13 灰度发布排期", "summary": "确认周四晚发布", "evidence": [{"sender": "张三", "time": "10:00", "quote": "周四晚发布"}]},
+                {"title": "v1.13 灰度发布排期确认", "summary": "补充回滚演练", "evidence": [{"sender": "李四", "time": "10:05", "quote": "做回滚演练"}]},
+            ],
+            "action_items": [
+                {"task": "提交全量回归测试报告", "owner": "未明确", "deadline": "未明确", "evidence": []},
+                {"task": "提交回归测试报告", "owner": "王五", "deadline": "周四 18:00", "evidence": [{"sender": "王五", "time": "10:10", "quote": "周四前交报告"}]},
+            ],
+            "about_me": [
+                {"type": "@我", "summary": "请确认发版窗口", "evidence": [{"sender": "张三", "time": "10:00", "quote": "@我 确认窗口"}]},
+                {"type": "@我", "summary": "请确认发版窗口", "evidence": [{"sender": "李四", "time": "10:02", "quote": "同问窗口"}]},
+            ],
+        })
+        self.assertEqual(len(merged["topics"]), 1)
+        self.assertEqual(len(merged["topics"][0]["evidence"]), 2)
+        self.assertEqual(len(merged["action_items"]), 1)
+        self.assertEqual(merged["action_items"][0]["owner"], "王五")
+        self.assertEqual(len(merged["about_me"]), 1)
+
+        # 4. IDF Q&A scoring elevates rare entity ("Redis") over group-name poisoning ("研发群").
+        qa_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, i % 60, 0), "研发群", "群友A", f"日常同步进度条目 {i}，继续推进测试任务", sender_id="u1")
+            for i in range(80)
+        ]
+        qa_msgs[12] = ChatMessage(
+            datetime(2026, 9, 17, 10, 12, 0), "研发群", "架构师", "Redis 连接池内存泄漏根因是长连接未释放", sender_id="u9"
+        )
+        sel = _select_relevant_messages(qa_msgs, "研发群里 Redis 内存泄漏根因是什么？", token_budget=2000)
+        self.assertTrue(any("Redis" in m.content for m in sel))
+        self.assertLess(len(sel), len(qa_msgs))
+
+        # 5. ask_group_messages salvages truncated JSON answer without dumping raw braces.
+        class TruncatedAskClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat"}
+
+            def chat(self, _s, _u, **_kw):
+                return {"content": '{"answer": "根因是长连接未释放。", "found": true, "evidence": [{"group": "研发群"', "usage": {"total_tokens": 25}}
+
+        qa_out = ask_group_messages(
+            TruncatedAskClient(), "研发群", datetime(2026, 9, 17, 9, 0), datetime(2026, 9, 17, 18, 0),
+            qa_msgs[:15], "Redis 泄漏根因？",
+        )
+        self.assertEqual(qa_out["answer"], "根因是长连接未释放。")
+        self.assertTrue(qa_out["found"])
+
+        # 6. chunk_messages never leaks 〔M1〕 into overlap context & skips overlap on >=30 min silence gaps.
+        long_nick = "【平台架构部-首席工程师】陈小明"
+        gap_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 9, i, 0), "研发群", long_nick, f"上午讨论内容细节编号 {i} " + ("架构评审" * 20), sender_id="u1")
+            for i in range(1, 10)
+        ] + [
+            ChatMessage(datetime(2026, 9, 17, 14, 0, 0), "研发群", "李四", "下午新话题开始讨论发布清单", sender_id="u2"),
+        ]
+        gap_chunks = chunk_messages(gap_msgs, limit=900, speaker_aliases={long_nick: "〔M1〕"})
+        self.assertGreaterEqual(len(gap_chunks), 2)
+        self.assertNotIn("[前段衔接上下文", gap_chunks[-1])
+
 
 if __name__ == "__main__":
     unittest.main()
