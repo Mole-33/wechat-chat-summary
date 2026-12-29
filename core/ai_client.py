@@ -71,6 +71,15 @@ def _get_shared_https_pool() -> "_HTTPSConnectionPool":
     return _SHARED_HTTPS_POOL
 
 
+def close_shared_https_pool() -> None:
+    """Close all idle Keep-Alive HTTPS sockets cleanly on application shutdown."""
+    global _SHARED_HTTPS_POOL
+    with _SHARED_SSL_LOCK:
+        pool = _SHARED_HTTPS_POOL
+    if pool is not None:
+        pool.close_all()
+
+
 class _HTTPSConnectionPool:
     """Thread-safe bounded HTTP/1.1 Keep-Alive connection pool for direct HTTPS API calls."""
 

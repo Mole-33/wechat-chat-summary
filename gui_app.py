@@ -443,6 +443,12 @@ def run() -> None:
                 tray.stop()
             _clear_instance_record(port)
             state.cleanup()
+            try:
+                from core.ai_client import close_shared_https_pool
+
+                close_shared_https_pool()
+            except Exception:
+                pass
             cleanup_stale_temp_artifacts(max_age_seconds=0.0)
             server.shutdown()
             server.server_close()

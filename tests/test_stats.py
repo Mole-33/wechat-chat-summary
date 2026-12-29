@@ -1998,6 +1998,48 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertEqual(len(filter_messages_by_keyword(sample, "deepseek")), 1)
         self.assertEqual(len(filter_noise_messages(sample, ignored_senders=["机器人"])), 2)
 
+        # 4. Multi-group HTML digest renders TOC + print rules + token_savings/cached_tokens,
+        #    and parse_pasted_chat_text supports timestamp-first WeChat/QQ exports.
+        from core.summarizer import parse_pasted_chat_text, summaries_to_html, summary_to_markdown
+
+        s1 = {
+            "group_name": "研发群",
+            "start": "2026-09-17 09:00:00",
+            "end": "2026-09-17 18:00:00",
+            "message_count": 30,
+            "core_summary": "完成压测",
+            "usage": {"total_tokens": 500, "prompt_tokens": 400, "completion_tokens": 100, "cached_tokens": 260},
+            "token_savings": {"raw_tokens": 1000, "compressed_tokens": 600, "saved_tokens": 400, "saved_pct": 40.0},
+        }
+        s2 = {
+            "group_name": "运营群",
+            "start": "2026-09-17 09:00:00",
+            "end": "2026-09-17 18:00:00",
+            "message_count": 20,
+            "core_summary": "确认公告",
+        }
+        md_s1 = summary_to_markdown(s1)
+        self.assertIn("缓存命中 260", md_s1)
+        self.assertIn("40.0%", md_s1)
+        html_bundle = summaries_to_html([s1, s2])
+        self.assertIn("href=\"#grp-0\"", html_bundle)
+        self.assertIn("href=\"#grp-1\"", html_bundle)
+        self.assertIn("研发群", html_bundle)
+        self.assertIn("运营群", html_bundle)
+        self.assertIn("@media print", html_bundle)
+
+        pasted_tf = (
+            "2026-09-17 10:00:00 张三\n"
+            "周四晚八点灰度发布\n"
+            "2026/09/17 10:02:15 李四: 收到，负责监控\n"
+        )
+        parsed_tf = parse_pasted_chat_text(pasted_tf)
+        self.assertEqual(len(parsed_tf), 2)
+        self.assertEqual(parsed_tf[0].sender_nickname, "张三")
+        self.assertEqual(parsed_tf[0].content, "周四晚八点灰度发布")
+        self.assertEqual(parsed_tf[1].sender_nickname, "李四")
+        self.assertEqual(parsed_tf[1].content, "收到，负责监控")
+
 
 if __name__ == "__main__":
     unittest.main()

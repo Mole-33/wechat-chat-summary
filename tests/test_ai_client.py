@@ -652,6 +652,10 @@ class TestCompatibleAIClient(unittest.TestCase):
         pool.close_all()
         self.assertTrue(c1.closed)
 
+        from core.ai_client import close_shared_https_pool
+
+        close_shared_https_pool()
+
         # 3. EphemeralWeChatDB._prewarm_shards_parallel decrypts uncached shards concurrently.
         with tempfile.TemporaryDirectory() as tmp:
             db = EphemeralWeChatDB.__new__(EphemeralWeChatDB)

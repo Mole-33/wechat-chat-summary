@@ -1859,6 +1859,9 @@ def extract_shared_resources(
 _PASTE_BRACKET_RE = re.compile(
     r"^\[(?:(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s+)?(\d{1,2}:\d{2}(?::\d{2})?)\]\s*([^:：\n]{1,40})[:：]\s*(.*)$"
 )
+_PASTE_TIME_FIRST_RE = re.compile(
+    r"^(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s+(\d{1,2}:\d{2}(?::\d{2})?)\s+([^:：\n]{1,36}?)(?:[:：]\s*(.+))?$"
+)
 _PASTE_HEADER_RE = re.compile(
     r"^([^\s:：][^:：\n]{0,36}?)\s+(?:(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s+)?(\d{1,2}:\d{2}(?::\d{2})?)$"
 )
@@ -1928,6 +1931,23 @@ def parse_pasted_chat_text(raw_text: str, title: str = "粘贴聊天记录") -> 
                     timestamp=ts, group_name=group_label,
                     sender_nickname=sender, content=body, id=len(messages) + 1,
                 ))
+            continue
+
+        m_tf = _PASTE_TIME_FIRST_RE.match(line)
+        if m_tf and not line.startswith(("http://", "https://")):
+            flush_pending()
+            ts = _parse_loose_dt(m_tf.group(1), m_tf.group(2), base_dt)
+            sender = m_tf.group(3).strip() or "发言人"
+            inline_body = (m_tf.group(4) or "").strip()
+            if inline_body:
+                messages.append(ChatMessage(
+                    timestamp=ts, group_name=group_label,
+                    sender_nickname=sender, content=inline_body, id=len(messages) + 1,
+                ))
+            else:
+                pending_sender = sender
+                pending_ts = ts
+                pending_lines = []
             continue
 
         m_hdr = _PASTE_HEADER_RE.match(line)
@@ -2899,8 +2919,17 @@ def summary_to_markdown(summary: Dict) -> str:
     if isinstance(usage, dict) and int(usage.get("total_tokens") or 0) > 0:
         prompt_t = int(usage.get("prompt_tokens") or 0)
         comp_t = int(usage.get("completion_tokens") or 0)
-        detail = f"（输入 {prompt_t:,} / 输出 {comp_t:,}）" if (prompt_t or comp_t) else ""
+        cached_t = int(usage.get("cached_tokens") or 0)
+        bits = []
+        if prompt_t or comp_t:
+            bits.append(f"输入 {prompt_t:,} / 输出 {comp_t:,}")
+        if cached_t > 0:
+            bits.append(f"缓存命中 {cached_t:,}")
+        detail = f"（{'，'.join(bits)}）" if bits else ""
         meta_parts.append(f"消耗 {int(usage['total_tokens']):,} Tokens{detail}")
+    ts_info = summary.get("token_savings")
+    if isinstance(ts_info, dict) and float(ts_info.get("saved_pct") or 0) >= 5.0:
+        meta_parts.append(f"本地压缩省 {ts_info['saved_pct']}% 输入")
     elapsed = summary.get("elapsed_seconds")
     if isinstance(elapsed, (int, float)) and elapsed > 0:
         meta_parts.append(f"耗时 {elapsed}s")
@@ -3074,8 +3103,17 @@ def summary_to_html(summary: Dict) -> str:
     if isinstance(usage, dict) and int(usage.get("total_tokens") or 0) > 0:
         prompt_t = int(usage.get("prompt_tokens") or 0)
         comp_t = int(usage.get("completion_tokens") or 0)
-        detail = f"（输入 {prompt_t:,} / 输出 {comp_t:,}）" if (prompt_t or comp_t) else ""
+        cached_t = int(usage.get("cached_tokens") or 0)
+        bits = []
+        if prompt_t or comp_t:
+            bits.append(f"输入 {prompt_t:,} / 输出 {comp_t:,}")
+        if cached_t > 0:
+            bits.append(f"缓存命中 {cached_t:,}")
+        detail = f"（{'，'.join(bits)}）" if bits else ""
         meta_parts.append(f"消耗 {int(usage['total_tokens']):,} Tokens{detail}")
+    ts_info = summary.get("token_savings")
+    if isinstance(ts_info, dict) and float(ts_info.get("saved_pct") or 0) >= 5.0:
+        meta_parts.append(f"🌿 本地省 {esc(ts_info['saved_pct'])}% 输入")
     elapsed = summary.get("elapsed_seconds")
     if isinstance(elapsed, (int, float)) and elapsed > 0:
         meta_parts.append(f"耗时 {elapsed}s")
@@ -3177,6 +3215,74 @@ def summary_to_html(summary: Dict) -> str:
   </section>
   {"".join(section_blocks)}
 </main>
+</body>
+</html>
+"""
+
+
+def summaries_to_html(summaries: List[Dict]) -> str:
+    """Render 2+ group summaries as one self-contained, TOC-navigated, print-to-PDF HTML digest."""
+    valid = [s for s in (summaries or []) if isinstance(s, dict)]
+    if not valid:
+        return summary_to_html({})
+    if len(valid) == 1:
+        return summary_to_html(valid[0])
+    esc = lambda v: html.escape(str(v or ""), quote=True)
+    toc_links: List[str] = []
+    article_blocks: List[str] = []
+    for idx, item in enumerate(valid):
+        anchor = f"grp-{idx}"
+        gname = esc(item.get("group_name") or f"群聊 {idx + 1}")
+        cnt = int(item.get("message_count") or 0)
+        toc_links.append(f'<a class="toc-chip" href="#{anchor}">{gname} <span>({cnt:,} 条)</span></a>')
+        single = summary_to_html(item)
+        start_tag = single.find("<main>")
+        end_tag = single.rfind("</main>")
+        inner = single[start_tag + 6 : end_tag] if (start_tag >= 0 and end_tag > start_tag) else ""
+        article_blocks.append(f'<article id="{anchor}" class="report-card">{inner}</article>')
+    total_msgs = sum(int(s.get("message_count") or 0) for s in valid)
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>微信群聊汇总报告（{len(valid)} 群）</title>
+<style>
+  :root{{--bg:#f4f8ff;--card:#ffffff;--ink:#1b2234;--muted:#64748b;--blue:#2f64d6;--line:#dce6f7;}}
+  *{{box-sizing:border-box}}
+  body{{margin:0;padding:24px 16px;background:var(--bg);color:var(--ink);font:14px/1.7 "Segoe UI","Microsoft YaHei UI",system-ui,sans-serif}}
+  .wrap{{max-width:900px;margin:auto}}
+  .toc{{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px 22px;margin-bottom:20px;box-shadow:0 8px 24px rgba(37,63,135,.06)}}
+  .toc h1{{margin:0 0 6px;font-size:20px;color:var(--blue)}}
+  .toc-sub{{margin:0 0 12px;font-size:12px;color:var(--muted)}}
+  .toc-list{{display:flex;flex-wrap:wrap;gap:8px}}
+  .toc-chip{{display:inline-block;padding:5px 12px;border-radius:999px;background:#eef4ff;color:#1e40af;text-decoration:none;font-size:12px;border:1px solid #d4e2fc}}
+  .toc-chip:hover{{background:#dbe8ff}}
+  .toc-chip span{{color:var(--muted)}}
+  .report-card{{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:26px 30px;margin-bottom:22px;box-shadow:0 10px 28px rgba(37,63,135,.06)}}
+  header{{border-bottom:1px solid var(--line);padding-bottom:14px;margin-bottom:18px}}
+  h1{{margin:0;font-size:20px;color:var(--blue)}}
+  .meta{{margin:6px 0 0;font-size:12px;color:var(--muted)}}
+  .hero{{padding:14px 18px;background:#f4f7fe;border:1px solid var(--line);border-left:4px solid var(--blue);border-radius:12px;margin:10px 0 20px;white-space:pre-wrap}}
+  h2{{margin:18px 0 8px;font-size:15px;color:var(--blue)}}
+  ul{{margin:6px 0;padding-left:20px}}
+  li{{margin:7px 0}}
+  .pill{{display:inline-block;margin-left:6px;padding:1px 8px;border-radius:999px;background:#eef2ff;color:#334899;font-size:12px}}
+  .ev{{margin-top:4px;padding-left:10px;border-left:2px solid #cbd5f5;color:var(--muted);font-size:12px}}
+  .muted{{color:var(--muted)}}
+  a{{color:var(--blue);word-break:break-all}}
+  @media print{{body{{background:#fff;padding:0}}.toc{{box-shadow:none}}.report-card{{box-shadow:none;border:0;border-bottom:1px solid #ccc;border-radius:0;padding:12px 0;page-break-after:always}}.report-card:last-child{{page-break-after:auto;border-bottom:0}}}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav class="toc">
+    <h1>微信群聊汇总报告（共 {len(valid)} 份）</h1>
+    <p class="toc-sub">累计覆盖 {total_msgs:,} 条文字消息 · 点击下方标签快速跳转 · 支持浏览器 Ctrl+P 另存为 PDF</p>
+    <div class="toc-list">{"".join(toc_links)}</div>
+  </nav>
+  {"".join(article_blocks)}
+</div>
 </body>
 </html>
 """

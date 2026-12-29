@@ -57,6 +57,7 @@ from core.summarizer import (
     list_summary_templates,
     parse_pasted_chat_text,
     resolve_template_meta,
+    summaries_to_html,
     summarize_messages,
     summary_to_html,
     summary_to_markdown,
@@ -3100,26 +3101,40 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 ] + [
                     item for gid, item in raw_results.items() if gid != "__combined__" and isinstance(item, dict)
                 ]
-                blocks: List[str] = []
-                for item in ordered_items:
-                    raw_meta = item.get("summary") or {}
-                    meta = anonymize_summary(raw_meta) if anonymize else raw_meta
-                    if fmt == "wechat":
-                        chunk_txt = (
-                            summary_to_wechat_text(meta)
-                            if anonymize
-                            else (item.get("wechat_text") or summary_to_wechat_text(meta))
-                        )
-                    else:
-                        chunk_txt = summary_to_markdown(meta) if anonymize else (item.get("markdown") or summary_to_markdown(meta))
-                    if chunk_txt and chunk_txt.strip():
-                        blocks.append(chunk_txt.strip())
-                if not blocks:
-                    raise ValueError("当前任务没有可导出的总结内容")
-                sep = "\n\n────────────\n\n" if fmt == "wechat" else "\n\n---\n\n"
-                merged_text = sep.join(blocks) + "\n"
-                ext = "txt" if fmt == "wechat" else "md"
-                mime = "text/plain; charset=utf-8" if fmt == "wechat" else "text/markdown; charset=utf-8"
+                if fmt == "html":
+                    metas = [
+                        anonymize_summary(item.get("summary") or {}) if anonymize else (item.get("summary") or {})
+                        for item in ordered_items
+                        if isinstance(item.get("summary"), dict)
+                    ]
+                    if not metas:
+                        raise ValueError("当前任务没有可导出的总结内容")
+                    merged_text = summaries_to_html(metas)
+                    block_count = len(metas)
+                    ext = "html"
+                    mime = "text/html; charset=utf-8"
+                else:
+                    blocks: List[str] = []
+                    for item in ordered_items:
+                        raw_meta = item.get("summary") or {}
+                        meta = anonymize_summary(raw_meta) if anonymize else raw_meta
+                        if fmt == "wechat":
+                            chunk_txt = (
+                                summary_to_wechat_text(meta)
+                                if anonymize
+                                else (item.get("wechat_text") or summary_to_wechat_text(meta))
+                            )
+                        else:
+                            chunk_txt = summary_to_markdown(meta) if anonymize else (item.get("markdown") or summary_to_markdown(meta))
+                        if chunk_txt and chunk_txt.strip():
+                            blocks.append(chunk_txt.strip())
+                    if not blocks:
+                        raise ValueError("当前任务没有可导出的总结内容")
+                    sep = "\n\n────────────\n\n" if fmt == "wechat" else "\n\n---\n\n"
+                    merged_text = sep.join(blocks) + "\n"
+                    block_count = len(blocks)
+                    ext = "txt" if fmt == "wechat" else "md"
+                    mime = "text/plain; charset=utf-8" if fmt == "wechat" else "text/markdown; charset=utf-8"
                 body = merged_text.encode("utf-8")
                 del merged_text
                 use_gzip = (
@@ -3129,7 +3144,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 if use_gzip:
                     body = gzip.compress(body, compresslevel=1)
                 anon_tag = "_脱敏分享" if anonymize else ""
-                safe = f"全部群聊总结_{len(blocks)}群{anon_tag}.{ext}"
+                safe = f"全部群聊总结_{block_count}群{anon_tag}.{ext}"
                 self.send_response(200)
                 self.send_header("Content-Type", mime)
                 if use_gzip:
@@ -3141,7 +3156,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 )
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
-                self._send_security_headers()
+                self._send_security_headers(is_html=(ext == "html"))
                 self.end_headers()
                 self.wfile.write(body)
                 return

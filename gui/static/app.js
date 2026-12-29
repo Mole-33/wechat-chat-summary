@@ -1977,7 +1977,9 @@ function renderSummaryResults(job) {
       hasCombined ? "🐳 重新生成跨群联合总览" : "🐳 生成跨群联合总览"
     }</button>${todoBtnHtml}<button type="button" class="btn btn-tonal btn-xs copy-all-wechat">复制全部微信纯文本</button><button type="button" class="btn btn-secondary btn-xs copy-all-summary">复制全部 Markdown</button><a class="btn btn-secondary btn-xs" href="/api/summary/download-all?id=${encodeURIComponent(
       job.id
-    )}&format=md" title="一键合并打包下载本次全部群聊总结">📦 打包下载 MD</a><button type="button" class="btn btn-secondary btn-xs toggle-all-cards" data-collapsed="false">全部收起</button></div>`;
+    )}&format=md" title="一键合并打包下载本次全部群聊总结">📦 打包 MD</a><a class="btn btn-secondary btn-xs" href="/api/summary/download-all?id=${encodeURIComponent(
+      job.id
+    )}&format=html" title="导出带目录导航与打印 PDF 排版的汇总 HTML 报告">📄 打包 HTML</a><button type="button" class="btn btn-secondary btn-xs toggle-all-cards" data-collapsed="false">全部收起</button></div>`;
     bar.querySelector(".combine-summary-btn").onclick = (ev) => combineSummaryJob(job.id, ev.currentTarget);
     const toggleAllBtn = bar.querySelector(".toggle-all-cards");
     if (toggleAllBtn) {
@@ -2716,6 +2718,8 @@ function renderResourceResults(data) {
       : `提取 ${list.length} 项（扫描 ${fmt(data?.scanned_messages || 0)} 条）`;
   }
   if (copyBtn) copyBtn.classList.toggle("hidden", !list.length);
+  const csvBtn = $("btnExportResourcesCsv");
+  if (csvBtn) csvBtn.classList.toggle("hidden", !list.length);
   box.classList.remove("hidden");
   box.innerHTML = "";
   if (!list.length) {
@@ -2820,6 +2824,34 @@ async function copyResourcesMarkdown() {
   } catch (err) {
     toast(err.message || "复制失败", "error");
   }
+}
+
+function exportResourcesCsv() {
+  const list = state.lastResources || [];
+  if (!list.length) return toast("暂无可导出的资源条目", "error");
+  const csvCell = (val) => {
+    let s = String(val ?? "").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "");
+    if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+    return `"${s.replace(/"/g, '""')}"`;
+  };
+  const header = ["序号", "类型", "标题", "内容/链接", "域名", "发送人", "群聊", "时间"].map(csvCell).join(",");
+  const body = list.map((r, idx) =>
+    [idx + 1, r.label || r.type, r.title || "", r.value || "", r.domain || "", r.sender || "", r.group || "", r.time || ""]
+      .map(csvCell)
+      .join(",")
+  );
+  const blob = new Blob(["\ufeff" + header + "\r\n" + body.join("\r\n") + "\r\n"], {
+    type: "text/csv;charset=utf-8",
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `群内共享资源_${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast(`已导出 ${list.length} 条资源为 Excel 兼容 CSV`, "success");
 }
 
 async function retrySummaryGroup(jobId, groupId, btn) {
@@ -3872,6 +3904,7 @@ function bind() {
   if ($("tabBtnPaste")) $("tabBtnPaste").onclick = () => switchExploreTab("paste");
   if ($("btnExtractResources")) $("btnExtractResources").onclick = extractSharedResources;
   if ($("btnCopyResourcesMd")) $("btnCopyResourcesMd").onclick = copyResourcesMarkdown;
+  if ($("btnExportResourcesCsv")) $("btnExportResourcesCsv").onclick = exportResourcesCsv;
   document.querySelectorAll(".resource-type-chip").forEach((chip) => {
     chip.onclick = () => {
       state.resourceType = chip.dataset.rtype || "all";

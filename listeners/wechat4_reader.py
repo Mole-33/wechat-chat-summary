@@ -609,7 +609,7 @@ class EphemeralWeChatDB(WeChatDB):
         return result
 
     def _prewarm_shards_parallel(self, rels: List[str]) -> None:
-        """Decrypt or delta-sync multiple uncached WeChat message shards in parallel across CPU cores."""
+        """Decrypt or delta-sync multiple uncached/stale WeChat message shards in parallel across CPU cores."""
         self._ensure_ephemeral_state()
         if len(rels) < 2 or not getattr(self, "_keys", None):
             return
@@ -618,7 +618,24 @@ class EphemeralWeChatDB(WeChatDB):
             if rel not in self._keys:
                 continue
             dst = os.path.join(self.workdir, rel.replace(os.sep, "__"))
-            if not (os.path.exists(dst) and os.path.exists(dst + ".stamp")):
+            stamp_file = dst + ".stamp"
+            if not (os.path.exists(dst) and os.path.exists(stamp_file)):
+                to_warm.append(rel)
+                continue
+            # Also parallelize delta-sync when a cached shard's source DB or WAL has changed since stamp.
+            try:
+                info = _StampInfo.parse(Path(stamp_file).read_text(encoding="ascii"))
+                cur = self._source_generation(rel)
+                if (
+                    info is None
+                    or info.version != STAMP_VERSION
+                    or info.src_mtime != cur[5]
+                    or info.src_size != cur[1]
+                    or info.wal_mtime != cur[6]
+                    or info.wal_size != cur[3]
+                ):
+                    to_warm.append(rel)
+            except (OSError, UnicodeDecodeError):
                 to_warm.append(rel)
         if len(to_warm) < 2:
             return

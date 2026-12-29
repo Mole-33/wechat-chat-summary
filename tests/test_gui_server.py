@@ -2796,6 +2796,25 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertIn("第 119 条", search_out["results"][0]["content"])
         self.assertIn("第 105 条", search_out["results"][-1]["content"])
 
+        # 7. /api/summary/download-all?format=html returns TOC-navigated multi-group HTML report,
+        #    and UI exposes resource CSV export & batch HTML download hooks.
+        st_h, hdr_h, body_h = self._raw_request(
+            "GET", f"/api/summary/download-all?id={job_id}&format=html", headers={"X-Session-Token": self.token},
+        )
+        self.assertEqual(st_h, 200)
+        self.assertIn("text/html", hdr_h.get("Content-Type", ""))
+        h_text = body_h.decode("utf-8")
+        self.assertIn('href="#grp-0"', h_text)
+        self.assertIn("研发群", h_text)
+        self.assertIn("运营群", h_text)
+
+        _, _, html_b3 = self._raw_request("GET", "/")
+        self.assertIn('id="btnExportResourcesCsv"', html_b3.decode("utf-8"))
+        _, _, js_b3 = self._raw_request("GET", "/app.js")
+        js_t3 = js_b3.decode("utf-8")
+        self.assertIn("exportResourcesCsv", js_t3)
+        self.assertIn("&format=html", js_t3)
+
 
 if __name__ == "__main__":
     unittest.main()
