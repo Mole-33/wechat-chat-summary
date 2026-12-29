@@ -1778,7 +1778,7 @@ class RangeQueryTests(unittest.TestCase):
         edb._ensure_ephemeral_state()
         edb.workdir = tempfile.mkdtemp(prefix="wx-rw-test-")
         try:
-            rel = "message/message_0.db"
+            rel = os.path.join("message", "message_0.db")
             dst_path = os.path.join(edb.workdir, rel.replace(os.sep, "__"))
             with open(dst_path, "wb") as f:
                 f.write(b"x")

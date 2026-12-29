@@ -2303,11 +2303,11 @@ class TestStatsAndPrivacy(unittest.TestCase):
             with sm._write_transaction() as conn:
                 for day, nick in (("2026-09-15", "未知成员"), ("2026-09-16", "张三"), ("2026-09-17", "Alice")):
                     conn.execute(
-                        "INSERT INTO daily_group_stats VALUES (?, ?, ?, 10, 1, 100, 10, 10)",
+                        "INSERT INTO daily_group_stats(group_id, group_name, date_str, total_messages, total_members, total_words, peak_hour, peak_hour_count) VALUES (?, ?, ?, 10, 1, 100, 10, 10)",
                         ("g1", "研发群", day),
                     )
                     conn.execute(
-                        "INSERT INTO daily_member_stats VALUES (?, ?, ?, ?, 10, 100, '10:00:00', '10:10:00')",
+                        "INSERT INTO daily_member_stats(group_id, date_str, member_key, nickname, message_count, total_words, first_time, last_time) VALUES (?, ?, ?, ?, 10, 100, '10:00:00', '10:10:00')",
                         ("g1", day, "u1", nick),
                     )
             period, covered = sm.get_period_summary("g1", days=7)
