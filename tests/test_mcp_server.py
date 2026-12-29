@@ -175,6 +175,47 @@ class TestMCPServer(unittest.TestCase):
         })
         self.assertTrue(r4["result"].get("isError"))
 
+    def test_v110_mcp_error_redaction_invalid_args_and_inverted_time_range(self):
+        mgr = _FakeManager()
+
+        # 1. Non-numeric limit gracefully clamps to default instead of crashing.
+        r_lim = handle_mcp_request(mgr, {
+            "jsonrpc": "2.0", "id": 201, "method": "tools/call",
+            "params": {"name": "get_recent_messages", "arguments": {"group_id": "g1@chatroom", "limit": "invalid"}},
+        })
+        self.assertFalse(r_lim["result"].get("isError"))
+
+        # 2. Inverted time range returns clear Chinese validation error.
+        r_inv = handle_mcp_request(mgr, {
+            "jsonrpc": "2.0", "id": 202, "method": "tools/call",
+            "params": {
+                "name": "get_recent_messages",
+                "arguments": {
+                    "group_id": "g1@chatroom",
+                    "start": "2026-09-18T12:00:00",
+                    "end": "2026-09-17T12:00:00",
+                },
+            },
+        })
+        self.assertTrue(r_inv["result"].get("isError"))
+        self.assertIn("结束时间必须晚于开始时间", r_inv["result"]["content"][0]["text"])
+
+        # 3. Tool exceptions scrub secrets and local Windows user paths before returning to MCP clients.
+        def leaky_read(*_a, **_kw):
+            raise RuntimeError(r"读取 C:\Users\Bob\secret.db 失败 key=sk-proj-1234567890abcdef http://u:pass123@127.0.0.1:7890")
+
+        mgr.reader.read_range = leaky_read
+        r_err = handle_mcp_request(mgr, {
+            "jsonrpc": "2.0", "id": 203, "method": "tools/call",
+            "params": {"name": "get_recent_messages", "arguments": {"group_id": "g1@chatroom"}},
+        })
+        err_txt = r_err["result"]["content"][0]["text"]
+        self.assertTrue(r_err["result"].get("isError"))
+        self.assertNotIn("Bob", err_txt)
+        self.assertNotIn("sk-proj-1234567890abcdef", err_txt)
+        self.assertNotIn("pass123", err_txt)
+        self.assertIn("%USERPROFILE%", err_txt)
+
 
 if __name__ == "__main__":
     unittest.main()
