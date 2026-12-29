@@ -583,6 +583,8 @@ class TestCompatibleAIClient(unittest.TestCase):
         self.assertLess(client._concurrency_gate.snapshot()["current_limit"], client._concurrency_gate.max_limit)
 
     def test_v110_updater_prerelease_version_comparison_and_dpapi_reload_no_overwrite(self):
+        from core import updater
+
         # 1. Pre-release suffixes like v1.9-rc1 must parse as (1, 9), NOT (1, 91) > (1, 10).
         self.assertEqual(updater._version_tuple("v1.9-rc1"), (1, 9))
         self.assertEqual(updater._version_tuple("v1.10"), (1, 10))

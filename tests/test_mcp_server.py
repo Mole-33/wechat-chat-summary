@@ -176,7 +176,7 @@ class TestMCPServer(unittest.TestCase):
         self.assertTrue(r4["result"].get("isError"))
 
     def test_v110_mcp_error_redaction_invalid_args_and_inverted_time_range(self):
-        mgr = _FakeManager()
+        mgr = self._make_manager()
 
         # 1. Non-numeric limit gracefully clamps to default instead of crashing.
         r_lim = handle_mcp_request(mgr, {

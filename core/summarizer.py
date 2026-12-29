@@ -550,7 +550,7 @@ def chunk_messages(
     current_day = ""
     chunk_seen_quotes: set = set()
     recent_tail_lines: List[str] = []
-    overlap_budget = min(180, safe_limit // 8) if safe_limit >= 600 else 0
+    overlap_budget = min(220, safe_limit // 6) if safe_limit >= 600 else 0
     prepared = (
         _collapse_consecutive_spam(messages)
         if deduplicate_spam
@@ -582,7 +582,7 @@ def chunk_messages(
                 # (within overlap_budget) to reduce cross-chunk speaker/topic fragmentation.
                 if overlap_budget > 0 and recent_tail_lines:
                     ctx_lines = [
-                        (ln[:96] + "…") if len(ln) > 96 else ln
+                        (ln[:48] + "…") if len(ln) > 48 else ln
                         for ln in recent_tail_lines[-2:]
                     ]
                     ctx_block = "[前段衔接上下文，仅承接指代勿重复总结]\n" + "\n".join(ctx_lines) + "\n[本段正文开始]"
