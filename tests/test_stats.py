@@ -1888,7 +1888,7 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertIn("[10:06] 张三: 开始灰度", lines)
 
         # 2. Single pasted wall-of-text >2,400 chars is head+tail trimmed cleanly before LLM calls.
-        wall = "开头关键结论。" + ("正文段落描述细节与背景信息" * 300) + "结尾行动项确认。"
+        wall = "开头关键结论。" + ("正文段落描述细节与背景信息" * 500) + "结尾行动项确认。"
         wall_chunks = chunk_messages(
             [ChatMessage(datetime(2026, 9, 17, 10, 7, 0), "研发群", "张三", wall, sender_id="u1")],
             limit=4000,

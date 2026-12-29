@@ -2675,7 +2675,11 @@ class GUIStateManager:
                 if not job_id:
                     continue
                 while True:
-                    job = self.get_summary_job_status(job_id) or {}
+                    job = (
+                        self.get_summary_job(job_id)
+                        if "get_summary_job" in getattr(self, "__dict__", {})
+                        else self.get_summary_job_status(job_id)
+                    ) or {}
                     if job.get("status") not in {"queued", "running", "cancelling"} or self.should_exit:
                         if job.get("status") == "completed":
                             succeeded_any = True

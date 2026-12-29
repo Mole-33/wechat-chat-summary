@@ -512,7 +512,7 @@ class SettingsStore:
 
             self._save_settings()
             if secret_changed:
-                self._save_secrets(force=bool(rotate_token))
+                self._save_secrets(force=True)
             return {
                 "webhook_kind": norm_kind,
                 "webhook_url_saved": bool(self._secrets.get("webhook_url")),
