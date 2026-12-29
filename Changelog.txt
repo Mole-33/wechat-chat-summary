@@ -224,7 +224,7 @@ v1.10 断点精度加固、媒体刷屏降噪、托盘/SQLite/MCP 安全收口�
   - `core/updater.py` & `gui_app.py`：修复 `_version_tuple()` 解析预发布版本号（如 `v1.9-rc1` 误拼为 `(1, 91)` 大于 `v1.10`）的比较边界；临时产物回收新增清理中断下载遗留的 `data/updates/*.part`。
   - `core/secure_settings.py`：修复 `secrets.bin` 解密失败时旧配置自动迁移仍调用 `_save_secrets(force=True)` 可能覆盖原凭据文件的边界缺陷。
 
-v1.11 导出提速与深度 Token 节省优化（本地开发中）
+v1.11 深度省 Token、导出极速化与鲸鱼娘 EXE/托盘图标升级
 
 - **深度降低 LLM Token 消耗（预计综合再省 20%–45% 输入与合并 Token）**（`core/summarizer.py`）：
   - **Prompt Caching 友好重构**：精简 JSON Schema 指令并移入静态 `system_prompt` 前缀（跨分段、分层合并、跨群联合总览与群聊问答复用同一系统前缀，命中 DeepSeek / OpenAI / Kimi / Gemini / 通义千问等平台的自动前缀缓存，且无自名配置时省略 `about_me` Schema 定义）。
