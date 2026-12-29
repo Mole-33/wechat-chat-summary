@@ -2834,6 +2834,20 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         parsed_gz = json.loads(gzip.decompress(body_gz).decode("utf-8"))
         self.assertEqual(parsed_gz["status"], "completed")
 
+        # 9. Wave 14: frontend anti-FOUC, in-flight polling guards, poster canvas cap, print CSS & dark WCAG contrast.
+        _, _, css_b = self._raw_request("GET", "/style.css")
+        css_t = css_b.decode("utf-8")
+        self.assertIn("@media print", css_t)
+        self.assertIn("content-visibility:visible!important", css_t)
+        self.assertIn(".mode-tab.active{background:var(--ds-blue);color:var(--ds-on)", css_t)
+        _, _, js_b4 = self._raw_request("GET", "/app.js")
+        js_t4 = js_b4.decode("utf-8")
+        self.assertIn("statusInFlight", js_t4)
+        self.assertIn("liveInFlight", js_t4)
+        self.assertIn("resourceSeq", js_t4)
+        self.assertIn("searchSeq", js_t4)
+        self.assertIn("URL.revokeObjectURL", js_t4)
+
 
 if __name__ == "__main__":
     unittest.main()
