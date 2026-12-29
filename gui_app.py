@@ -389,9 +389,6 @@ def run() -> None:
             open_existing_dashboard(existing)
             return
 
-        # Single-instance ownership confirmed: safely sweep orphan .tmp files and crashed temp DB dirs.
-        cleanup_stale_temp_artifacts(max_age_seconds=0.0)
-
         from gui.server import state
 
         session_token = secrets.token_urlsafe(32)
@@ -402,6 +399,13 @@ def run() -> None:
         server_thread = threading.Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
         LOGGER.info("本地服务已启动：http://127.0.0.1:%s", port)
+        # Sweep stale crash artifacts (>60s old) asynchronously after server boot so cold start never blocks.
+        threading.Thread(
+            target=cleanup_stale_temp_artifacts,
+            kwargs={"max_age_seconds": 60.0},
+            name="wx-startup-cleanup",
+            daemon=True,
+        ).start()
         state.restore_saved_session_async()
 
         tray = None

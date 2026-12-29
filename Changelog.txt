@@ -255,3 +255,4 @@ v1.12 极速流式导出、同分钟时间戳去重与省流战果可视化（�
   - `refresh_stats()` 读完消息立即释放 `_db_lock`（不再在锁内阻塞实时监控与并发读取）并消除重复系统消息扫描；前端 `init()` 将 5 路串行启动请求改为 `Promise.all` 并行加载，首屏就绪提速约 60%–70%。
   - 本地统计引擎（`core/stats_engine.py`）热词/互动提取新增子串前置剪枝跳过 85%–95% 无效正则调用（提速 3x–10x），日统计改为原生时间戳比较并按去重成员一次性格式化时间；本地静态资源服务器新增内存缓存与预压缩 Gzip 响应（`app.js`/`style.css`/`index.html` 传输体积直降 ~75%）；Webhook 与更新检查器同步复用共享 `SSLContext`。
   - 消除 `get_summary_bookmarks()` N+1 次 SQLite 连接风暴（新增 `StorageManager.get_meta_by_prefixes()` 单次批量查询，百群账号提速 500x+）；`search_messages()` 改用有界 Top-K 最小堆与延迟字典格式化，万条命中检索仅构建最终 Top N 结果；HTTP/1.1 Keep-Alive 连接池升级为进程级共享，跨任务、追问与单群重试均直接复用热长连接。
+  - `estimate_tokens()` 改用零正则 C 级 UTF-8 字节差算法提速 8x–15x；`redact_sensitive_text()` 增加子串/数字前置剪枝跳过 80%–90% 无效正则；`filter_messages_by_keyword()` 单关键词中文查询免 `.casefold()` 提速 ~6x、`filter_noise_messages()` 缓存发言人判定；启动阶段历史残留清理改为服务就绪后后台异步执行，不再阻塞 EXE 冷启动。

@@ -1971,6 +1971,33 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertEqual(res["action_items"][0]["owner"], long_nick)
         self.assertEqual(res["active_members"][0]["name"], long_nick)
 
+    def test_v112_fast_utf8_token_estimator_redaction_prefilters_and_keyword_fast_path(self):
+        from core.summarizer import filter_messages_by_keyword, filter_noise_messages, redact_sensitive_text
+
+        # 1. Zero-regex UTF-8 estimate_tokens matches ASCII, CJK, and mixed text accurately.
+        self.assertEqual(estimate_tokens(""), 1)
+        self.assertEqual(estimate_tokens("hello world"), 2)
+        self.assertEqual(estimate_tokens("今天发布新版本"), 8)
+        self.assertEqual(estimate_tokens("中文 test"), 3)
+
+        # 2. Fast-path redact_sensitive_text preserves clean Chinese text and still scrubs every secret/PII class.
+        self.assertEqual(redact_sensitive_text("纯中文讨论没有任何敏感信息"), "纯中文讨论没有任何敏感信息")
+        mixed_pii = "联系 13812345678 / test@example.com / sk-proj-1234567890abcdef"
+        red = redact_sensitive_text(mixed_pii)
+        self.assertNotIn("13812345678", red)
+        self.assertNotIn("test@example.com", red)
+        self.assertNotIn("sk-proj-1234567890abcdef", red)
+
+        # 3. Single-term CJK & ASCII keyword fast paths and cached-sender noise filter match exact semantics.
+        sample = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "打卡机器人", "今日打卡通知", sender_id="b1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 1), "研发群", "张三", "今晚发版 DeepSeek 接入", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 2), "研发群", "李四", "普通闲聊", sender_id="u2"),
+        ]
+        self.assertEqual(len(filter_messages_by_keyword(sample, "发版")), 1)
+        self.assertEqual(len(filter_messages_by_keyword(sample, "deepseek")), 1)
+        self.assertEqual(len(filter_noise_messages(sample, ignored_senders=["机器人"])), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
