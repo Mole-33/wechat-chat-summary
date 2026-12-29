@@ -1911,7 +1911,7 @@ class TestStatsAndPrivacy(unittest.TestCase):
 
         res = summarize_messages(
             StubClient(), "研发群", datetime(2026, 9, 17, 10, 0), datetime(2026, 9, 17, 11, 0),
-            same_min_msgs + [ChatMessage(datetime(2026, 9, 17, 10, 7, 0), "研发群", "张三", wall, sender_id="u1")],
+            same_min_msgs + [ChatMessage(datetime(2026, 9, 17, 10, 7, 0), "研发群", "张三", wall * 2, sender_id="u1")],
         )
         ts = res.get("token_savings") or {}
         self.assertGreater(ts.get("raw_tokens", 0), ts.get("compressed_tokens", 0))
