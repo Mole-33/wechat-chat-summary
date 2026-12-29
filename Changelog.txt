@@ -206,3 +206,16 @@ v1.9 DeepSeek 鲸鱼娘视觉焕新、总结提速降噪、并发容错、懒加
   - 敏感信息与本地路径全链路脱敏：在 `gui/server.py`（`_scrub_sensitive_text`）与 `gui_app.py`（`_redact_log_text`）统一遮蔽 API Key、Bearer 令牌、Webhook `/hook/` 及查询参数密钥、代理密码与本地绝对用户路径（`C:\Users\<用户名>` → `%USERPROFILE%`），覆盖 HTTP 异常返回、`/api/diagnostics`、`/api/status`、任务错误与磁盘日志。
   - 临时产物自动自洁：在 `gui_app.py` 新增 `cleanup_stale_temp_artifacts()`，在单实例互斥确认后及应用安全退出时自动回收异常崩溃遗留的 `data/*.tmp`、`logs/*.tmp` 与 `%TEMP%/wechat-ai-summary-*` 孤儿解密目录，不影响正常运行中文件。
   - 单文件 EXE 打包瘦身：`tools/build_portable.ps1` 增补 20+ 项未使用的标准库与测试/构建模块排除清单（`unittest`、`pydoc`、`doctest`、`pdb`、`idlelib`、`xmlrpc`、`ftplib`、`smtplib`、`pip`、`setuptools`、`wheel`、`venv`、`test` 等），进一步收紧单文件绿色版 EXE 体积与冷启动解压耗时。
+
+v1.10（本地开发中）断点精度加固、媒体刷屏降噪、托盘/SQLite 优化与鲸鱼娘看板交互升级
+
+- **断点续跑与总结质量进一步提升**（`core/summarizer.py`、`gui/server.py`）：
+  - 分段断点缓存键补齐 `redact_pii`、`group_name` 与分段索引维度，杜绝切换脱敏开关或跨群时的缓存错配；强制重跑（`force_refresh=True`）改为“跳过读旧缓存但仍写入新成功分段”（`bypass_chunk_cache_read`），避免中途超时丢失已跑完分段；进度文本与任务状态同步透出剩余段数及实时限流退避状态（`rate_limited` / `rate_limit_hits`）。
+  - 预处理降噪新增连续纯媒体占位刷屏折叠（连续 3+ 条 `[动画表情]` / `[图片]` / `[语音]` 自动压缩为 `[动画表情]×N`，保留带文字的复合消息）；多分段切片自动携带前段末尾 2 条短消息作为衔接上下文（严格计入 Token 预算），减少跨段人物指代错乱与话题腰斩。
+- **稳定性、优雅退出与 SQLite 性能收口**（`core/tray.py`、`core/storage.py`、`gui/server.py`）：
+  - 修复 `WindowsTrayIcon` 提前停止时的隐藏窗口未销毁竞态，并补充 `ExtractIconExW` 返回的 `HICON` 句柄 `DestroyIcon` 释放，杜绝 GDI 句柄泄漏；`disconnect()` 新增监控线程有界等待回收与安全 `reader.close()` 探测。
+  - SQLite 统计库无损增量补充 4 个日期与分群话题索引（`idx_daily_member_stats_date`、`idx_daily_hour_stats_date`、`idx_daily_topic_group_date`、`idx_daily_topic_date`，100% 向后兼容旧库），`prune_old_stats()` 清理后执行 `PRAGMA optimize`；`/api/report/excel` 响应同步对本地用户路径脱敏并返回 `filename`。
+- **DeepSeek 鲸鱼娘看板 UI/UX 与低开销动画打磨**（`gui/static/index.html`、`style.css`、`app.js`）：
+  - 新增首次启动 3 步状态引导条（连接微信 → 选择群聊 → 配置 AI Key，完成后自动收起，提供一键「配置 AI Key」与「一键测试连接」快捷按钮）；进度区新增实时 429/503 限流退避提示条；失败卡片补齐「⚙️ 检查 AI 设置」可操作恢复入口，断点补全按钮显示明确「断点补全中…」状态。
+  - 收敛高开销 GPU 动效：移除全屏固定层 `filter: blur(135px)` 与空闲无限上下浮动动画，空闲零 GPU 重绘；为总结卡片、依据引文、问答与代码块全面补齐 `overflow-wrap: anywhere` 溢出防护；加固 `api()` 非 JSON/断网异常与 `loadAccounts()` 数组空安全保护。
+- **单文件 EXE 冒烟测试覆盖增强**（`.github/workflows/release.yml`）：单文件 EXE 冒烟测试扩展校验全部 7 项内置静态资源（含 `.webp` MIME 与体积）、`/api/diagnostics` 数据库健康检查，并输出冷启动至心跳就绪耗时（ms）。

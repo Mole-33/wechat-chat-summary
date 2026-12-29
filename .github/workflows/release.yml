@@ -83,6 +83,7 @@ jobs:
           New-Item -ItemType Directory -Path $smokeHome -Force | Out-Null
           $env:WECHAT_AI_SUMMARY_HOME = $smokeHome
           $env:WECHAT_AI_SUMMARY_NO_BROWSER = "1"
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
           $proc = Start-Process -FilePath (Resolve-Path $env:EXE_PATH) -PassThru
           try {
             $instPath = Join-Path $smokeHome "logs\instance.json"
@@ -100,17 +101,35 @@ jobs:
             if (-not $record -or -not $record.port) { throw "Timed out waiting for standalone EXE to write instance.json" }
             $base = "http://127.0.0.1:$($record.port)"
             $hb = Invoke-RestMethod -Uri "$base/api/heartbeat" -TimeoutSec 5
+            $sw.Stop()
             if ($hb.version -ne $env:VERSION) { throw "Heartbeat version mismatch: $($hb.version) != $env:VERSION" }
             $html = Invoke-WebRequest -Uri "$base/" -UseBasicParsing -TimeoutSec 5
             if ($html.StatusCode -ne 200 -or $html.Content -notmatch "微信群聊 AI 总结助手") {
               throw "Standalone EXE failed to serve bundled index.html"
             }
+            foreach ($asset in @(
+              @{ Path = "/style.css"; Mime = "text/css" },
+              @{ Path = "/app.js"; Mime = "javascript" },
+              @{ Path = "/favicon.png"; Mime = "image/png" },
+              @{ Path = "/whale-girl-banner.jpg"; Mime = "image/jpeg" },
+              @{ Path = "/whale-girl-avatar.webp"; Mime = "image/webp" },
+              @{ Path = "/whale-girl-badge.webp"; Mime = "image/webp" },
+              @{ Path = "/whale-girl-chibi.webp"; Mime = "image/webp" }
+            )) {
+              $resp = Invoke-WebRequest -Uri "$base$($asset.Path)" -UseBasicParsing -TimeoutSec 5
+              $ct = [string]$resp.Headers["Content-Type"]
+              if ($resp.StatusCode -ne 200 -or $resp.RawContentLength -lt 500 -or $ct -notmatch $asset.Mime) {
+                throw "Bundled asset check failed for $($asset.Path): status=$($resp.StatusCode), ct=$ct, len=$($resp.RawContentLength)"
+              }
+            }
+            $diag = Invoke-RestMethod -Uri "$base/api/diagnostics" -Headers @{ "X-Session-Token" = $record.token } -TimeoutSec 5
+            if (-not $diag.storage.integrity_ok) { throw "Diagnostics reported unhealthy SQLite storage" }
             Invoke-RestMethod -Uri "$base/api/shutdown" -Method Post -Body "{}" -ContentType "application/json" -Headers @{ "X-Session-Token" = $record.token } -TimeoutSec 5 | Out-Null
             if (-not $proc.WaitForExit(15000)) {
               $proc.Kill()
               throw "Standalone EXE did not shut down cleanly within 15s"
             }
-            Write-Host "Standalone EXE smoke test PASSED (port=$($record.port), version=$($hb.version))"
+            Write-Host "Standalone EXE smoke test PASSED (port=$($record.port), version=$($hb.version), cold_start_ms=$($sw.ElapsedMilliseconds))"
           } finally {
             if (-not $proc.HasExited) { $proc.Kill() }
           }
