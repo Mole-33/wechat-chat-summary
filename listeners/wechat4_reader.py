@@ -485,15 +485,21 @@ class EphemeralWeChatDB(WeChatDB):
 
         # Fast-path: shared read lock when in-memory nanosecond generation matches cached decrypted copy!
         rw.acquire_read()
+        fast_handed_off = False
         try:
             cached_entry = self._stamp_cache.get(rel)
+            current_fast = None
             if cached_entry is not None and os.path.exists(dst):
-                current_fast = self._source_generation(rel)
-                if current_fast[:5] == cached_entry[0]:
-                    return open_ro_holding_read(current_fast[:5])
-        except OSError:
-            pass
-        rw.release_read()
+                try:
+                    current_fast = self._source_generation(rel)
+                except OSError:
+                    current_fast = None
+            if current_fast is not None and cached_entry is not None and current_fast[:5] == cached_entry[0]:
+                fast_handed_off = True
+                return open_ro_holding_read(current_fast[:5])
+        finally:
+            if not fast_handed_off:
+                rw.release_read()
 
         # Exclusive write lock for decrypt / delta-sync / WAL merge, then atomically downgrade to read lock.
         rw.acquire_write()
@@ -636,10 +642,13 @@ class EphemeralWeChatDB(WeChatDB):
                     if self._check_merged(dst):
                         LOGGER.warning("数据库 %s 的 WAL 快照并发竞争，已回退至主文件只读快照", rel)
                         fb_gen = self._source_generation(rel)
-                        write_stamp(fb_gen, 0)
+                        # Stamp WAL-empty generation so the very next _open() retries incremental WAL merge
+                        # instead of caching a WAL-less snapshot as current for the live WAL.
+                        wal_empty_gen = (fb_gen[0], fb_gen[1], 0, 0, b"", fb_gen[5], 0.0)
+                        write_stamp(wal_empty_gen, 0)
                         rw.downgrade_write_to_read()
                         handed_off = True
-                        return open_ro_holding_read(fb_gen[:5])
+                        return open_ro_holding_read(wal_empty_gen[:5])
                     last_error = RuntimeError(f"数据库校验失败: {rel}")
                 except OSError as exc:
                     last_error = exc
@@ -758,8 +767,11 @@ class EphemeralWeChatDB(WeChatDB):
                             )
                         )
                     if gen_key:
-                        for user in users_needed:
-                            completed_marks.append((rel, user, gen_key))
+                        cached_stamp = self._stamp_cache.get(rel)
+                        # Do not mark shard as polled at gen_key if _open() fell back to a WAL-less snapshot.
+                        if cached_stamp is None or cached_stamp[0] == gen_key:
+                            for user in users_needed:
+                                completed_marks.append((rel, user, gen_key))
                     break
                 except sqlite3.DatabaseError as exc:
                     if attempt or "malformed" not in str(exc).lower():
@@ -1154,22 +1166,27 @@ class WeChat4Reader:
     def _members(self, group_id: str, force: bool = False) -> Dict[str, str]:
         with self._lock:
             refreshed_at = self._member_cache_time.get(group_id, 0.0)
+            cached = self._member_cache.get(group_id)
             if (
-                force or group_id not in self._member_cache
-                or time.monotonic() - refreshed_at >= 60.0
+                not force
+                and cached is not None
+                and time.monotonic() - refreshed_at < 60.0
             ):
-                db = self._require_db()
-                members: Dict[str, str] = {}
-                for item in db.get_group_members(group_id):
-                    username = str(item.get("username") or "").strip()
-                    if not username:
-                        continue
-                    display_name = self._clean_name(item.get("display_name"))
-                    nickname = self._clean_name(item.get("nick_name"))
-                    members[username] = display_name or nickname or username
-                self._member_cache[group_id] = members
-                self._member_cache_time[group_id] = time.monotonic()
-            return self._member_cache[group_id]
+                return dict(cached)
+            db = self._require_db()
+        # Query contact.db outside self._lock so concurrent readers on other groups never stall.
+        members: Dict[str, str] = {}
+        for item in db.get_group_members(group_id):
+            username = str(item.get("username") or "").strip()
+            if not username:
+                continue
+            display_name = self._clean_name(item.get("display_name"))
+            nickname = self._clean_name(item.get("nick_name"))
+            members[username] = display_name or nickname or username
+        with self._lock:
+            self._member_cache[group_id] = members
+            self._member_cache_time[group_id] = time.monotonic()
+            return dict(members)
 
     def _members_for_rows(self, group_id: str, rows: List[dict]) -> Dict[str, str]:
         """Refresh once for unknown senders, then bulk-resolve WeChat nicknames."""
@@ -1189,9 +1206,11 @@ class WeChat4Reader:
             db = self._require_db()
             fallback = db.get_nicknames(unknown)
             with self._lock:
-                members = self._member_cache.setdefault(group_id, members)
+                cached = self._member_cache.setdefault(group_id, dict(members))
                 for username in unknown:
-                    members[username] = self._clean_name(fallback.get(username)) or username
+                    resolved = self._clean_name(fallback.get(username)) or username
+                    cached[username] = resolved
+                    members[username] = resolved
         return members
 
     def _self_identity(self, db: EphemeralWeChatDB) -> Tuple[str, str]:
@@ -1254,6 +1273,10 @@ class WeChat4Reader:
                 if sender_id and not sender_id.isdigit():
                     resolved = self._clean_name(db.get_nickname(sender_id)) or sender_id
                     members[sender_id] = resolved
+                    with self._lock:
+                        cached = self._member_cache.get(group_id)
+                        if cached is not None:
+                            cached[sender_id] = resolved
                     sender = resolved
                 else:
                     sender = "未知成员"

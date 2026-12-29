@@ -1695,6 +1695,107 @@ class RangeQueryTests(unittest.TestCase):
         self.assertIn('"source" AS source', proj_full)
         self.assertIn('"packed_info_data" AS packed_info_data', proj_full)
 
+    def test_v114_wave24_appmsg_refermsg_str_compress_48b_wal_and_rwlock_fastpath(self):
+        import shutil
+        import struct
+        from vendor.wechat4_db import RESERVE_SZ, _parse_appmsg_xml, _verify_enc_key
+
+        # 1. Group <refermsg><content> with wxid_xxx:\n<msg><appmsg>... extracts nested title instead of leaking XML.
+        quoted_appmsg = (
+            "<msg><appmsg><title>收到，已确认</title><type>57</type>"
+            "<refermsg><displayname>李四</displayname>"
+            "<content>wxid_lisi_123:\n&lt;msg&gt;&lt;appmsg&gt;&lt;title&gt;发版检查清单.pdf&lt;/title&gt;"
+            "&lt;type&gt;6&lt;/type&gt;&lt;/appmsg&gt;&lt;/msg&gt;</content></refermsg></appmsg></msg>"
+        )
+        mtype, mtext = _parse_appmsg_xml(quoted_appmsg)
+        self.assertEqual(mtype, "引用回复")
+        self.assertIn("发版检查清单.pdf", mtext)
+        self.assertNotIn("wxid_lisi_123", mtext)
+        self.assertNotIn("<appmsg>", mtext)
+
+        # 2. _msg_row_to_dict accepts str compress_content (not only bytes).
+        db_stub = WeChatDB.__new__(WeChatDB)
+        row = {
+            "local_id": 1, "server_id": 1, "local_type": 49, "real_sender_id": 3,
+            "create_time": 1700000000, "message_content": "",
+            "compress_content": "<msg><appmsg><title>设计文档.docx</title><type>6</type><appattach><totallen>2048</totallen></appattach></appmsg></msg>",
+            "sort_seq": 1700000000000,
+        }
+        parsed = db_stub._msg_row_to_dict(row, user="g1@chatroom")
+        self.assertEqual(parsed["type"], "文件")
+        self.assertIn("设计文档.docx", parsed["content"])
+
+        # 3. _merge_wal validates 48B-key Page-1 frame using SQLite page size [16:18]=0x1000 & version [18:20] in (1,2).
+        raw_key = bytes(range(20, 52))
+        salt = bytes(range(60, 76))
+        key48 = raw_key + salt
+        setup = "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+        v1_plain = self._make_reserved_sqlite_bytes(setup, [("INSERT INTO t VALUES(?,?)", (1, "a"))])
+        v2_plain = self._make_reserved_sqlite_bytes(setup, [("INSERT INTO t VALUES(?,?)", (1, "a")), ("INSERT INTO t VALUES(?,?)", (2, "b"))])
+        # Build 48B plaintext-header encrypted page 1 + normal pages.
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        def _enc48(plain_bytes: bytes) -> bytes:
+            out = bytearray()
+            total = len(plain_bytes) // PAGE_SZ
+            for idx in range(total):
+                p = plain_bytes[idx * PAGE_SZ:(idx + 1) * PAGE_SZ]
+                iv = bytes([(idx + 7) & 0xFF] * 16)
+                enc_obj = Cipher(algorithms.AES(raw_key), modes.CBC(iv)).encryptor()
+                if idx == 0:
+                    ct = enc_obj.update(p[16:PAGE_SZ - RESERVE_SZ]) + enc_obj.finalize()
+                    out.extend(p[:16] + ct + iv + (b"\x00" * (RESERVE_SZ - 16)))
+                else:
+                    ct = enc_obj.update(p[:PAGE_SZ - RESERVE_SZ]) + enc_obj.finalize()
+                    out.extend(ct + iv + (b"\x00" * (RESERVE_SZ - 16)))
+            return bytes(out)
+
+        v2_enc48 = _enc48(v2_plain)
+        wal_salt = b"\xaa\xbb\xcc\xdd\x11\x22\x33\x44"
+        wal_hdr = b"\x37\x7f\x06\x82" + struct.pack(">III", 3007000, PAGE_SZ, 1) + wal_salt + (b"\x00" * 8)
+        n_pages = len(v2_enc48) // PAGE_SZ
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = os.path.join(tmp, "d48.db")
+            wal = os.path.join(tmp, "d48.db-wal")
+            with open(dst, "wb") as f:
+                f.write(v1_plain)
+            raw_wal = bytearray(wal_hdr)
+            for pno in range(1, n_pages + 1):
+                commit = n_pages if pno == n_pages else 0
+                raw_wal.extend(self._build_wal_frame(pno, commit, wal_salt, v2_enc48[(pno - 1) * PAGE_SZ:pno * PAGE_SZ]))
+            with open(wal, "wb") as f:
+                f.write(raw_wal)
+            applied = db_stub._merge_wal(dst, wal, key48, 0)
+            self.assertEqual(applied, n_pages)
+            conn = sqlite3.connect(dst)
+            try:
+                vals = [r[0] for r in conn.execute("SELECT v FROM t ORDER BY id").fetchall()]
+            finally:
+                conn.close()
+            self.assertEqual(vals, ["a", "b"])
+
+        # 4. _open() fast-path must NOT leak _ShardRWLock on non-OSError (e.g. KeyError).
+        edb = EphemeralWeChatDB.__new__(EphemeralWeChatDB)
+        edb._ensure_ephemeral_state()
+        edb.workdir = tempfile.mkdtemp(prefix="wx-rw-test-")
+        try:
+            rel = "message/message_0.db"
+            dst_path = os.path.join(edb.workdir, rel.replace(os.sep, "__"))
+            with open(dst_path, "wb") as f:
+                f.write(b"x")
+            edb._keys = {rel: raw_key}
+            edb._stamp_cache[rel] = ((1, 1, 0, 0, b""), 0)
+            def _boom(_r):
+                raise KeyError("missing")
+            edb._source_generation = _boom
+            with self.assertRaises(KeyError):
+                edb._open(rel)
+            # If read lock leaked, acquire_write would deadlock forever!
+            rw = edb._shard_rwlock(rel)
+            rw.acquire_write()
+            rw.release_write()
+        finally:
+            shutil.rmtree(edb.workdir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
