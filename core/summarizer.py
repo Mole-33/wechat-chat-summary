@@ -1652,32 +1652,33 @@ def _extract_direct_self_mentions(
     if not clean_names:
         return []
     folded_self = {n.casefold() for n in clean_names}
+    patterns = [(f"@{n.casefold()}", f"[引用 {n.casefold()}:", f"[引用 {n.casefold()}]") for n in clean_names]
     hits: List[Dict] = []
     for msg in messages:
-        if str(msg.sender_nickname or "").strip().casefold() in folded_self:
+        raw = (msg.content or "").strip()
+        if not raw or ("@" not in raw and "[引用 " not in raw):
             continue
-        raw = str(msg.content or "").strip()
-        if not raw:
+        if str(msg.sender_nickname or "").strip().casefold() in folded_self:
             continue
         body = redact_sensitive_text(raw) if redact_pii else raw
         folded = body.casefold()
         hit_kind = ""
-        for name in clean_names:
-            nf = name.casefold()
-            if f"@{nf}" in folded:
+        for at_pat, q_colon, q_close in patterns:
+            if at_pat in folded:
                 hit_kind = "@提及"
                 break
-            if f"[引用 {nf}:" in folded or f"[引用 {nf}]" in folded:
+            if q_colon in folded or q_close in folded:
                 hit_kind = "回复我"
                 break
         if hit_kind:
             quote = body[:50] + ("…" if len(body) > 50 else "")
+            t = msg.timestamp
             hits.append({
                 "type": hit_kind,
                 "summary": f"{msg.sender_nickname} {hit_kind}了你：{quote}",
                 "evidence": [{
                     "sender": msg.sender_nickname,
-                    "time": f"{msg.timestamp:%Y-%m-%d %H:%M:%S}",
+                    "time": f"{t.year:04d}-{t.month:02d}-{t.day:02d} {t.hour:02d}:{t.minute:02d}:{t.second:02d}",
                     "quote": quote,
                 }],
             })
@@ -1693,31 +1694,49 @@ def _extract_deterministic_links_files(
     found: List[Dict[str, str]] = []
     seen_keys: set = set()
     for msg in messages:
-        raw = str(msg.content or "").strip()
+        raw = (msg.content or "").strip()
         if not raw:
             continue
-        ts_str = f"{msg.timestamp:%Y-%m-%d %H:%M:%S}"
+        starts_bracket = raw[0] == "["
+        has_http = ("http" in raw) or ("HTTP" in raw)
+        if not starts_bracket and not has_http:
+            continue
+        t = msg.timestamp
+        if starts_bracket:
+            m_file = _RICH_FILE_RE.match(raw)
+            if m_file:
+                fname = m_file.group(1).strip()
+                key = f"file:{fname.casefold()}"
+                if fname and key not in seen_keys:
+                    seen_keys.add(key)
+                    found.append({
+                        "type": "文件",
+                        "value": fname,
+                        "sender": str(msg.sender_nickname or "群友"),
+                        "time": f"{t.year:04d}-{t.month:02d}-{t.day:02d} {t.hour:02d}:{t.minute:02d}:{t.second:02d}",
+                    })
+                    if len(found) >= limit:
+                        break
+                continue
+            m_link = _RICH_LINK_RE.match(raw)
+            if m_link:
+                url = m_link.group(2).strip().rstrip(".,;!?，。；！？")
+                key = f"url:{url.casefold()}"
+                if url and key not in seen_keys:
+                    seen_keys.add(key)
+                    found.append({
+                        "type": "链接",
+                        "value": url,
+                        "sender": str(msg.sender_nickname or "群友"),
+                        "time": f"{t.year:04d}-{t.month:02d}-{t.day:02d} {t.hour:02d}:{t.minute:02d}:{t.second:02d}",
+                    })
+                    if len(found) >= limit:
+                        break
+                continue
+        if not has_http:
+            continue
+        ts_str = ""
         sender = str(msg.sender_nickname or "群友")
-        m_file = _RICH_FILE_RE.match(raw)
-        if m_file:
-            fname = m_file.group(1).strip()
-            key = f"file:{fname.casefold()}"
-            if fname and key not in seen_keys:
-                seen_keys.add(key)
-                found.append({"type": "文件", "value": fname, "sender": sender, "time": ts_str})
-                if len(found) >= limit:
-                    break
-            continue
-        m_link = _RICH_LINK_RE.match(raw)
-        if m_link:
-            url = m_link.group(2).strip().rstrip(".,;!?，。；！？")
-            key = f"url:{url.casefold()}"
-            if url and key not in seen_keys:
-                seen_keys.add(key)
-                found.append({"type": "链接", "value": url, "sender": sender, "time": ts_str})
-                if len(found) >= limit:
-                    break
-            continue
         for u_match in _URL_EXTRACT_RE.finditer(raw):
             url = u_match.group(0).strip().rstrip(".,;!?，。；！？)")
             if redact_pii:
@@ -1725,6 +1744,8 @@ def _extract_deterministic_links_files(
             key = f"url:{url.casefold()}"
             if len(url) >= 10 and key not in seen_keys:
                 seen_keys.add(key)
+                if not ts_str:
+                    ts_str = f"{t.year:04d}-{t.month:02d}-{t.day:02d} {t.hour:02d}:{t.minute:02d}:{t.second:02d}"
                 found.append({"type": "链接", "value": url, "sender": sender, "time": ts_str})
                 if len(found) >= limit:
                     break
@@ -1770,6 +1791,7 @@ def extract_shared_resources(
                 domain = (urllib.parse.urlsplit(clean_val).hostname or "").lower()
             except Exception:
                 domain = ""
+        t = msg.timestamp
         items.append({
             "type": rtype,
             "label": label,
@@ -1778,41 +1800,45 @@ def extract_shared_resources(
             "domain": domain,
             "sender": str(msg.sender_nickname or "群友"),
             "group": str(msg.group_name or ""),
-            "time": f"{msg.timestamp:%Y-%m-%d %H:%M:%S}",
+            "time": f"{t.year:04d}-{t.month:02d}-{t.day:02d} {t.hour:02d}:{t.minute:02d}:{t.second:02d}",
         })
 
-    ordered = sorted(
-        (m for m in (messages or []) if str(getattr(m, "content", "") or "").strip()),
-        key=lambda m: (m.timestamp, m.id or 0),
-        reverse=True,
-    )
-    for msg in ordered:
-        raw = str(msg.content or "").strip()
-        m_file = _RICH_FILE_RE.match(raw)
-        if m_file:
-            fname = m_file.group(1).strip()
-            _add("file", "文件", fname, fname, msg)
-            continue
-        m_link = _RICH_LINK_RE.match(raw)
-        if m_link:
-            title = m_link.group(1).strip()
-            url = m_link.group(2).strip().rstrip(".,;!?，。；！？")
-            _add("link", "链接", title, url, msg)
-            continue
-        m_mini = _RICH_MINIPROG_RE.match(raw)
-        if m_mini:
-            body = m_mini.group(1).strip()
-            _add("miniprogram", "小程序", body, body, msg)
-            continue
-        m_notice = _RICH_NOTICE_RE.match(raw)
-        if m_notice:
-            body = m_notice.group(1).strip()[:240]
-            _add("notice", "群公告", body, body, msg)
-            continue
-        m_fwd = _RICH_FORWARD_RE.match(raw)
-        if m_fwd:
-            body = m_fwd.group(1).strip()
-            _add("forward", "转发记录", body, body, msg)
+    # Pre-filter messages containing "[" or "http" BEFORE sorting so 100K-message scans sort only ~500 candidates!
+    candidates: List[Tuple[ChatMessage, str]] = []
+    for m in (messages or []):
+        raw = str(getattr(m, "content", "") or "").strip()
+        if raw and (raw[0] == "[" or "http" in raw or "HTTP" in raw):
+            candidates.append((m, raw))
+    candidates.sort(key=lambda pair: (pair[0].timestamp, pair[0].id or 0), reverse=True)
+    for msg, raw in candidates:
+        if raw[0] == "[":
+            m_file = _RICH_FILE_RE.match(raw)
+            if m_file:
+                fname = m_file.group(1).strip()
+                _add("file", "文件", fname, fname, msg)
+                continue
+            m_link = _RICH_LINK_RE.match(raw)
+            if m_link:
+                title = m_link.group(1).strip()
+                url = m_link.group(2).strip().rstrip(".,;!?，。；！？")
+                _add("link", "链接", title, url, msg)
+                continue
+            m_mini = _RICH_MINIPROG_RE.match(raw)
+            if m_mini:
+                body = m_mini.group(1).strip()
+                _add("miniprogram", "小程序", body, body, msg)
+                continue
+            m_notice = _RICH_NOTICE_RE.match(raw)
+            if m_notice:
+                body = m_notice.group(1).strip()[:240]
+                _add("notice", "群公告", body, body, msg)
+                continue
+            m_fwd = _RICH_FORWARD_RE.match(raw)
+            if m_fwd:
+                body = m_fwd.group(1).strip()
+                _add("forward", "转发记录", body, body, msg)
+                continue
+        if "http" not in raw and "HTTP" not in raw:
             continue
         for u_match in _URL_EXTRACT_RE.finditer(raw):
             url = u_match.group(0).strip().rstrip(".,;!?，。；！？)")
