@@ -447,6 +447,7 @@ function templateDisplayName(tplId) {
     info: "资讯情报",
     study: "学习研讨",
     casual: "轻松日常",
+    concise: "极简省流",
   };
   return fallback[tplId] || tplId || "";
 }

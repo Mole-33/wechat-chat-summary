@@ -475,6 +475,7 @@ class CompatibleAIClient:
         *,
         temperature: float | None = None,
         json_mode: bool = False,
+        max_tokens: int | None = None,
         timeout: int | None = None,
         max_attempts: int = 4,
         cancel_event: Optional[threading.Event] = None,
@@ -496,6 +497,8 @@ class CompatibleAIClient:
             body["temperature"] = resolved_temp
         if json_mode or self.profile.get("json_mode"):
             body["response_format"] = {"type": "json_object"}
+        if max_tokens is not None and int(max_tokens) > 0 and not _is_reasoning_model(model):
+            body["max_tokens"] = int(max_tokens)
         if self.profile.get("kind") == "openai":
             body["store"] = False
         if self.profile.get("kind") == "minimax" and model.lower().startswith("minimax-m3"):
@@ -528,6 +531,9 @@ class CompatibleAIClient:
                     stripped = True
                 if "store" in request_body and "store" in msg:
                     request_body.pop("store", None)
+                    stripped = True
+                if "max_tokens" in request_body and "max_tokens" in msg:
+                    request_body.pop("max_tokens", None)
                     stripped = True
                 if not stripped:
                     raise

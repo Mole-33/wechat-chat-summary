@@ -237,6 +237,8 @@ class ReportGenerator:
             cell.alignment = center_align
             cell.border = thin_border
 
+        aligns1 = (center_align, left_align, right_align, right_align, right_align, center_align, center_align)
+        num_fmts1 = (None, None, "#,##0", "0.0%", "#,##0", None, None)
         for stat in summary.member_stats:
             row_vals = [
                 stat.rank,
@@ -248,21 +250,12 @@ class ReportGenerator:
                 _sanitize_excel_text(stat.last_msg_time or "-", allow_dash_placeholder=True),
             ]
             ws1.append(row_vals)
-            curr_row = ws1.max_row
-            ws1.cell(row=curr_row, column=1).alignment = center_align
-            ws1.cell(row=curr_row, column=2).alignment = left_align
-            ws1.cell(row=curr_row, column=3).alignment = right_align
-            ws1.cell(row=curr_row, column=3).number_format = "#,##0"
-            ws1.cell(row=curr_row, column=4).alignment = right_align
-            ws1.cell(row=curr_row, column=4).number_format = "0.0%"
-            ws1.cell(row=curr_row, column=5).alignment = right_align
-            ws1.cell(row=curr_row, column=5).number_format = "#,##0"
-            ws1.cell(row=curr_row, column=6).alignment = center_align
-            ws1.cell(row=curr_row, column=7).alignment = center_align
-            for col_idx in range(1, len(headers1) + 1):
-                c = ws1.cell(row=curr_row, column=col_idx)
+            for c, aln, nfmt in zip(ws1[ws1.max_row], aligns1, num_fmts1):
+                c.alignment = aln
                 c.font = regular_font
                 c.border = thin_border
+                if nfmt is not None:
+                    c.number_format = nfmt
 
         if ws1.max_row >= header_row:
             ws1.auto_filter.ref = f"A{header_row}:G{ws1.max_row}"
@@ -280,20 +273,18 @@ class ReportGenerator:
             cell.alignment = center_align
             cell.border = thin_border
 
+        aligns2 = (center_align, right_align, right_align)
+        num_fmts2 = (None, "#,##0", "0.0%")
         for h in range(24):
             cnt = summary.hourly_distribution.get(h, 0)
             ratio = (cnt / summary.total_messages) if summary.total_messages > 0 else 0.0
             ws2.append([f"{h:02d}:00 - {h + 1:02d}:00", cnt, ratio])
-            curr_row = ws2.max_row
-            ws2.cell(row=curr_row, column=1).alignment = center_align
-            ws2.cell(row=curr_row, column=2).alignment = right_align
-            ws2.cell(row=curr_row, column=2).number_format = "#,##0"
-            ws2.cell(row=curr_row, column=3).alignment = right_align
-            ws2.cell(row=curr_row, column=3).number_format = "0.0%"
-            for col_idx in range(1, len(headers2) + 1):
-                c = ws2.cell(row=curr_row, column=col_idx)
+            for c, aln, nfmt in zip(ws2[ws2.max_row], aligns2, num_fmts2):
+                c.alignment = aln
                 c.font = regular_font
                 c.border = thin_border
+                if nfmt is not None:
+                    c.number_format = nfmt
 
         # Sheet 3: 全天消息明细（若提供）
         if messages:
@@ -310,24 +301,28 @@ class ReportGenerator:
                 cell.border = thin_border
 
             sanitize = _sanitize_excel_text
+            aligns3 = (center_align, center_align, left_align, center_align, left_wrap_align, right_align)
+            nick_cache: dict[str, str] = {}
+            type_cache: dict[str, str] = {"text": "text", "quote": "quote", "link": "link", "file": "file"}
             for idx, msg in enumerate(messages, 1):
+                clean_nick = nick_cache.get(msg.sender_nickname)
+                if clean_nick is None:
+                    clean_nick = sanitize(msg.sender_nickname)
+                    nick_cache[msg.sender_nickname] = clean_nick
+                clean_type = type_cache.get(msg.msg_type)
+                if clean_type is None:
+                    clean_type = sanitize(msg.msg_type)
+                    type_cache[msg.msg_type] = clean_type
                 ws3.append([
                     idx,
                     msg.time_str,
-                    sanitize(msg.sender_nickname),
-                    sanitize(msg.msg_type),
+                    clean_nick,
+                    clean_type,
                     sanitize(msg.content),
                     msg.word_count,
                 ])
-                curr_row = ws3.max_row
-                ws3.cell(row=curr_row, column=1).alignment = center_align
-                ws3.cell(row=curr_row, column=2).alignment = center_align
-                ws3.cell(row=curr_row, column=3).alignment = left_align
-                ws3.cell(row=curr_row, column=4).alignment = center_align
-                ws3.cell(row=curr_row, column=5).alignment = left_wrap_align
-                ws3.cell(row=curr_row, column=6).alignment = right_align
-                for col_idx in range(1, len(headers3) + 1):
-                    c = ws3.cell(row=curr_row, column=col_idx)
+                for c, aln in zip(ws3[ws3.max_row], aligns3):
+                    c.alignment = aln
                     c.font = regular_font
                     c.border = thin_border
             ws3.auto_filter.ref = f"A1:F{ws3.max_row}"

@@ -1661,6 +1661,7 @@ class GUIStateManager:
         engine = getattr(self, "engine", None)
         clean_sender = str(sender or "").replace("\x00", "").strip()
         sender_needle = clean_sender.casefold()
+        is_sys = engine.is_system_message if engine is not None else None
         rows = []
         names = []
         try:
@@ -1671,17 +1672,29 @@ class GUIStateManager:
                     if not self.reader.connected:
                         raise RuntimeError("微信数据库已断开，请重新连接")
                     msgs = self.reader.read_range(gid, group["name"], start, end)
-                if engine is not None:
-                    msgs = [m for m in msgs if not engine.is_system_message(m.content, m.msg_type)]
+                # Fuse system-message + sender filters into a single pass before noise/keyword checks.
+                if is_sys is not None and sender_needle:
+                    msgs = [
+                        m for m in msgs
+                        if not is_sys(m.content, m.msg_type)
+                        and sender_needle in str(m.sender_nickname or "").casefold()
+                    ]
+                elif is_sys is not None:
+                    msgs = [m for m in msgs if not is_sys(m.content, m.msg_type)]
+                elif sender_needle:
+                    msgs = [m for m in msgs if sender_needle in str(m.sender_nickname or "").casefold()]
                 msgs = self._apply_noise_filters(msgs)
                 if keyword:
                     msgs = filter_messages_by_keyword(msgs, keyword)
-                if sender_needle:
-                    msgs = [m for m in msgs if sender_needle in str(m.sender_nickname or "").casefold()]
                 rows.extend(msgs)
+                msgs.clear()
             if not rows:
                 raise ValueError("当前条件下没有可导出的文字消息")
-            rows.sort(key=lambda m: (m.timestamp, m.id or 0))
+            if len(group_ids) > 1 or any(
+                (rows[i].timestamp, rows[i].id or 0) < (rows[i - 1].timestamp, rows[i - 1].id or 0)
+                for i in range(1, len(rows))
+            ):
+                rows.sort(key=lambda m: (m.timestamp, m.id or 0))
             title = names[0] if len(names) == 1 else f"{names[0]}等{len(names)}群"
             safe_part = _sanitize_filename_part(title, "聊天记录")
             date_tag = f"{start:%Y-%m-%d}_{end:%Y-%m-%d}"
@@ -3492,7 +3505,14 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     storage = getattr(manager, "storage", None)
                     if storage is not None:
                         storage.replace_daily_summary(group_id, summary)
-                    path_out = manager.reporter.export_to_excel(summary, messages)
+                    include_messages = payload.get("include_messages", True)
+                    if isinstance(include_messages, str):
+                        include_messages = include_messages.strip().lower() not in {"0", "false", "no"}
+                    else:
+                        include_messages = bool(include_messages)
+                    path_out = manager.reporter.export_to_excel(
+                        summary, messages if include_messages else None,
+                    )
                 finally:
                     messages.clear()
                 try:

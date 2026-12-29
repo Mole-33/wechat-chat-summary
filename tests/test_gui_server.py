@@ -2589,11 +2589,14 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertLess(len(body_gz), len(decompressed) // 2)
         self.assertTrue(decompressed.startswith(b"\xef\xbb\xbf"))
 
-        # 6. Frontend displays Prompt Caching hit counts when usage.cached_tokens > 0.
+        # 6. Frontend displays Prompt Caching hit counts when usage.cached_tokens > 0 and exposes concise template.
+        _, _, html_b2 = self._raw_request("GET", "/")
+        self.assertIn('value="concise"', html_b2.decode("utf-8"))
         _, _, js_b2 = self._raw_request("GET", "/app.js")
         js_t2 = js_b2.decode("utf-8")
         self.assertIn("sessionCachedTokens", js_t2)
         self.assertIn("缓存命中", js_t2)
+        self.assertIn('concise: "极简省流"', js_t2)
 
 
 if __name__ == "__main__":

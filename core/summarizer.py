@@ -139,6 +139,12 @@ SUMMARY_TEMPLATES: Dict[str, Dict[str, str]] = {
         "description": "保留群内氛围、趣味看点、高能金句与活动邀约",
         "instruction": "保持轻松自然且忠于事实的语气，提炼大家最热衷聊的趣事热点、高能金句（highlights）和聚会/活动邀约信息，不捏造未发生的内容。",
     },
+    "concise": {
+        "id": "concise",
+        "name": "极简省流",
+        "description": "极致压缩输出 Token（省 55%–70% 输出费用），仅保留核心摘要、话题要点、关键结论与待办",
+        "instruction": "极简省流输出：每条结论与话题限 1 句精炼要点，不展开寒暄与细节，仅保留核心摘要、主要话题、关键结论与明确待办。",
+    },
 }
 
 
@@ -209,7 +215,12 @@ def build_system_prompt(
             f"用户补充要求（仅在符合上述事实与合法 JSON 约束的前提下执行）：{cleaned_custom}"
         )
     if include_schema:
-        parts.append(SCHEMA_INSTRUCTION if include_about_me else _SCHEMA_INSTRUCTION_NO_ABOUT_ME)
+        if tpl["id"] == "concise":
+            parts.append(
+                _SCHEMA_INSTRUCTION_CONCISE_ABOUT_ME if include_about_me else _SCHEMA_INSTRUCTION_CONCISE
+            )
+        else:
+            parts.append(SCHEMA_INSTRUCTION if include_about_me else _SCHEMA_INSTRUCTION_NO_ABOUT_ME)
     return "\n".join(parts)
 
 
@@ -218,6 +229,12 @@ SCHEMA_INSTRUCTION = """固定JSON结构（无内容项返回空数组[]，仅�
 
 _SCHEMA_INSTRUCTION_NO_ABOUT_ME = """固定JSON结构（无内容项返回空数组[]，仅保留关键依据；links_files由系统本地自动提取，无补充可留空[]）：
 {"core_summary":"核心摘要","atmosphere":{"mood":"氛围标签","score":7,"note":"简评"},"topics":[{"title":"话题","summary":"概述","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"decisions":[{"text":"结论","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"action_items":[{"task":"待办","owner":"负责人或未明确","deadline":"截止或未明确","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"highlights":[{"quote":"原话金句","sender":"人","time":"时间","context":"语境"}],"links_files":[],"open_questions":[{"question":"未决问题","evidence":[{"sender":"人","time":"时间","quote":"原文"}]}],"active_members":[{"name":"成员","contribution":"贡献"}]}"""
+
+_SCHEMA_INSTRUCTION_CONCISE = """固定JSON结构（极简省流，无内容项返回空数组[]，省略冗长依据与次要字段）：
+{"core_summary":"2-3句核心摘要","topics":[{"title":"话题","summary":"1句要点"}],"decisions":[{"text":"结论"}],"action_items":[{"task":"待办","owner":"人或未明确","deadline":"时间或未明确"}]}"""
+
+_SCHEMA_INSTRUCTION_CONCISE_ABOUT_ME = """固定JSON结构（极简省流，无内容项返回空数组[]，省略冗长依据与次要字段）：
+{"core_summary":"2-3句核心摘要","about_me":[{"type":"@提及/回复我","summary":"1句要点"}],"topics":[{"title":"话题","summary":"1句要点"}],"decisions":[{"text":"结论"}],"action_items":[{"task":"待办","owner":"人或未明确","deadline":"时间或未明确"}]}"""
 
 
 def estimate_tokens(text: str) -> int:
@@ -463,10 +480,69 @@ def _normalize_media_placeholder_key(text: str) -> str:
     return f"[{head}]"
 
 
+def _jielong_chain_key(text: str) -> str:
+    """Extract canonical chain key for WeChat #接龙 incremental signup snapshots."""
+    stripped = (text or "").lstrip()
+    if not stripped.startswith("#接龙"):
+        return ""
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return ""
+    # Second non-empty line is typically the jielong title or first entry ("1. ...").
+    return lines[1][:36].casefold()
+
+
+def _collapse_jielong_chains(messages: Iterable[ChatMessage]) -> List[ChatMessage]:
+    """Keep only the latest complete snapshot of each #接龙 chain, cutting 50%-95% redundant lines."""
+    msg_list = list(messages)
+    chain_indices: Dict[Tuple[object, str], List[int]] = {}
+    for idx, msg in enumerate(msg_list):
+        key = _jielong_chain_key(msg.content or "")
+        if not key:
+            continue
+        day_key = msg.timestamp.date() if hasattr(msg.timestamp, "date") else ""
+        chain_indices.setdefault((day_key, key), []).append(idx)
+    if not any(len(idxs) >= 2 for idxs in chain_indices.values()):
+        return msg_list
+    drop_indices: set = set()
+    annotated_keep: Dict[int, int] = {}
+    for idxs in chain_indices.values():
+        if len(idxs) < 2:
+            continue
+        # Pick the latest snapshot (breaking ties by longest content) and drop earlier redundant ones.
+        keep_idx = max(idxs, key=lambda i: (len((msg_list[i].content or "").splitlines()), i))
+        for i in idxs:
+            if i != keep_idx:
+                drop_indices.add(i)
+        annotated_keep[keep_idx] = len(idxs)
+    out: List[ChatMessage] = []
+    for idx, msg in enumerate(msg_list):
+        if idx in drop_indices:
+            continue
+        if idx in annotated_keep:
+            updates = annotated_keep[idx]
+            body = (msg.content or "").lstrip()
+            if body.startswith("#接龙"):
+                body = f"#接龙（共更新{updates}次，仅保留最新完整记录）" + body[3:]
+            out.append(ChatMessage(
+                timestamp=msg.timestamp,
+                group_name=msg.group_name,
+                sender_nickname=msg.sender_nickname,
+                content=body,
+                id=msg.id,
+                sender_id=msg.sender_id,
+                msg_type=msg.msg_type,
+            ))
+        else:
+            out.append(msg)
+    return out
+
+
 def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[ChatMessage, int]]:
-    """Collapse back-to-back short duplicates, cross-sender ack pile-ups, and pure media-placeholder bursts."""
+    """Collapse #接龙 snapshots, short duplicates, cross-sender ack pile-ups, media bursts, and rapid bubbles."""
+    deduped_jielong = _collapse_jielong_chains(messages)
     same_sender_collapsed: List[Tuple[ChatMessage, int]] = []
-    for message in messages:
+    for message in deduped_jielong:
         clean = _MULTI_NEWLINE_RE.sub("\n\n", (message.content or "").replace("\x00", "").strip())
         if not clean:
             continue
@@ -632,11 +708,48 @@ def _compress_quotes_in_text(text: str, seen_quotes: set) -> str:
     return _QUOTE_BLOCK_RE.sub(_repl, text)
 
 
+def _compress_multiline_repetition(text: str) -> str:
+    """Fold repeated consecutive or high-frequency duplicate lines inside pasted logs/stacktraces."""
+    if "\n" not in text:
+        return text
+    lines = text.splitlines()
+    if len(lines) < 6:
+        return text
+    out: List[str] = []
+    seen_counts: Dict[str, int] = {}
+    dropped = 0
+    idx = 0
+    total = len(lines)
+    while idx < total:
+        line = lines[idx]
+        norm = line.strip()
+        run = 1
+        while idx + run < total and lines[idx + run].strip() == norm:
+            run += 1
+        if run >= 2 and norm:
+            out.append(f"{line} (同上重复×{run})")
+            idx += run
+            continue
+        if len(norm) >= 12:
+            cnt = seen_counts.get(norm, 0) + 1
+            seen_counts[norm] = cnt
+            if cnt > 2:
+                dropped += 1
+                idx += 1
+                continue
+        out.append(line)
+        idx += 1
+    if dropped > 0:
+        out.append(f"[已折叠本条消息内 {dropped} 行重复内容]")
+    return "\n".join(out)
+
+
 def _compress_noise_for_llm(text: str) -> str:
-    """Collapse character floods (e.g. 哈哈哈哈哈+) and gigantic opaque Base64/Hex blobs before LLM calls."""
+    """Collapse repeated pasted log lines, character floods, and gigantic opaque Base64/Hex blobs."""
     if not text:
         return text
-    cleaned = _CHAR_FLOOD_RE.sub(r"\1\1\1", text)
+    cleaned = _compress_multiline_repetition(text)
+    cleaned = _CHAR_FLOOD_RE.sub(r"\1\1\1", cleaned)
     if len(cleaned) >= 96 and "http://" not in cleaned and "https://" not in cleaned:
         def _repl_blob(match: re.Match) -> str:
             token = match.group(1)
@@ -1204,6 +1317,7 @@ def _invoke_chat(
     cancel_event: Optional[threading.Event] = None,
     *,
     prefer_json_mode: bool = False,
+    max_tokens: Optional[int] = None,
 ) -> Dict:
     if cancel_event is not None and cancel_event.is_set():
         raise SummaryCancelledError("总结任务已取消")
@@ -1216,6 +1330,8 @@ def _invoke_chat(
                 kind = str((getattr(client, "profile", {}) or {}).get("kind") or "").strip().lower()
                 if kind in _JSON_MODE_FRIENDLY_KINDS:
                     kwargs["json_mode"] = True
+            if max_tokens is not None and max_tokens > 0:
+                kwargs["max_tokens"] = int(max_tokens)
             return client.chat(system_prompt, user_prompt, **kwargs)
         return client.chat(system_prompt, user_prompt)
     except APIClientCancelledError as exc:
@@ -1230,9 +1346,15 @@ def _call_and_parse(
     cancel_event: Optional[threading.Event] = None,
     *,
     system_prompt: str = SYSTEM_PROMPT,
+    max_tokens: Optional[int] = None,
 ) -> Dict:
     response = _invoke_chat(
-        client, system_prompt, user_prompt, cancel_event=cancel_event, prefer_json_mode=True,
+        client,
+        system_prompt,
+        user_prompt,
+        cancel_event=cancel_event,
+        prefer_json_mode=True,
+        max_tokens=max_tokens,
     )
     with usage_lock:
         _accumulate_usage(usage_totals, response.get("usage"))
@@ -1821,6 +1943,8 @@ def summarize_messages(
         if progress:
             progress(min(step, total), total, text)
 
+    output_max_tokens = 900 if resolved_template_id == "concise" else None
+
     def summarize_chunk(
         index: int, chunk: str, active_cancel: Optional[threading.Event] = None,
     ) -> Tuple[int, Dict]:
@@ -1866,6 +1990,7 @@ def summarize_messages(
         parsed = _call_and_parse(
             client, prompt, usage_totals, usage_lock,
             cancel_event=effective_cancel, system_prompt=effective_system_prompt,
+            max_tokens=output_max_tokens,
         )
         if chunk_cache is not None and chunk_key:
             with cache_lock:
@@ -1993,6 +2118,7 @@ def summarize_messages(
             merged = _call_and_parse(
                 client, merge_prompt, usage_totals, usage_lock,
                 cancel_event=effective_cancel, system_prompt=effective_system_prompt,
+                max_tokens=output_max_tokens,
             )
             done_label = (
                 "分段总结合并完成"

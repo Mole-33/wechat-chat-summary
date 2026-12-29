@@ -1788,6 +1788,84 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertEqual(s_auto.total_messages, s_fast.total_messages)
         self.assertEqual(s_auto.total_words, s_fast.total_words)
 
+    def test_v111_wave4_jielong_chain_fold_multiline_log_dedup_and_concise_template(self):
+        import json
+        from unittest.mock import patch
+        from core.ai_client import CompatibleAIClient
+        from core.summarizer import SUMMARY_TEMPLATES, build_system_prompt, summarize_messages
+
+        # 1. WeChat #接龙 incremental signup chains collapse to only the latest complete snapshot.
+        jielong_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "团建群", "张三", "#接龙\n周五聚餐报名\n1. 张三", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 1), "团建群", "李四", "#接龙\n周五聚餐报名\n1. 张三\n2. 李四", sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 10, 2), "团建群", "王五", "#接龙\n周五聚餐报名\n1. 张三\n2. 李四\n3. 王五", sender_id="u3"),
+            ChatMessage(datetime(2026, 9, 17, 10, 3), "团建群", "赵六", "#接龙\n周五聚餐报名\n1. 张三\n2. 李四\n3. 王五\n4. 赵六", sender_id="u4"),
+        ]
+        chunks = chunk_messages(jielong_msgs, limit=4000)
+        self.assertEqual(len(chunks), 1)
+        self.assertIn("共更新4次，仅保留最新完整记录", chunks[0])
+        self.assertEqual(chunks[0].count("周五聚餐报名"), 1)
+        self.assertIn("4. 赵六", chunks[0])
+
+        # 2. Pasted multi-line error logs fold consecutive & high-frequency duplicate lines cleanly.
+        noisy_log = "\n".join([
+            "Traceback (most recent call last):",
+            "  File app.py, line 42, in handle",
+            "  File app.py, line 42, in handle",
+            "  File app.py, line 42, in handle",
+            "  File app.py, line 42, in handle",
+            "TimeoutError: upstream gateway timeout on shard 1",
+            "TimeoutError: upstream gateway timeout on shard 1",
+            "TimeoutError: upstream gateway timeout on shard 1",
+        ])
+        log_chunks = chunk_messages(
+            [ChatMessage(datetime(2026, 9, 17, 11, 0), "研发群", "运维", noisy_log, sender_id="u9")],
+            limit=4000,
+        )
+        self.assertIn("同上重复×4", log_chunks[0])
+        self.assertIn("同上重复×3", log_chunks[0])
+
+        # 3. Built-in 'concise' template omits verbose secondary fields and passes max_tokens on non-reasoning models.
+        self.assertIn("concise", SUMMARY_TEMPLATES)
+        sys_concise = build_system_prompt("concise", include_schema=True, include_about_me=False)
+        self.assertIn("极简省流", sys_concise)
+        self.assertNotIn('"highlights"', sys_concise)
+        self.assertNotIn('"atmosphere"', sys_concise)
+
+        captured_bodies = []
+
+        class MockOkResp:
+            headers = {}
+
+            def read(self, _n=-1):
+                return json.dumps({
+                    "choices": [{"message": {"content": '{"core_summary":"四人报名周五聚餐"}'}}],
+                    "usage": {"total_tokens": 35},
+                }).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        ai_client = CompatibleAIClient({
+            "kind": "deepseek", "base_url": "https://api.deepseek.com/v1",
+            "model": "deepseek-chat", "api_key": "sk-test",
+        })
+
+        def fake_open(req, timeout=30):
+            captured_bodies.append(json.loads(req.data.decode("utf-8")))
+            return MockOkResp()
+
+        with patch.object(ai_client.opener, "open", side_effect=fake_open):
+            res = summarize_messages(
+                ai_client, "团建群", datetime(2026, 9, 17, 9, 0), datetime(2026, 9, 17, 12, 0),
+                jielong_msgs, template_id="concise",
+            )
+        self.assertEqual(res["template_id"], "concise")
+        self.assertEqual(captured_bodies[0].get("max_tokens"), 900)
+
 
 if __name__ == "__main__":
     unittest.main()
