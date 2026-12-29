@@ -25,6 +25,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+from contextlib import contextmanager
 from datetime import date, datetime, time as dt_time
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -65,7 +66,7 @@ from core.summarizer import (
     summary_to_wechat_text,
 )
 from core.webhook import WEBHOOK_KINDS, WebhookError, send_webhook
-from listeners.wechat4_reader import WeChat4Reader
+from listeners.wechat4_reader import WeChat4Reader, _ShardRWLock
 
 try:
     from core.ai_client import _allows_empty_api_key
@@ -376,6 +377,7 @@ class GUIStateManager:
         self._monitor_thread: Optional[threading.Thread] = None
         self._lock = threading.RLock()
         self._db_lock = threading.RLock()
+        self._db_rwlock = _ShardRWLock()
         self.summary_jobs: Dict[str, Dict[str, Any]] = {}
         self._summary_cancel_events: Dict[str, threading.Event] = {}
         self._summary_job_lock = threading.RLock()
@@ -384,6 +386,34 @@ class GUIStateManager:
         self._scheduler_thread: Optional[threading.Thread] = None
         if start_scheduler:
             self.ensure_scheduler_started()
+
+    @contextmanager
+    def _db_read_guard(self):
+        """Acquire shared reader access to self.reader (concurrent reads allowed; exclusive with connect/close)."""
+        rw = getattr(self, "_db_rwlock", None)
+        if rw is not None:
+            rw.acquire_read()
+            try:
+                yield
+            finally:
+                rw.release_read()
+            return
+        with self._db_lock:
+            yield
+
+    @contextmanager
+    def _db_write_guard(self):
+        """Acquire exclusive lifecycle access to self.reader for connect/close."""
+        rw = getattr(self, "_db_rwlock", None)
+        if rw is not None:
+            rw.acquire_write()
+            try:
+                yield
+            finally:
+                rw.release_write()
+            return
+        with self._db_lock:
+            yield
 
     @property
     def reporter(self):
@@ -732,7 +762,7 @@ class GUIStateManager:
                 if settings_obj is not None and callable(getattr(settings_obj, "get", None))
                 else False
             )
-            with self._db_lock:
+            with self._db_write_guard():
                 info = self.reader.connect(account)
                 try:
                     groups = self.reader.groups(include_private=inc_priv)
@@ -744,7 +774,7 @@ class GUIStateManager:
                     "若群聊确实存在，请发送日志目录中的 app.log 以便继续兼容。"
                 )
         except Exception:
-            with self._db_lock:
+            with self._db_write_guard():
                 self.reader.close()
             if lock is not None:
                 with lock:
@@ -787,7 +817,7 @@ class GUIStateManager:
             and monitor_thread.is_alive()
         ):
             monitor_thread.join(timeout=1.5)
-        with self._db_lock:
+        with self._db_write_guard():
             close_fn = getattr(getattr(self, "reader", None), "close", None)
             if callable(close_fn):
                 close_fn()
@@ -797,6 +827,10 @@ class GUIStateManager:
             self.live_messages.clear()
             self.live_version = getattr(self, "live_version", 0) + 1
             self.monitor_error = ""
+            for attr in ("monitor_watermarks", "monitor_failures", "monitor_retry_after", "_watch_last_notified"):
+                mapping = getattr(self, attr, None)
+                if isinstance(mapping, dict):
+                    mapping.clear()
         if hasattr(self, "_summary_job_lock") and hasattr(self, "_summary_dedup_cache"):
             with self._summary_job_lock:
                 self._summary_dedup_cache.clear()
@@ -817,7 +851,7 @@ class GUIStateManager:
                     group_id: seq for group_id, seq in self.monitor_watermarks.items()
                     if group_id in selected_ids
                 }
-            with self._db_lock:
+            with self._db_read_guard():
                 for item in clean:
                     if item["id"] not in watermarks:
                         watermarks[item["id"]] = self.reader.latest_sequence(item["id"])
@@ -865,7 +899,7 @@ class GUIStateManager:
         selected = self.settings.get("selected_groups", [])
         if not selected:
             raise ValueError("请至少选择一个群聊")
-        with self._db_lock:
+        with self._db_read_guard():
             if not self.reader.connected:
                 raise RuntimeError("请先连接微信账号")
             with self._lock:
@@ -1143,7 +1177,10 @@ class GUIStateManager:
                     if isinstance(reused.get("summary"), dict):
                         reused["summary"]["deduplicated"] = True
                     return {"success": True, "group_id": "__combined__", "deduplicated": True, "result": reused}
-        merged = combine_group_summaries(client, source_summaries, custom_prompt=custom_prompt)
+        merged = combine_group_summaries(
+            client, source_summaries, custom_prompt=custom_prompt,
+            cancel_event=getattr(self, "_exit_event", None),
+        )
         entry = {
             "summary": merged,
             "markdown": summary_to_markdown(merged),
@@ -1188,7 +1225,7 @@ class GUIStateManager:
         elif tpl_id not in valid_tpl_ids:
             tpl_id = "general"
 
-        with self._db_lock:
+        with self._db_read_guard():
             if not self.reader.connected:
                 raise RuntimeError("微信数据库已断开，请重新连接")
             messages = self.reader.read_range(gid, group["name"], start_dt, end_dt)
@@ -1214,6 +1251,7 @@ class GUIStateManager:
                 custom_templates=custom_tpls,
                 chunk_cache=self._chunk_checkpoint_cache,
                 chunk_cache_lock=self._chunk_checkpoint_lock,
+                cancel_event=getattr(self, "_exit_event", None),
             )
         finally:
             messages.clear()
@@ -1268,7 +1306,7 @@ class GUIStateManager:
         try:
             for gid in clean_gids:
                 group = self._group(gid)
-                with self._db_lock:
+                with self._db_read_guard():
                     if not self.reader.connected:
                         raise RuntimeError("微信数据库已断开，请重新连接")
                     msgs = self.reader.read_range(gid, group["name"], start, end)
@@ -1317,6 +1355,12 @@ class GUIStateManager:
         """Summarize pasted chat text or meeting notes in memory without requiring WeChat connection."""
         clean_title = str(title or "").replace("\x00", "").strip()[:60] or "粘贴文本"
         messages = parse_pasted_chat_text(raw_text, title=clean_title)
+        engine = getattr(self, "engine", None)
+        if engine is not None:
+            messages = [m for m in messages if not engine.is_system_message(m.content, m.msg_type)]
+        messages = self._apply_noise_filters(messages)
+        if not messages:
+            raise ValueError("过滤系统提示与噪声后没有可总结的有效内容")
         self._ensure_summary_job_state()
         client = self._client(provider_id, require_model=True)
         settings = getattr(self, "settings", None)
@@ -1350,6 +1394,9 @@ class GUIStateManager:
                 custom_prompt=str(custom_prompt or "").strip()[:1000],
                 redact_pii=effective_redact,
                 custom_templates=custom_tpls,
+                chunk_cache=self._chunk_checkpoint_cache,
+                chunk_cache_lock=self._chunk_checkpoint_lock,
+                cancel_event=getattr(self, "_exit_event", None),
             )
         finally:
             messages.clear()
@@ -1448,7 +1495,7 @@ class GUIStateManager:
                 read_many = getattr(self.reader, "read_new_many", None)
                 if callable(read_many):
                     try:
-                        with self._db_lock:
+                        with self._db_read_guard():
                             if event.is_set() or not getattr(self.reader, "connected", True):
                                 break
                             batches = read_many(active, watermarks)
@@ -1473,7 +1520,7 @@ class GUIStateManager:
                         break
                     group_id, name = group["id"], group["name"]
                     try:
-                        with self._db_lock:
+                        with self._db_read_guard():
                             if event.is_set() or not getattr(self.reader, "connected", True):
                                 break
                             batch = self.reader.read_new(
@@ -1500,11 +1547,10 @@ class GUIStateManager:
         hot_words: List[Dict[str, Any]] = []
         interactions: List[Dict[str, Any]] = []
         messages: Optional[List[Any]] = None
-        with self._db_lock:
+        with self._db_read_guard():
             if self.reader.connected:
                 messages = self.reader.read_range(group_id, group["name"], start, end)
-        # Release _db_lock before CPU-heavy stats/hot-words/interactions computation so live
-        # monitoring and concurrent AI summary reads are never stalled.
+        # Release shared reader guard before CPU-heavy stats/hot-words/interactions computation.
         if messages is not None:
             try:
                 is_sys = self.engine.is_system_message
@@ -1702,7 +1748,7 @@ class GUIStateManager:
         for gid in group_ids:
             group = self._group(gid)
             gname = group["name"]
-            with self._db_lock:
+            with self._db_read_guard():
                 if not self.reader.connected:
                     raise RuntimeError("微信数据库已断开，请重新连接")
                 messages = self.reader.read_range(gid, gname, start, end)
@@ -1788,7 +1834,7 @@ class GUIStateManager:
             for gid in group_ids:
                 group = self._group(gid)
                 group_names.append(group["name"])
-                with self._db_lock:
+                with self._db_read_guard():
                     if not self.reader.connected:
                         raise RuntimeError("微信数据库已断开，请重新连接")
                     msgs = self.reader.read_range(gid, group["name"], start, end)
@@ -1801,6 +1847,7 @@ class GUIStateManager:
             result = ask_group_messages(
                 client, scope, start, end, combined, clean_question,
                 redact_pii=bool(redact_pii), history=history,
+                cancel_event=getattr(self, "_exit_event", None),
             )
             return {"success": True, **result}
         finally:
@@ -1834,7 +1881,7 @@ class GUIStateManager:
             for gid in group_ids:
                 group = self._group(gid)
                 names.append(group["name"])
-                with self._db_lock:
+                with self._db_read_guard():
                     if not self.reader.connected:
                         raise RuntimeError("微信数据库已断开，请重新连接")
                     msgs = self.reader.read_range(gid, group["name"], start, end)
@@ -1993,17 +2040,6 @@ class GUIStateManager:
     ) -> tuple[bytes, str, str, str, bool]:
         """Stream-serialize chat log export directly into UTF-8 or gzip bytes without multi-copy RAM spikes."""
         fmt_clean = str(fmt or "md").strip().lower()
-        if fmt_clean == "json" or not accept_gzip:
-            text, ext, mime, safe = self.export_messages_text(
-                group_ids, start, end, fmt=fmt_clean, keyword=keyword, sender=sender,
-            )
-            body = text.encode("utf-8")
-            del text
-            use_gzip = accept_gzip and len(body) >= 32_768
-            if use_gzip:
-                body = gzip.compress(body, compresslevel=1)
-            return body, ext, mime, safe, use_gzip
-
         if end <= start:
             raise ValueError("结束时间必须晚于开始时间")
         group_ids = list(dict.fromkeys(str(gid).strip() for gid in (group_ids or []) if str(gid or "").strip()))
@@ -2021,7 +2057,7 @@ class GUIStateManager:
             for gid in group_ids:
                 group = self._group(gid)
                 names.append(group["name"])
-                with self._db_lock:
+                with self._db_read_guard():
                     if not self.reader.connected:
                         raise RuntimeError("微信数据库已断开，请重新连接")
                     msgs = self.reader.read_range(gid, group["name"], start, end)
@@ -2052,7 +2088,7 @@ class GUIStateManager:
             date_tag = f"{start:%Y-%m-%d}_{end:%Y-%m-%d}"
             fmt_dt = _fast_dt_str
             multi_grp = len(names) > 1
-            use_stream_gzip = len(rows) >= 200
+            use_stream_gzip = bool(accept_gzip) and len(rows) >= 200
             raw_buf = io.BytesIO()
             stream_ctx = (
                 gzip.GzipFile(fileobj=raw_buf, mode="wb", compresslevel=1)
@@ -2103,6 +2139,60 @@ class GUIStateManager:
                             ))
                             tw.write("\n")
                         ext, mime, safe = "jsonl", "application/x-ndjson; charset=utf-8", f"{safe_part}_{date_tag}_记录.jsonl"
+                    elif fmt_clean == "json":
+                        dumps = json.dumps
+                        compact = len(rows) > 5000
+                        tw.write("{" if compact else "{\n")
+                        sep = "," if compact else ",\n"
+                        pad = "" if compact else "  "
+                        kv_sep = ":" if compact else ": "
+                        meta_fields = (
+                            ("groups", names),
+                            ("start", fmt_dt(start)),
+                            ("end", fmt_dt(end)),
+                            ("keyword", keyword),
+                            ("sender", clean_sender),
+                            ("count", len(rows)),
+                        )
+                        for k, v in meta_fields:
+                            val_str = dumps(
+                                v,
+                                ensure_ascii=False,
+                                separators=(",", ":") if compact else None,
+                            )
+                            tw.write(f"{pad}{dumps(k)}{kv_sep}{val_str}{sep}")
+                        tw.write(f'{pad}"messages"{kv_sep}[')
+                        if compact:
+                            for idx, m in enumerate(rows):
+                                if idx:
+                                    tw.write(",")
+                                tw.write(dumps(
+                                    {
+                                        "group": m.group_name,
+                                        "time": fmt_dt(m.timestamp),
+                                        "sender": m.sender_nickname,
+                                        "content": m.content,
+                                    },
+                                    ensure_ascii=False,
+                                    separators=(",", ":"),
+                                ))
+                            tw.write("]}\n")
+                        else:
+                            tw.write("\n")
+                            for idx, m in enumerate(rows):
+                                if idx:
+                                    tw.write(",\n")
+                                tw.write("    " + dumps(
+                                    {
+                                        "group": m.group_name,
+                                        "time": fmt_dt(m.timestamp),
+                                        "sender": m.sender_nickname,
+                                        "content": m.content,
+                                    },
+                                    ensure_ascii=False,
+                                ))
+                            tw.write("\n  ]\n}\n")
+                        ext, mime, safe = "json", "application/json; charset=utf-8", f"{safe_part}_{date_tag}_记录.json"
                     elif fmt_clean == "txt":
                         tw.write(f"【{title} 聊天记录】\n时间：{fmt_dt(start)} ~ {fmt_dt(end)}（共 {len(rows)} 条）\n")
                         if keyword:
@@ -2337,7 +2427,7 @@ class GUIStateManager:
                             stage="reading_db",
                         )
 
-                    with self._db_lock:
+                    with self._db_read_guard():
                         if is_cancelled():
                             raise SummaryCancelledError("总结任务已取消")
                         messages = self.reader.read_range(
@@ -2617,10 +2707,20 @@ class GUIStateManager:
         provider_id = self.settings.get("active_provider_id", "")
         groups = self.settings.get("selected_groups", [])
         first_backfill = self.settings.get("first_backfill", {})
+        batch_meta = (
+            self.storage.get_meta_by_prefixes(("last_summary_success:",))
+            if callable(getattr(self.storage, "get_meta_by_prefixes", None))
+            else None
+        )
         runnable = []
         for group in groups:
             group_id = group["id"]
-            raw = self.storage.get_meta(f"last_summary_success:{group_id}") or first_backfill.get(group_id)
+            meta_key = f"last_summary_success:{group_id}"
+            raw = (
+                batch_meta.get(meta_key)
+                if batch_meta is not None
+                else self.storage.get_meta(meta_key)
+            ) or first_backfill.get(group_id)
             if not raw:
                 continue
             try:
@@ -2719,6 +2819,11 @@ class GUIStateManager:
         with self._chunk_checkpoint_lock:
             self._chunk_checkpoint_cache.clear()
         self.disconnect()
+        try:
+            from core.ai_client import close_shared_https_pool
+            close_shared_https_pool()
+        except Exception:
+            pass
         storage = getattr(self, "storage", None)
         if storage is not None and callable(getattr(storage, "checkpoint_wal", None)):
             storage.checkpoint_wal("PASSIVE")
@@ -2732,6 +2837,9 @@ state = GUIStateManager(start_scheduler=False)
 
 class AppHTTPRequestHandler(BaseHTTPRequestHandler):
     server_version = f"WeChatAISummary/{APP_VERSION}"
+    protocol_version = "HTTP/1.1"
+    timeout = 15
+    disable_nagle_algorithm = True
 
     def log_message(self, format, *args):
         return
@@ -2909,6 +3017,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     f"{SESSION_COOKIE_NAME}={expected_token}; HttpOnly; SameSite=Strict; Path=/",
                 )
                 self.send_header("Location", "/")
+                self.send_header("Content-Length", "0")
                 self.send_header("Cache-Control", "no-store")
                 self._send_security_headers()
                 self.end_headers()
@@ -3964,7 +4073,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                             raise ValueError("请先连接微信账号")
                         group = manager._group(group_id)
                         start, end = datetime.combine(target, dt_time.min), datetime.combine(target, dt_time.max)
-                        with manager._db_lock:
+                        with manager._db_read_guard():
                             messages = manager.reader.read_range(group_id, group["name"], start, end)
                         try:
                             is_sys = manager.engine.is_system_message

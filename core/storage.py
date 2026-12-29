@@ -151,30 +151,35 @@ class StorageManager:
             return False
 
     def checkpoint_wal(self, mode: str = "PASSIVE") -> bool:
-        """Best-effort WAL checkpoint so shutdown leaves a compact, clean database file."""
+        """Best-effort WAL checkpoint serialized with writers so shutdown leaves a compact DB."""
         clean_mode = mode if mode in {"PASSIVE", "FULL", "RESTART", "TRUNCATE"} else "PASSIVE"
         try:
-            with self._get_connection() as conn:
-                conn.execute(f"PRAGMA wal_checkpoint({clean_mode})")
+            with self._write_lock:
+                with self._get_connection() as conn:
+                    conn.execute(f"PRAGMA wal_checkpoint({clean_mode})")
             return True
         except sqlite3.DatabaseError:
             return False
 
     def get_storage_stats(self) -> Dict[str, Any]:
-        """Return privacy-safe SQLite health & aggregate row metrics for diagnostics."""
-        db_bytes = self.db_path.stat().st_size if self.db_path.exists() else 0
+        """Return privacy-safe SQLite health & aggregate row metrics using a single read connection."""
+        db_exists = self.db_path.exists()
+        db_bytes = self.db_path.stat().st_size if db_exists else 0
         wal_path = Path(f"{self.db_path}-wal")
         wal_bytes = wal_path.stat().st_size if wal_path.exists() else 0
         days_count = 0
         topic_count = 0
-        integrity_ok = self.check_integrity()
-        if integrity_ok:
+        integrity_ok = True
+        if db_exists and db_bytes > 0:
             try:
                 with self._read_snapshot() as conn:
-                    days_count = int(conn.execute("SELECT COUNT(*) FROM daily_group_stats").fetchone()[0] or 0)
-                    topic_count = int(conn.execute("SELECT COUNT(*) FROM daily_topic_index").fetchone()[0] or 0)
+                    row = conn.execute("PRAGMA quick_check(1)").fetchone()
+                    integrity_ok = bool(row and str(row[0]).strip().lower() == "ok")
+                    if integrity_ok:
+                        days_count = int(conn.execute("SELECT COUNT(*) FROM daily_group_stats").fetchone()[0] or 0)
+                        topic_count = int(conn.execute("SELECT COUNT(*) FROM daily_topic_index").fetchone()[0] or 0)
             except sqlite3.DatabaseError:
-                pass
+                integrity_ok = False
         return {
             "db_size_bytes": db_bytes,
             "wal_size_bytes": wal_bytes,

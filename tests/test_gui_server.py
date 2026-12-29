@@ -2869,6 +2869,102 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         diag_json = json.loads(diag_b.decode("utf-8"))
         self.assertIn("https_pool_reused_count", diag_json)
 
+    def test_v113_http11_keepalive_streaming_json_rwlock_and_disconnect_cleanup(self):
+        from core.models import ChatMessage
+        from gui.server import AppHTTPRequestHandler
+
+        # 1. HTTP/1.1 Keep-Alive + TCP_NODELAY + Content-Length: 0 on 302 redirect.
+        self.assertEqual(AppHTTPRequestHandler.protocol_version, "HTTP/1.1")
+        self.assertTrue(AppHTTPRequestHandler.disable_nagle_algorithm)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", f"/?token={self.token}")
+            r1 = conn.getresponse()
+            r1.read()
+            self.assertEqual(r1.status, 302)
+            self.assertEqual(r1.getheader("Content-Length"), "0")
+            # Reuse the exact same HTTP/1.1 TCP socket for a second request!
+            conn.request("GET", "/api/heartbeat")
+            r2 = conn.getresponse()
+            body2 = json.loads(r2.read().decode("utf-8"))
+            self.assertEqual(r2.status, 200)
+            self.assertEqual(body2["status"], "ok")
+        finally:
+            conn.close()
+
+        # 2. Streaming JSON export (both plain & gzip) produces exact valid schema.
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "研发群", "member_count": 5}
+        sample_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, i % 60, i % 60), "研发群", "张三", f"测试消息 #{i}", sender_id="u1")
+            for i in range(220)
+        ]
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda _gid, _gname, _s, _e, progress=None: list(sample_msgs),
+            close=lambda: None,
+        )
+        raw_plain, ext_p, mime_p, _, gz_p = self.manager.export_messages_bytes(
+            ["g1@chatroom"], datetime(2026, 9, 17, 0, 0), datetime(2026, 9, 17, 23, 59),
+            fmt="json", accept_gzip=False,
+        )
+        self.assertEqual(ext_p, "json")
+        self.assertFalse(gz_p)
+        parsed_plain = json.loads(raw_plain.decode("utf-8"))
+        self.assertEqual(parsed_plain["count"], 220)
+        self.assertEqual(parsed_plain["groups"], ["研发群"])
+        self.assertEqual(parsed_plain["messages"][0]["content"], "测试消息 #0")
+
+        raw_gz, _, _, _, gz_flag = self.manager.export_messages_bytes(
+            ["g1@chatroom"], datetime(2026, 9, 17, 0, 0), datetime(2026, 9, 17, 23, 59),
+            fmt="json", accept_gzip=True,
+        )
+        self.assertTrue(gz_flag)
+        parsed_gz_json = json.loads(gzip.decompress(raw_gz).decode("utf-8"))
+        self.assertEqual(parsed_gz_json["count"], 220)
+
+        # 3. Shared-read _db_read_guard allows two readers concurrently while _db_write_guard is exclusive.
+        from listeners.wechat4_reader import _ShardRWLock
+
+        self.manager._db_rwlock = _ShardRWLock()
+        barrier = threading.Barrier(2, timeout=2.0)
+        concurrent_ok = []
+
+        def _reader_worker():
+            with self.manager._db_read_guard():
+                barrier.wait()
+                concurrent_ok.append(True)
+
+        t1 = threading.Thread(target=_reader_worker)
+        t2 = threading.Thread(target=_reader_worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=3)
+        t2.join(timeout=3)
+        self.assertEqual(len(concurrent_ok), 2)
+
+        # 4. disconnect() clears stale monitor & watch notification maps cleanly.
+        self.manager.monitor_watermarks = {"g1@chatroom": 99}
+        self.manager.monitor_failures = {"g1@chatroom": 2}
+        self.manager.monitor_retry_after = {"g1@chatroom": 12345.0}
+        self.manager._watch_last_notified = {("g1@chatroom", "告警"): 12345.0}
+        self.manager.disconnect()
+        self.assertEqual(self.manager.monitor_watermarks, {})
+        self.assertEqual(self.manager.monitor_failures, {})
+        self.assertEqual(self.manager.monitor_retry_after, {})
+        self.assertEqual(self.manager._watch_last_notified, {})
+
+        # 5. Wave 19 frontend contracts: zero-clip .export-menu, poster canvas reset, IME guard & single click listener.
+        _, _, css_b2 = self._raw_request("GET", "/style.css")
+        css_t2 = css_b2.decode("utf-8")
+        self.assertIn(".summary-card:has(.export-dropdown[open])", css_t2)
+        self.assertIn(".summary-content{", css_t2)
+        _, _, js_b6 = self._raw_request("GET", "/app.js")
+        js_t6 = js_b6.decode("utf-8")
+        self.assertEqual(js_t6.count('document.addEventListener("click"'), 1)
+        self.assertIn("resetConnectedCaches", js_t6)
+        self.assertIn("isComposing", js_t6)
+        self.assertIn("askInFlight", js_t6)
+
 
 if __name__ == "__main__":
     unittest.main()
