@@ -207,7 +207,7 @@ v1.9 DeepSeek 鲸鱼娘视觉焕新、总结提速降噪、并发容错、懒加
   - 临时产物自动自洁：在 `gui_app.py` 新增 `cleanup_stale_temp_artifacts()`，在单实例互斥确认后及应用安全退出时自动回收异常崩溃遗留的 `data/*.tmp`、`logs/*.tmp` 与 `%TEMP%/wechat-ai-summary-*` 孤儿解密目录，不影响正常运行中文件。
   - 单文件 EXE 打包瘦身：`tools/build_portable.ps1` 增补 20+ 项未使用的标准库与测试/构建模块排除清单（`unittest`、`pydoc`、`doctest`、`pdb`、`idlelib`、`xmlrpc`、`ftplib`、`smtplib`、`pip`、`setuptools`、`wheel`、`venv`、`test` 等），进一步收紧单文件绿色版 EXE 体积与冷启动解压耗时。
 
-v1.10（本地开发中）断点精度加固、媒体刷屏降噪、托盘/SQLite 优化与鲸鱼娘看板交互升级
+v1.10 断点精度加固、媒体刷屏降噪、托盘/SQLite/MCP 安全收口与鲸鱼娘看板交互升级
 
 - **断点续跑与总结质量进一步提升**（`core/summarizer.py`、`gui/server.py`）：
   - 分段断点缓存键补齐 `redact_pii`、`group_name` 与分段索引维度，杜绝切换脱敏开关或跨群时的缓存错配；强制重跑（`force_refresh=True`）改为“跳过读旧缓存但仍写入新成功分段”（`bypass_chunk_cache_read`），避免中途超时丢失已跑完分段；进度文本与任务状态同步透出剩余段数及实时限流退避状态（`rate_limited` / `rate_limit_hits`）。
