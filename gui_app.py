@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import hashlib
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -23,7 +24,7 @@ import webbrowser
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
-from config import APP_NAME, APP_VERSION, DATA_DIR, LOGS_DIR, RUNTIME_DIR
+from config import APP_NAME, APP_VERSION, DATA_DIR, LOGS_DIR, RUNTIME_DIR, USER_DATA_DIR
 try:
     from config import ensure_app_dirs
 except ImportError:  # pragma: no cover
@@ -57,7 +58,7 @@ def ensure_standard_streams() -> None:
 
 
 _LOG_SECRET_PATTERNS = (
-    (re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b"), "[REDACTED_KEY]"),
+    (re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{12,}|sk_[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{20,})\b"), "[REDACTED_KEY]"),
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-~+/=]{8,}"), r"\1[REDACTED_TOKEN]"),
     (re.compile(r"(?i)(/hook/)[A-Za-z0-9._\-]{8,}"), r"\1[REDACTED_TOKEN]"),
     (re.compile(r"(?i)([?&](?:token|key|sign|access_token|secret)=)[^&\s\"']+"), r"\1[REDACTED]"),
@@ -108,6 +109,17 @@ def cleanup_stale_temp_artifacts(
         except OSError:
             continue
 
+    protected_paths = set()
+    for base in (data_dir, logs_dir, USER_DATA_DIR):
+        if base is None:
+            continue
+        try:
+            resolved_p = Path(base).resolve()
+            protected_paths.add(resolved_p)
+            protected_paths.update(resolved_p.parents)
+        except OSError:
+            continue
+
     scan_roots = []
     if runtime_dir is not None:
         scan_roots.append((Path(runtime_dir), ""))
@@ -124,6 +136,11 @@ def cleanup_stale_temp_artifacts(
                 if prefix:
                     if not entry.name.startswith(prefix) or entry.name == "wechat-ai-summary-runtime":
                         continue
+                try:
+                    if entry.resolve() in protected_paths:
+                        continue
+                except OSError:
+                    continue
                 try:
                     if max_age_seconds <= 0 or entry.stat().st_mtime <= cutoff:
                         shutil.rmtree(entry, ignore_errors=True)
@@ -156,13 +173,20 @@ class _SecretRedactingFilter(logging.Filter):
         return True
 
 
+class _RedactingFormatter(logging.Formatter):
+    """Ensure formatted exception tracebacks are also scrubbed before hitting app.log."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return _redact_log_text(super().format(record))
+
+
 def configure_logging() -> Path:
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     log_path = LOGS_DIR / "app.log"
     if not LOGGER.handlers:
         LOGGER.setLevel(logging.INFO)
         handler = RotatingFileHandler(log_path, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
-        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        handler.setFormatter(_RedactingFormatter("%(asctime)s %(levelname)s %(message)s"))
         handler.addFilter(_SecretRedactingFilter())
         LOGGER.addHandler(handler)
     return log_path
@@ -348,7 +372,12 @@ def _create_single_instance_mutex():
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
     kernel32.CreateMutexW.restype = wintypes.HANDLE
-    handle = kernel32.CreateMutexW(None, False, "Local\\WeChatAISummary-0E5F9A31")
+    if os.getenv("WECHAT_AI_SUMMARY_HOME"):
+        home_hash = hashlib.sha256(str(USER_DATA_DIR).lower().encode("utf-8")).hexdigest()[:12]
+        mutex_name = f"Local\\WeChatAISummary-{home_hash}"
+    else:
+        mutex_name = "Local\\WeChatAISummary-0E5F9A31"
+    handle = kernel32.CreateMutexW(None, False, mutex_name)
     already_exists = ctypes.get_last_error() == 183
     return handle, already_exists
 
@@ -442,6 +471,11 @@ def run() -> None:
             if tray is not None:
                 tray.stop()
             _clear_instance_record(port)
+            # Stop accepting/serving HTTP requests BEFORE cleaning up state/temp dirs.
+            try:
+                server.shutdown()
+            finally:
+                server.server_close()
             state.cleanup()
             try:
                 from core.ai_client import close_shared_https_pool
@@ -450,8 +484,6 @@ def run() -> None:
             except Exception:
                 pass
             cleanup_stale_temp_artifacts(max_age_seconds=0.0)
-            server.shutdown()
-            server.server_close()
             LOGGER.info("应用已安全退出")
     finally:
         _close_mutex(mutex_handle)

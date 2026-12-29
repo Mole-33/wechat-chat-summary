@@ -38,7 +38,7 @@ REDIRECT_HTTP_CODES = {301, 302, 303, 307, 308}
 MAX_RETRY_AFTER_SECONDS = 30.0
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 DEFAULT_CLIENT_MAX_INFLIGHT = 6
-_REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5", "deepseek-reasoner")
+_REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5", "deepseek-reasoner", "deepseek-r1")
 _TRANSIENT_STREAM_ERRORS = (
     http.client.RemoteDisconnected,
     http.client.IncompleteRead,
@@ -112,11 +112,12 @@ class _HTTPSConnectionPool:
                 except (OSError, ValueError, TypeError):
                     pass
                 try:
-                    conn.timeout = timeout
-                    conn.sock.settimeout(timeout)
+                    if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                        conn.timeout = timeout
+                        conn.sock.settimeout(timeout)
                     self.reused_count += 1
                     return conn
-                except OSError:
+                except (OSError, TypeError):
                     try:
                         conn.close()
                     except Exception:
@@ -438,8 +439,9 @@ def _extract_message_text(content) -> str:
 
 def _is_reasoning_model(model: str) -> bool:
     lowered = model.strip().lower()
+    tail = lowered.rsplit("/", 1)[-1]
     return any(
-        lowered == prefix or lowered.startswith(f"{prefix}-") or lowered.startswith(f"{prefix}:")
+        tail == prefix or tail.startswith(f"{prefix}-") or tail.startswith(f"{prefix}:")
         for prefix in _REASONING_MODEL_PREFIXES
     )
 
@@ -771,7 +773,7 @@ class CompatibleAIClient:
             # direct JSON output and lower latency rather than a visible chain of thought.
             body["thinking"] = {"type": "disabled"}
         request_body = dict(body)
-        for _fallback_step in range(4):
+        for _fallback_step in range(6):
             try:
                 payload = self._request(
                     "POST", url, request_body, timeout=timeout, max_attempts=max_attempts, cancel_event=cancel_event,
@@ -779,7 +781,7 @@ class CompatibleAIClient:
                 break
             except APIClientError as exc:
                 msg = str(exc).lower()
-                if "http 400" not in msg:
+                if "http 400" not in msg and "http 422" not in msg:
                     raise
                 stripped = False
                 if (
