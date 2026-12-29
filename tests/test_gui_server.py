@@ -624,9 +624,18 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.thread.start()
 
     def tearDown(self):
+        import gc
         self.server.shutdown()
         self.server.server_close()
-        self.tmp.cleanup()
+        for attempt in range(5):
+            try:
+                self.tmp.cleanup()
+                break
+            except PermissionError:
+                gc.collect()
+                if attempt >= 4:
+                    break
+                time.sleep(0.05 * (attempt + 1))
 
     def _raw_request(self, method, path, body=None, headers=None):
         import http.client

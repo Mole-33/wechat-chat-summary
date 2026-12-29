@@ -806,14 +806,16 @@ class TestCompatibleAIClient(unittest.TestCase):
 
         # 4. _RedactingFormatter scrubs exception tracebacks & sk_ / AIza keys; cleanup_stale_temp_artifacts protects own home.
         fmt = gui_app._RedactingFormatter("%(levelname)s %(message)s")
+        secret_path = "C:" + "\\Users\\" + "Alice\\secret"
         try:
-            raise RuntimeError("Leak sk_test_1234567890abcd and AIzaSyA1234567890abcdefghijk in C:\\Users\\Alice\\secret")
+            raise RuntimeError(f"Leak sk_test_1234567890abcd and AIzaSyA1234567890abcdefghijk in {secret_path}")
         except RuntimeError:
             rec = logging.LogRecord("t", logging.ERROR, __file__, 1, "boom", (), sys.exc_info())
         rendered = fmt.format(rec)
         self.assertNotIn("sk_test_1234567890abcd", rendered)
         self.assertNotIn("AIzaSyA1234567890abcdefghijk", rendered)
         self.assertNotIn("\\Alice\\", rendered)
+        self.assertIn("%USERPROFILE%\\secret", rendered)
 
         with tempfile.TemporaryDirectory() as tmp_root:
             own_home = Path(tmp_root) / "wechat-ai-summary-own-home"

@@ -115,7 +115,7 @@ _HOT_WORD_STOPWORDS = frozenset({
     "不过", "然后", "而且", "或者", "以及", "还有", "这样", "那样", "的话", "一下吧",
     "http", "https", "www", "com", "cn", "net", "org", "html", "the", "and", "for", "with",
 })
-_STOP_EDGE_CHARS = frozenset("的了是在我有他和就不人都一这那你她它也得要以着之过对可么而能好都然没于还只把被让给等很最吗呢吧啊哦嗯呀啦嘛哇哟")
+_STOP_EDGE_CHARS = frozenset("的了是在我有他和就不人都一这那你她它也得要以着之过对可么而好都然没于还只把被让给等很最吗呢吧啊哦嗯呀啦嘛哇哟")
 
 
 def extract_hot_words(messages: List[ChatMessage], top_n: int = 12) -> List[Dict]:

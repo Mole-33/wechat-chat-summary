@@ -3055,7 +3055,7 @@ def combine_group_summaries(
     ]
     profile = getattr(client, "profile", {}) or {}
     combine_merge_limit = _resolve_int_setting(
-        None, profile, "merge_token_limit", MERGE_TOKEN_LIMIT, low=1_500, high=200_000,
+        None, profile, "merge_token_limit", CHUNK_TOKEN_LIMIT, low=1_500, high=200_000,
     )
     current_level: List[Dict[str, Any]] = compacted_payload
     while len(current_level) > 1:

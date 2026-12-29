@@ -1755,7 +1755,7 @@ class RangeQueryTests(unittest.TestCase):
         n_pages = len(v2_enc48) // PAGE_SZ
         with tempfile.TemporaryDirectory() as tmp:
             dst = os.path.join(tmp, "d48.db")
-            wal = os.path.join(tmp, "d48.db-wal")
+            wal = os.path.join(tmp, "src48.db-wal")
             with open(dst, "wb") as f:
                 f.write(v1_plain)
             raw_wal = bytearray(wal_hdr)
