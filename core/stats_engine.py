@@ -33,11 +33,11 @@ _SYSTEM_REGEXES = (
 
 
 _URL_RE = re.compile(r"https?://\S+", re.I)
-_PLACEHOLDER_RE = re.compile(r"\[(?:图片|语音|视频|动画表情|表情|链接|文件|位置|红包|通话|系统消息|小程序|群公告|转发聊天记录)[^\]]*\]")
+_PLACEHOLDER_RE = re.compile(r"\[(?:图片|语音|视频|视频号|动画表情|表情|链接|文件|位置|红包|音视频通话|通话|系统消息|小程序|群公告|转发聊天记录|聊天记录|笔记)[^\]]*\]")
 _QUOTE_BLOCK_RE = re.compile(r"\[引用\s+(?:[^\[\]]|\[[^\[\]]*\])*\]")
-_MENTION_RE = re.compile(r"@[^\s\u2005]{1,32}")
+_MENTION_RE = re.compile(r"(?<![A-Za-z0-9._%+\-])@[^\s\u2005]{1,32}")
 _QUOTE_TARGET_RE = re.compile(r"\[引用\s+([^:\]]{1,40})(?::|\])")
-_AT_TARGET_RE = re.compile(r"@([^\s\u2005@，,。!！?？:：;；]{1,24})")
+_AT_TARGET_RE = re.compile(r"(?<![A-Za-z0-9._%+\-])@([^\s\u2005@，,。!！?？:：;；]{1,24})")
 _EN_WORD_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_.\-]{1,23}\b")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 
@@ -75,15 +75,18 @@ def extract_interactions(messages: List[ChatMessage], top_n: int = 8) -> List[Di
                         reply_counts[(sender, target)] += 1
         if "@" in text:
             at_source = _QUOTE_BLOCK_RE.sub(" ", text) if "[引用 " in text else text
+            if "http" in at_source or "HTTP" in at_source:
+                at_source = _URL_RE.sub(" ", at_source)
             for at_match in _AT_TARGET_RE.finditer(at_source):
                 raw_target = at_match.group(1).strip()
                 if not raw_target or raw_target == sender or raw_target in {"所有人", "全体成员"}:
                     continue
                 target = raw_target
                 if target not in known_nicks:
-                    # O(1) first-char bucket lookup (pre-sorted longest-first) instead of O(K) full scan.
+                    # Check slice after '@' so space-containing WeChat nicknames (@Alex Chen\u2005) match cleanly.
+                    after_at = at_source[at_match.start() + 1 : at_match.start() + 33]
                     for cand in nicks_by_first.get(raw_target[0], ()):
-                        if raw_target.startswith(cand):
+                        if after_at.startswith(cand) or raw_target.startswith(cand):
                             target = cand
                             break
                 if target != sender and target not in seen_targets:
@@ -114,6 +117,7 @@ _HOT_WORD_STOPWORDS = frozenset({
     "那里", "这里", "时候", "问题", "东西", "事情", "地方", "直接", "自己", "别人", "其实",
     "不过", "然后", "而且", "或者", "以及", "还有", "这样", "那样", "的话", "一下吧",
     "http", "https", "www", "com", "cn", "net", "org", "html", "the", "and", "for", "with",
+    "kb", "mb", "gb",
 })
 _STOP_EDGE_CHARS = frozenset("的了是在我有他和就不人都一这那你她它也得要以着之过对可么而好都然没于还只把被让给等很最吗呢吧啊哦嗯呀啦嘛哇哟")
 
@@ -149,10 +153,21 @@ def extract_hot_words(messages: List[ChatMessage], top_n: int = 12) -> List[Dict
         for run in _CJK_RUN_RE.findall(cleaned):
             run_len = len(run)
             if 2 <= run_len <= 4:
-                if run not in _HOT_WORD_STOPWORDS and run[0] not in _STOP_EDGE_CHARS and run[-1] not in _STOP_EDGE_CHARS:
-                    if run not in seen_in_msg:
-                        seen_in_msg.add(run)
-                        ngram_counts[run] += 1
+                trimmed = run
+                while len(trimmed) > 2 and trimmed[0] in _STOP_EDGE_CHARS:
+                    trimmed = trimmed[1:]
+                while len(trimmed) > 2 and trimmed[-1] in _STOP_EDGE_CHARS:
+                    trimmed = trimmed[:-1]
+                if (
+                    len(trimmed) >= 2
+                    and trimmed not in _HOT_WORD_STOPWORDS
+                    and trimmed[0] not in _STOP_EDGE_CHARS
+                    and trimmed[-1] not in _STOP_EDGE_CHARS
+                    and not (trimmed[0] == trimmed[1] and (len(trimmed) == 2 or trimmed[1] == trimmed[2]))
+                ):
+                    if trimmed not in seen_in_msg:
+                        seen_in_msg.add(trimmed)
+                        ngram_counts[trimmed] += 1
                 continue
             limit_len = min(run_len, 40)
             for n in (2, 3):
@@ -169,13 +184,16 @@ def extract_hot_words(messages: List[ChatMessage], top_n: int = 12) -> List[Dict
                         ngram_counts[gram] += 1
 
     merged: Dict[str, int] = {}
-    canonical_en: Dict[str, Tuple[str, int]] = {}
+    canonical_en: Dict[str, Tuple[str, int, int]] = {}
     for word, cnt in en_counts.items():
         low = word.lower()
-        prev_word, prev_cnt = canonical_en.get(low, (word, 0))
-        canonical_en[low] = (prev_word if prev_cnt >= cnt else word, prev_cnt + cnt)
-    for word, cnt in canonical_en.values():
-        merged[word] = cnt
+        prev_word, prev_best, prev_total = canonical_en.get(low, (word, 0, 0))
+        if cnt > prev_best:
+            canonical_en[low] = (word, cnt, prev_total + cnt)
+        else:
+            canonical_en[low] = (prev_word, prev_best, prev_total + cnt)
+    for word, _best, total_cnt in canonical_en.values():
+        merged[word] = total_cnt
 
     cjk_items = [(w, c) for w, c in ngram_counts.items() if c >= 2]
     # O(|trigrams|) super-term index replaces O(|bigrams| * |trigrams|) quadratic subsumption (~1000x faster on 50K msgs).
@@ -198,7 +216,7 @@ def extract_hot_words(messages: List[ChatMessage], top_n: int = 12) -> List[Dict
     )
     if not ranked and len(messages) >= 2:
         ranked = sorted(
-            ((w, c) for w, c in list(canonical_en.values()) + list(ngram_counts.items())),
+            ((w, c) for w, c in [(w, t) for w, _b, t in canonical_en.values()] + list(ngram_counts.items())),
             key=lambda item: (-item[1], -len(item[0]), item[0]),
         )
     return [{"word": w, "count": int(c)} for w, c in ranked[: max(1, int(top_n or 12))]]
@@ -214,7 +232,7 @@ class StatsEngine:
         """识别是否为群系统提示而非群员实际发言"""
         if not self.filter_system_messages:
             return False
-        if msg_type == "system" or (msg_type != "text" and str(msg_type or "").lower() == "system"):
+        if msg_type in ("system", "系统消息") or (msg_type != "text" and str(msg_type or "").lower() == "system"):
             return True
         if not content:
             return False

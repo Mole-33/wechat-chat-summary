@@ -2405,6 +2405,44 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertGreaterEqual(len(bd_chunks), 2)
         self.assertNotIn("[重复前文", bd_chunks[-1])
 
+    def test_v115_wave29_hotwords_particle_trim_interactions_email_and_storage_prefix_seek(self):
+        from core.models import ChatMessage
+        from core.stats_engine import StatsEngine, extract_hot_words, extract_interactions
+        from core.storage import StorageManager
+
+        # 1. 3-4 char Chinese runs with leading/trailing particles ("发版了", "的接口") extract core words & skip KB/MB.
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, i, 0), "研发群", "张三", "发版了 的接口 [文件] 报告.pdf (12 MB) API", sender_id="u1")
+            for i in range(4)
+        ] + [
+            ChatMessage(datetime(2026, 9, 17, 10, 5), "研发群", "李四", "api", sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 10, 6), "研发群", "王五", "Api", sender_id="u3"),
+        ]
+        hw = {item["word"] for item in extract_hot_words(msgs, top_n=12)}
+        self.assertIn("发版", hw)
+        self.assertIn("接口", hw)
+        self.assertIn("API", hw)
+        self.assertNotIn("MB", hw)
+
+        # 2. extract_interactions ignores emails and matches multi-word nicknames (@Alex Chen\u2005).
+        inter = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "Alex Chen", "大家好", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 1), "研发群", "张三", "发邮件给 alice@company.com 并 @Alex Chen\u2005请核对", sender_id="u2"),
+        ]
+        pairs = {(p["from"], p["to"]) for p in extract_interactions(inter)}
+        self.assertIn(("张三", "Alex Chen"), pairs)
+        self.assertNotIn(("张三", "company.com"), pairs)
+
+        # 3. StatsEngine.is_system_message recognizes msg_type="系统消息" & StorageManager.get_meta_by_prefixes is exact-case.
+        self.assertTrue(StatsEngine().is_system_message("任意内容", "系统消息"))
+        with tempfile.TemporaryDirectory() as tmp:
+            sm = StorageManager(db_path=Path(tmp) / "stats.db")
+            sm.set_meta("last_summary:g1", "2026-09-17")
+            sm.set_meta("LAST_SUMMARY:g2", "2026-09-17")
+            got = sm.get_meta_by_prefixes(("last_summary:",))
+            self.assertIn("last_summary:g1", got)
+            self.assertNotIn("LAST_SUMMARY:g2", got)
+
 
 if __name__ == "__main__":
     unittest.main()

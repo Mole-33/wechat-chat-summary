@@ -25,6 +25,7 @@ import glob
 import hashlib
 import hmac as hmac_mod
 import html
+import io
 import json
 import mmap
 import os
@@ -72,10 +73,12 @@ _XML_TAG_RES: Dict[str, re.Pattern] = {
     tag: re.compile(rf"<{tag}(?:\s[^>]*)?>(.*?)</{tag}>", re.S | re.I)
     for tag in (
         "type", "title", "des", "url", "displayname",
-        "content", "totallen", "sourcedisplayname",
+        "content", "totallen", "sourcedisplayname", "nickname", "desc",
     )
 }
-_SUPPORTED_APPMSG_TYPES = frozenset({1, 4, 5, 6, 19, 24, 33, 36, 51, 57, 87})
+_FINDER_FEED_RE = re.compile(r"<finderFeed\b[^>]*>(.*?)</finderFeed>", re.S | re.I)
+_FINDER_LIVE_RE = re.compile(r"<finderLive\b[^>]*>(.*?)</finderLive>", re.S | re.I)
+_SUPPORTED_APPMSG_TYPES = frozenset({1, 4, 5, 6, 19, 24, 33, 36, 51, 53, 57, 63, 74, 87})
 _TEXT_RICH_MSG_TYPES = frozenset({"文本", "引用回复", "链接", "文件", "聊天记录", "小程序", "群公告", "笔记"})
 
 
@@ -155,12 +158,38 @@ def _parse_appmsg_xml(raw_xml: str) -> Tuple[str, str]:
             return "引用回复", f"{title} [引用 {ref_sender}]"
         return "引用回复", title
 
-    # 6: 群文件分享
-    if app_type == 6 and title:
+    # 6, 74: 群文件分享 / 文件上传中
+    if app_type in (6, 74) and title:
         size_label = _format_file_size(_xml_tag_text(appmsg, "totallen"))
         return "文件", f"[文件] {title}" + (f" ({size_label})" if size_label else "")
 
-    # 4, 5, 51: 网页链接 / 公众号文章 / 视频号链接
+    # 51: 视频号动态 (<finderFeed>)
+    if app_type == 51:
+        fm = _FINDER_FEED_RE.search(appmsg)
+        if fm:
+            fblock = fm.group(1)
+            fnick = " ".join(_xml_tag_text(fblock, "nickname").split())
+            fdesc = " ".join(_xml_tag_text(fblock, "desc").split())[:100]
+            if fnick or fdesc:
+                head = f"视频号·{fnick}" if fnick else "视频号"
+                return "链接", f"[{head}] {fdesc}" if fdesc else f"[{head}]"
+
+    # 63: 视频号直播 (<finderLive>)
+    if app_type == 63:
+        lm = _FINDER_LIVE_RE.search(appmsg)
+        lblock = lm.group(1) if lm else appmsg
+        lnick = " ".join(_xml_tag_text(lblock, "nickname").split())
+        ldesc = " ".join((_xml_tag_text(lblock, "desc") or title).split())[:100]
+        if lnick or ldesc:
+            head = f"视频号直播·{lnick}" if lnick else "视频号直播"
+            return "链接", f"[{head}] {ldesc}" if ldesc else f"[{head}]"
+        return "", ""
+
+    # 53: 群接龙
+    if app_type == 53 and title:
+        return "文本", title
+
+    # 4, 5, 51: 网页链接 / 公众号文章 / 视频号回退链接
     if app_type in (4, 5, 51):
         clean_title = " ".join(title.split())
         clean_url = _xml_tag_text(appmsg, "url").strip()[:300]
@@ -234,6 +263,7 @@ MSG_TYPE_NAMES = {
     49: "文件/链接/卡片",
     50: "音视频通话",          # <voipmsg> 气泡（如「已拒绝」）
     10000: "系统消息",
+    10002: "系统消息",         # 撤回/拍一拍等 sysmsg
     11000: "动画表情",         # 4.x 新版表情码（以复合码低 32 位出现，正文常为空）
     8594229559345: "红包",     # 红包卡片（0x7D100000031，get_moments 等场景会用）
 }
@@ -742,11 +772,11 @@ def _decrypt_page(
     dec = Cipher(aes_alg, modes.CBC(iv)).decryptor()
     if pgno == 1:
         # 48 字节 key（key+salt）= cipher_plaintext_header_size 明文头模式：
-        # 页 1 前 16 字节是明文头（非加密 salt），加密数据从 offset 16 开始；
-        # 解密后拼接明文头 + 明文数据 + reserve。
+        # 仅当页 1 前 16 字节不是加密 salt（即保留了明文头）时才原样保留；
+        # 若前 16 字节等于 salt（标准 SQLCipher 库），须还原 SQLite magic 头。
         enc = page[16: PAGE_SZ - RESERVE_SZ]
         plain = dec.update(enc) + dec.finalize()
-        prefix = page[:16] if len(enc_key) == 48 else _SQLITE_MAGIC
+        prefix = page[:16] if (len(enc_key) == 48 and page[:16] != enc_key[32:48]) else _SQLITE_MAGIC
         return prefix + plain + _ZERO_RESERVE
     enc = page[: PAGE_SZ - RESERVE_SZ]
     plain = dec.update(enc) + dec.finalize()
@@ -851,7 +881,13 @@ def _zstd_decompress(zstd, content: bytes) -> Optional[str]:
                 dctx = zstd.ZstdDecompressor()
                 _ZSTD_TLS.mod = zstd
                 _ZSTD_TLS.dctx = dctx
-            decompressed = dctx.decompress(content, max_output_size=262_144)
+            try:
+                decompressed = dctx.decompress(content, max_output_size=262_144)
+            except Exception:
+                # Frames whose full uncompressed payload exceeds 256 KiB (e.g. large type=19
+                # merged forwards) still carry <appmsg><title>/<des> in the leading 256 KiB.
+                with dctx.stream_reader(io.BytesIO(content)) as reader:
+                    decompressed = reader.read(262_144)
         elif hasattr(zstd, "decompress"):
             decompressed = zstd.decompress(content)
             if decompressed and len(decompressed) > 262_144:
@@ -1637,14 +1673,13 @@ class WeChatDB:
                             if s + 64 > len(run):
                                 continue
                             cand = bytes.fromhex(run[s:s + 64])
-                            if cand in tested or not self._probable_key(cand):
+                            explicit = bytes.fromhex(run[s + 64: s + 96]) if s + 96 <= len(run) else None
+                            dedup_key = (cand, explicit)
+                            if dedup_key in tested or not self._probable_key(cand):
                                 continue
-                            tested.add(cand)
+                            tested.add(dedup_key)
                             # 96hex 形式：后 32 hex 是显式 salt（Raw Key with
                             # Explicit Salt）。先按文件头 salt O(1) 精准命中，再兜底全量验证。
-                            explicit = None
-                            if s + 96 <= len(run):
-                                explicit = bytes.fromhex(run[s + 64: s + 96])
                             matched_rel = False
                             if explicit is not None:
                                 explicit_mac_key = _pbkdf2(
@@ -2105,70 +2140,115 @@ class WeChatDB:
                 wal_hdr = wal.read(self.WAL_HEADER_SZ)
                 if len(wal_hdr) < self.WAL_HEADER_SZ:
                     return from_frame
+                wal_magic = wal_hdr[:4]
+                if wal_magic not in (b"\x37\x7f\x06\x82", b"\x37\x7f\x06\x83"):
+                    return from_frame
+                wal_page_sz = struct.unpack(">I", wal_hdr[8:12])[0]
+                if wal_page_sz != PAGE_SZ:
+                    return from_frame
+                big_endian_cksum = wal_magic == b"\x37\x7f\x06\x83"
+
+                def _wal_cksum(buf, s0: int, s1: int) -> Tuple[int, int]:
+                    fmt = ">II" if big_endian_cksum else "<II"
+                    for off in range(0, len(buf), 8):
+                        x0, x1 = struct.unpack_from(fmt, buf, off)
+                        s0 = (s0 + x0 + s1) & 0xFFFFFFFF
+                        s1 = (s1 + x1 + s0) & 0xFFFFFFFF
+                    return s0, s1
+
+                hdr_s0, hdr_s1 = _wal_cksum(wal_hdr[:24], 0, 0)
+                stored_hdr_s0, stored_hdr_s1 = struct.unpack(">II", wal_hdr[24:32])
+                verify_wal_cksum = (hdr_s0 == stored_hdr_s0 and hdr_s1 == stored_hdr_s1)
+                ck_s0, ck_s1 = hdr_s0, hdr_s1
+
                 wal_salt = wal_hdr[16:24]
                 wal_size = os.path.getsize(wal_path)
                 n = (wal_size - self.WAL_HEADER_SZ) // self.WAL_FRAME_SZ
                 frame_sz = self.WAL_FRAME_SZ
+                if verify_wal_cksum and from_frame > 0 and from_frame <= n:
+                    wal.seek(self.WAL_HEADER_SZ + (from_frame - 1) * frame_sz + 16)
+                    prev_ck = wal.read(8)
+                    if len(prev_ck) == 8:
+                        ck_s0, ck_s1 = struct.unpack(">II", prev_ck)
+                    else:
+                        verify_wal_cksum = False
                 if from_frame < n:
                     wal.seek(self.WAL_HEADER_SZ + from_frame * frame_sz)
-                    tail_buf = wal.read((n - from_frame) * frame_sz)
-                else:
-                    tail_buf = b""
-                tail_mv = memoryview(tail_buf)
-                available = len(tail_buf) // frame_sz
-                for idx in range(available):
-                    i = from_frame + idx
-                    base = idx * frame_sz
-                    hdr = tail_mv[base:base + 24]
-                    if hdr[8:16] != wal_salt:
+                batch_frames = 256  # ~1 MiB per batch: avoids multi-hundred-MB RAM spikes on large WALs
+                cur_frame = from_frame
+                stop_scan = False
+                while cur_frame < n and not stop_scan:
+                    want = min(batch_frames, n - cur_frame)
+                    chunk_buf = wal.read(want * frame_sz)
+                    if not chunk_buf:
                         break
-                    pgno, commit_pages = struct.unpack(">II", hdr[:8])
-                    if pgno == 0:
-                        break
-                    page = bytes(tail_mv[base + 24:base + frame_sz])
-                    pt = _decrypt_page(key, page, pgno, aes_alg=aes_alg)
-                    valid = True
-                    if pgno == 1:
-                        # 明文头模式（48B key）页 1 前 16 字节保留明文头，
-                        # SQLite 规范 [16:18]=页大小(0x1000=4096)、[18:20]=写/读版本(1或2)。
-                        if len(key) == 48:
-                            if (
-                                len(pt) < PAGE_SZ
-                                or pt[16:18] != b"\x10\x00"
-                                or pt[18] not in (1, 2)
-                                or pt[19] not in (1, 2)
-                            ):
-                                valid = False
-                        elif pt[:16] != _SQLITE_MAGIC:
-                            valid = False
-                    elif pt[0] not in (0, 1, 2, 3, 4, 5, 10, 13):
-                        # Allow standard SQLite B-tree pages (2,5,10,13), overflow/freelist (0),
-                        # and auto_vacuum pointer-map pages (1,3,4).
-                        valid = False
-                    if not valid:
-                        tx_corrupt = True
-                    elif not tx_corrupt:
-                        pending_tx[pgno] = pt
-                    if commit_pages > 0:
-                        if tx_corrupt:
-                            # Abort corrupted transaction atomically instead of partial-writing pages.
-                            pending_tx.clear()
-                            tx_corrupt = False
+                    chunk_mv = memoryview(chunk_buf)
+                    available = len(chunk_buf) // frame_sz
+                    for idx in range(available):
+                        i = cur_frame + idx
+                        base = idx * frame_sz
+                        hdr = chunk_mv[base:base + 24]
+                        if hdr[8:16] != wal_salt:
+                            stop_scan = True
                             break
-                        prev_pgno = -2
-                        for tx_pgno in sorted(pending_tx):
-                            tx_pt = pending_tx[tx_pgno]
-                            if tx_pgno != prev_pgno + 1:
-                                out.seek((tx_pgno - 1) * PAGE_SZ)
-                            out.write(tx_pt)
-                            prev_pgno = tx_pgno
-                            if touched_pages is not None:
-                                touched_pages.add(tx_pgno)
-                            if tx_pgno > max_pgno:
-                                max_pgno = tx_pgno
-                        pending_tx.clear()
-                        commit_db_pages = max(commit_db_pages, commit_pages)
-                        last = i + 1
+                        pgno, commit_pages = struct.unpack(">II", hdr[:8])
+                        if pgno == 0:
+                            stop_scan = True
+                            break
+                        page_mv = chunk_mv[base + 24:base + frame_sz]
+                        if verify_wal_cksum:
+                            ck_s0, ck_s1 = _wal_cksum(hdr[:8], ck_s0, ck_s1)
+                            ck_s0, ck_s1 = _wal_cksum(page_mv, ck_s0, ck_s1)
+                            exp_s0, exp_s1 = struct.unpack(">II", hdr[16:24])
+                            if ck_s0 != exp_s0 or ck_s1 != exp_s1:
+                                stop_scan = True
+                                break
+                        page = bytes(page_mv)
+                        pt = _decrypt_page(key, page, pgno, aes_alg=aes_alg)
+                        valid = True
+                        if pgno == 1:
+                            # 明文头模式（48B key）页 1 前 16 字节保留明文头，
+                            # SQLite 规范 [16:18]=页大小(0x1000=4096)、[18:20]=写/读版本(1或2)。
+                            if len(key) == 48:
+                                if (
+                                    len(pt) < PAGE_SZ
+                                    or pt[16:18] != b"\x10\x00"
+                                    or pt[18] not in (1, 2)
+                                    or pt[19] not in (1, 2)
+                                ):
+                                    valid = False
+                            elif pt[:16] != _SQLITE_MAGIC:
+                                valid = False
+                        elif not verify_wal_cksum and pt[0] not in (0, 1, 2, 3, 4, 5, 10, 13):
+                            # Allow standard SQLite B-tree pages (2,5,10,13), overflow/freelist (0),
+                            # and auto_vacuum pointer-map pages (1,3,4).
+                            valid = False
+                        if not valid:
+                            tx_corrupt = True
+                        elif not tx_corrupt:
+                            pending_tx[pgno] = pt
+                        if commit_pages > 0:
+                            if tx_corrupt:
+                                # Abort corrupted transaction atomically instead of partial-writing pages.
+                                pending_tx.clear()
+                                tx_corrupt = False
+                                stop_scan = True
+                                break
+                            prev_pgno = -2
+                            for tx_pgno in sorted(pending_tx):
+                                tx_pt = pending_tx[tx_pgno]
+                                if tx_pgno != prev_pgno + 1:
+                                    out.seek((tx_pgno - 1) * PAGE_SZ)
+                                out.write(tx_pt)
+                                prev_pgno = tx_pgno
+                                if touched_pages is not None:
+                                    touched_pages.add(tx_pgno)
+                                if tx_pgno > max_pgno:
+                                    max_pgno = tx_pgno
+                            pending_tx.clear()
+                            commit_db_pages = max(commit_db_pages, commit_pages)
+                            last = i + 1
+                    cur_frame += available
             if max_pgno > 0 or commit_db_pages > 0:
                 out.flush()
                 db_pages = (os.path.getsize(dst) + 4095) // PAGE_SZ
@@ -2226,7 +2306,8 @@ class WeChatDB:
                     iv = bytes(mv[offset + enc_end:offset + enc_end + 16])
                     dec = Cipher(aes_alg, modes.CBC(iv)).decryptor()
                     if pgno == 1:
-                        out_mv[offset:offset + 16] = mv[offset:offset + 16] if is_48b else _SQLITE_MAGIC
+                        use_plain_hdr = is_48b and bytes(mv[offset:offset + 16]) != key[32:48]
+                        out_mv[offset:offset + 16] = mv[offset:offset + 16] if use_plain_hdr else _SQLITE_MAGIC
                         # 4000B ciphertext -> 4016B slice gives >= len+15 bytes required by update_into
                         dec.update_into(mv[offset + 16:offset + enc_end], out_mv[offset + 16:offset + enc_end + 16])
                     else:
@@ -2371,6 +2452,8 @@ class WeChatDB:
                                 fout.seek((cur_pgno - 1) * PAGE_SZ)
                             fout.write(plain)
                             last_written_pgno = cur_pgno
+                            if tag_off + 16 > len(tags):
+                                tags.extend(b"\x00" * (tag_off + 16 - len(tags)))
                             tags[tag_off:tag_off + 16] = tag_mv
                             updated += 1
                     else:
@@ -2388,6 +2471,8 @@ class WeChatDB:
                                 fout.seek((cur_pgno - 1) * PAGE_SZ)
                             fout.write(plain)
                             last_written_pgno = cur_pgno
+                            if tag_off + 16 > len(tags):
+                                tags.extend(b"\x00" * (tag_off + 16 - len(tags)))
                             tags[tag_off:tag_off + 16] = tag_bytes
                             updated += 1
                 pgno += page_count
@@ -2445,9 +2530,12 @@ class WeChatDB:
             if current == self._db_files:
                 return
             self._db_files = current
+            req_fn = getattr(self, "_required_key_rels", None)
+            allowed_rels = set(req_fn()) if callable(req_fn) else None
             new_rels = [
                 rel for rel, path, _ in current
-                if rel not in self._keys or not self._key_works(rel)
+                if (allowed_rels is None or rel in allowed_rels)
+                and (rel not in self._keys or not self._key_works(rel))
             ]
             if new_rels:
                 try:
@@ -2491,6 +2579,9 @@ class WeChatDB:
         下一次 _open 会对每份库全量解密重建。media 图片等副产物不受影响。
         """
         self._sender_id_cache = None
+        group_cache = getattr(self, "_group_sender_id_cache", None)
+        if isinstance(group_cache, dict):
+            group_cache.clear()
         try:
             names = os.listdir(self.workdir)
         except OSError:
@@ -2725,10 +2816,14 @@ class WeChatDB:
         params = [max(0, start_ts * 1000 - 300_000), end_ts * 1000 + 300_999, start_ts, end_ts]
         if text_only:
             # 微信 4.x 还会把真实类型编码在复合整数的低 32 位/低字节中；
-            # 同时包含 1（纯文本）与 49（引用回复 / 链接 / 群文件 / 合并转发 / 群公告）。
+            # 同时包含 1（纯文本）与 49（引用回复 / 链接 / 群文件 / 合并转发 / 群公告 / 视频号 / 群接龙），
+            # 对复合 49 消息在 SQL 层按高 32 位子类型预筛，跳过红包/转账等无效 XML 卡片。
             where += (
-                " AND (local_type IN (1, 49) OR (local_type > 65535 AND "
-                "((local_type & 4294967295) IN (1, 49) OR (local_type & 255) IN (1, 49))))"
+                " AND (local_type IN (1, 49) OR (local_type > 65535 AND ("
+                "(local_type & 4294967295) = 1 OR (local_type & 255) = 1 OR ("
+                "((local_type & 4294967295) = 49 OR (local_type & 255) = 49) AND ("
+                "local_type <= 4294967295 OR (local_type >> 32) IN (0,1,4,5,6,19,24,33,36,51,53,57,63,74,87)"
+                ")))))"
             )
         def range_rows(tables):
             rows = []
@@ -3002,21 +3097,31 @@ class WeChatDB:
         sender_username = ""
         if is_group is None:
             is_group = str(user or "").endswith("@chatroom")
-        # Current WeChat 4.x databases use 3 for outgoing group messages;
-        # older supported layouts used 2. Incoming group messages carry an
-        # authoritative ``username:\n`` prefix in their body.
-        is_self = is_group and sender_id in (2, "2", 3, "3")
+        # Check embedded ``username:\n`` prefix FIRST on group rows: on multi-shard accounts,
+        # real_sender_id 2/3 can belong to another member in shard N, so an explicit non-self
+        # prefix is always authoritative over numeric real_sender_id heuristics.
         if is_group:
-            if not is_self:
-                sender_username, content = self._split_group_sender_prefix(content)
-        elif sender_id and sender_id not in (2, "2"):
-            try:
-                sender_int = int(sender_id)
-            except (TypeError, ValueError):
-                sender_int = None
-            if sender_int is not None:
-                sender_index = self._sender_id_index()
-                sender_username = sender_index.get(sender_int, "")
+            prefix_user, stripped_body = self._split_group_sender_prefix(content)
+            self_wxid = str(getattr(self, "wxid", "") or "").strip()
+            if prefix_user:
+                content = stripped_body
+                if self_wxid and prefix_user == self_wxid:
+                    is_self = True
+                else:
+                    sender_username = prefix_user
+                    is_self = False
+            else:
+                is_self = sender_id in (2, "2", 3, "3")
+        else:
+            is_self = False
+            if sender_id and sender_id not in (2, "2"):
+                try:
+                    sender_int = int(sender_id)
+                except (TypeError, ValueError):
+                    sender_int = None
+                if sender_int is not None:
+                    sender_index = self._sender_id_index()
+                    sender_username = sender_index.get(sender_int, "")
         if mtype == "文件/链接/卡片" and isinstance(content, str):
             if "<appmsg" in content or "<appmsg" in content[:4096].lower():
                 parsed_type, parsed_text = _parse_appmsg_xml(content)
@@ -3074,13 +3179,37 @@ class WeChatDB:
                 continue
             conn = self._open(rel)
             try:
-                rows = conn.execute(
-                    "SELECT username, unread_count, summary, last_timestamp, "
-                    "last_msg_sender, last_sender_display_name "
-                    "FROM SessionTable WHERE is_hidden=0 "
-                    "ORDER BY sort_timestamp DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
+                session_table = self._table_name(conn, "SessionTable", "session_table", "session")
+                if not session_table:
+                    rows = []
+                else:
+                    cols = self._table_columns(conn, session_table)
+                    u_col = self._pick_column(cols, "username", "user_name")
+                    if not u_col:
+                        rows = []
+                    else:
+                        unread_col = self._pick_column(cols, "unread_count", "unreadcount")
+                        summary_col = self._pick_column(cols, "summary", "digest")
+                        ts_col = self._pick_column(cols, "last_timestamp", "sort_timestamp", "last_time")
+                        sort_col = self._pick_column(cols, "sort_timestamp", "last_timestamp")
+                        sender_col = self._pick_column(cols, "last_msg_sender", "lastmsgsender")
+                        disp_col = self._pick_column(cols, "last_sender_display_name", "lastsenderdisplayname")
+                        hidden_col = self._pick_column(cols, "is_hidden", "ishidden")
+                        tbl_q = self._quote_identifier(session_table)
+                        sel = ", ".join([
+                            f"{self._quote_identifier(u_col)} AS username",
+                            f"{self._quote_identifier(unread_col)} AS unread_count" if unread_col else "0 AS unread_count",
+                            f"{self._quote_identifier(summary_col)} AS summary" if summary_col else "'' AS summary",
+                            f"{self._quote_identifier(ts_col)} AS last_timestamp" if ts_col else "0 AS last_timestamp",
+                            f"{self._quote_identifier(sender_col)} AS last_msg_sender" if sender_col else "'' AS last_msg_sender",
+                            f"{self._quote_identifier(disp_col)} AS last_sender_display_name" if disp_col else "'' AS last_sender_display_name",
+                        ])
+                        where_sql = f" WHERE {self._quote_identifier(hidden_col)}=0" if hidden_col else ""
+                        order_sql = f" ORDER BY {self._quote_identifier(sort_col)} DESC" if sort_col else ""
+                        rows = conn.execute(
+                            f"SELECT {sel} FROM {tbl_q}{where_sql}{order_sql} LIMIT ?",
+                            (limit,),
+                        ).fetchall()
             finally:
                 conn.close()
             for r in rows:

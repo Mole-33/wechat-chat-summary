@@ -1797,6 +1797,77 @@ class RangeQueryTests(unittest.TestCase):
         finally:
             shutil.rmtree(edb.workdir, ignore_errors=True)
 
+    def test_v115_wave29_prefix_first_sender_finder_appmsg_wal_cksum_and_zstd_stream(self):
+        import struct
+        from vendor.wechat4_db import _parse_appmsg_xml, _zstd_decompress
+
+        # 1. Embedded username:\n prefix overrides real_sender_id in (2, 3) so shard-local IDs never misattribute to self.
+        db_stub = WeChatDB.__new__(WeChatDB)
+        db_stub.wxid = "wxid_me"
+        row_other = {
+            "local_id": 10, "server_id": 10, "local_type": 1, "real_sender_id": 3,
+            "create_time": 1700000000, "message_content": "wxid_bob:\n你好大家",
+            "compress_content": None, "sort_seq": 1700000000000,
+        }
+        parsed_other = db_stub._msg_row_to_dict(row_other, user="g1@chatroom")
+        self.assertFalse(parsed_other["is_self"])
+        self.assertEqual(parsed_other["sender_username"], "wxid_bob")
+        self.assertEqual(parsed_other["content"], "你好大家")
+
+        # 2. AppMsg type=51 <finderFeed>, type=63 <finderLive>, type=53 群接龙, type=74 文件上传.
+        finder_xml = "<msg><appmsg><type>51</type><finderFeed><nickname>极客频道</nickname><desc>深入解析 SQLite WAL</desc></finderFeed></appmsg></msg>"
+        ft, fc = _parse_appmsg_xml(finder_xml)
+        self.assertEqual(ft, "链接")
+        self.assertIn("视频号·极客频道", fc)
+        self.assertIn("SQLite WAL", fc)
+
+        jielong_xml = "<msg><appmsg><type>53</type><title>#接龙\n周五聚餐报名\n1. 张三</title></appmsg></msg>"
+        jt, jc = _parse_appmsg_xml(jielong_xml)
+        self.assertEqual(jt, "文本")
+        self.assertIn("#接龙", jc)
+
+        # 3. _zstd_decompress recovers leading 256 KiB via stream_reader when uncompressed > 256 KiB.
+        import zstandard as zstd_mod
+        big_xml = "<msg><appmsg><type>19</type><title>合并转发记录</title><des>" + ("内容" * 100_000) + "</des></appmsg></msg>"
+        compressed_big = zstd_mod.ZstdCompressor().compress(big_xml.encode("utf-8"))
+        recovered = _zstd_decompress(zstd_mod, compressed_big)
+        self.assertIsNotNone(recovered)
+        self.assertIn("合并转发记录", recovered)
+
+        # 4. _merge_wal enforces SQLite WAL cumulative checksum when header checksum is valid.
+        key = bytes(range(10, 42))
+        salt = bytes(range(50, 66))
+        setup = "CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT);"
+        v1_plain = self._make_reserved_sqlite_bytes(setup, [("INSERT INTO items VALUES(?,?)", (1, "v1"))])
+        v2_plain = self._make_reserved_sqlite_bytes(setup, [("INSERT INTO items VALUES(?,?)", (1, "v1")), ("INSERT INTO items VALUES(?,?)", (2, "v2"))])
+        v2_enc = self._encrypt_sqlcipher_db(v2_plain, key, salt)
+
+        def _cksum_le(buf, s0, s1):
+            for off in range(0, len(buf), 8):
+                x0, x1 = struct.unpack_from("<II", buf, off)
+                s0 = (s0 + x0 + s1) & 0xFFFFFFFF
+                s1 = (s1 + x1 + s0) & 0xFFFFFFFF
+            return s0, s1
+
+        wal_salt = b"\x11\x22\x33\x44\x55\x66\x77\x88"
+        hdr24 = b"\x37\x7f\x06\x82" + struct.pack(">III", 3007000, PAGE_SZ, 1) + wal_salt
+        hs0, hs1 = _cksum_le(hdr24, 0, 0)
+        wal_hdr = hdr24 + struct.pack(">II", hs0, hs1)
+        n_pages = len(v2_enc) // PAGE_SZ
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = os.path.join(tmp, "ck.db")
+            wal = os.path.join(tmp, "src_ck.db-wal")
+            with open(dst, "wb") as f:
+                f.write(v1_plain)
+            # Corrupt checksum on frame 1 -> must reject frame and apply 0 frames!
+            raw_wal = bytearray(wal_hdr)
+            bad_frame = struct.pack(">II", 1, n_pages) + wal_salt + struct.pack(">II", 0xDEADBEEF, 0xCAFEBABE) + v2_enc[:PAGE_SZ]
+            raw_wal.extend(bad_frame)
+            with open(wal, "wb") as f:
+                f.write(raw_wal)
+            applied_bad = db_stub._merge_wal(dst, wal, key, 0)
+            self.assertEqual(applied_bad, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

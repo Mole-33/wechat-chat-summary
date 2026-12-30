@@ -71,7 +71,14 @@ class StorageManager:
             conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
             conn.execute("PRAGMA temp_store = MEMORY")
             conn.execute("PRAGMA cache_size = -8192")
-            conn.execute("BEGIN")
+            for attempt in range(_WRITE_MAX_RETRIES):
+                try:
+                    conn.execute("BEGIN")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if not _is_busy_error(exc) or attempt + 1 >= _WRITE_MAX_RETRIES:
+                        raise
+                    time.sleep(0.03 * (2 ** attempt) * random.uniform(0.8, 1.2))
             yield conn
         finally:
             try:
@@ -82,13 +89,14 @@ class StorageManager:
 
     @contextlib.contextmanager
     def _write_transaction(self):
-        """Serialize intra-process writes with RLock + BEGIN IMMEDIATE + transient busy retry."""
+        """Serialize intra-process writes with RLock + BEGIN IMMEDIATE + synchronous=NORMAL + busy retry."""
         with self._write_lock:
             conn = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
             conn.row_factory = sqlite3.Row
             began = False
             try:
                 conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+                conn.execute("PRAGMA synchronous = NORMAL")
                 conn.execute("PRAGMA foreign_keys = ON")
                 conn.execute("PRAGMA temp_store = MEMORY")
                 conn.execute("PRAGMA cache_size = -8192")
@@ -190,8 +198,9 @@ class StorageManager:
                     if integrity_ok:
                         days_count = int(conn.execute("SELECT COUNT(*) FROM daily_group_stats").fetchone()[0] or 0)
                         topic_count = int(conn.execute("SELECT COUNT(*) FROM daily_topic_index").fetchone()[0] or 0)
-            except sqlite3.DatabaseError:
-                integrity_ok = False
+            except sqlite3.DatabaseError as exc:
+                if not _is_busy_error(exc):
+                    integrity_ok = False
         return {
             "db_size_bytes": db_bytes,
             "wal_size_bytes": wal_bytes,
@@ -222,15 +231,22 @@ class StorageManager:
         return int(deleted or 0)
 
     def init_db(self) -> None:
-        if self.db_path.exists() and self.db_path.stat().st_size > 0 and not self.check_integrity():
-            self._quarantine_corrupted_db()
-        try:
-            self._init_schema()
-        except sqlite3.DatabaseError as exc:
-            if not _is_corruption_error(exc):
-                raise
-            self._quarantine_corrupted_db()
-            self._init_schema()
+        with self._write_lock:
+            if self.db_path.exists() and self.db_path.stat().st_size > 0 and not self.check_integrity():
+                self._quarantine_corrupted_db()
+            for attempt in range(_WRITE_MAX_RETRIES):
+                try:
+                    self._init_schema()
+                    break
+                except sqlite3.DatabaseError as exc:
+                    if _is_busy_error(exc) and attempt + 1 < _WRITE_MAX_RETRIES:
+                        time.sleep(0.05 * (2 ** attempt) * random.uniform(0.8, 1.2))
+                        continue
+                    if not _is_corruption_error(exc):
+                        raise
+                    self._quarantine_corrupted_db()
+                    self._init_schema()
+                    break
 
     def _init_schema(self) -> None:
         with self._get_connection() as conn:
@@ -283,16 +299,16 @@ class StorageManager:
                     meta_key TEXT PRIMARY KEY,
                     meta_value TEXT NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS idx_daily_group_stats_group_date
-                    ON daily_group_stats(group_id, date_str DESC);
+                CREATE INDEX IF NOT EXISTS idx_daily_group_stats_date
+                    ON daily_group_stats(date_str);
                 CREATE INDEX IF NOT EXISTS idx_daily_member_stats_date
                     ON daily_member_stats(date_str);
                 CREATE INDEX IF NOT EXISTS idx_daily_hour_stats_date
                     ON daily_hour_stats(date_str);
                 CREATE INDEX IF NOT EXISTS idx_daily_topic_term_date
                     ON daily_topic_index(term, date_str DESC);
-                CREATE INDEX IF NOT EXISTS idx_daily_topic_group_date
-                    ON daily_topic_index(group_id, date_str DESC);
+                CREATE INDEX IF NOT EXISTS idx_daily_topic_date_hits
+                    ON daily_topic_index(date_str DESC, hit_count DESC);
                 CREATE INDEX IF NOT EXISTS idx_daily_topic_date
                     ON daily_topic_index(date_str);
                 """
@@ -389,7 +405,7 @@ class StorageManager:
                 (group_id, summary.date_str),
             )
             conn.executemany(
-                """INSERT INTO daily_member_stats
+                """INSERT OR REPLACE INTO daily_member_stats
                 (group_id, date_str, member_key, nickname, message_count, total_words,
                  first_time, last_time, rank_no) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 [
@@ -694,16 +710,16 @@ class StorageManager:
             return default
 
     def get_meta_by_prefixes(self, prefixes) -> Dict[str, Any]:
-        """Batch-load app_meta keys matching any prefix in ONE SQLite query (eliminates N+1 opens)."""
+        """Batch-load app_meta keys matching any prefix using PK B-tree range seeks (exact case)."""
         clean_prefixes = [str(p) for p in (prefixes or ()) if str(p or "")]
         if not clean_prefixes:
             return {}
         clauses = []
         params: List[str] = []
         for pref in clean_prefixes:
-            escaped = pref.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            clauses.append("meta_key LIKE ? ESCAPE '\\'")
-            params.append(f"{escaped}%")
+            upper = pref[:-1] + chr(ord(pref[-1]) + 1)
+            clauses.append("(meta_key >= ? AND meta_key < ?)")
+            params.extend((pref, upper))
         sql = f"SELECT meta_key, meta_value FROM app_meta WHERE {' OR '.join(clauses)}"
         with self._read_snapshot() as conn:
             rows = conn.execute(sql, tuple(params)).fetchall()

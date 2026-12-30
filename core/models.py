@@ -41,7 +41,7 @@ class ChatMessage:
             body = (self.content or "").strip()
             if body.startswith("[引用 "):
                 return 0
-            idx = body.find("[引用 ")
+            idx = body.rfind("[引用 ")
             if idx > 0 and body[idx - 1].isspace():
                 return len(body[:idx].strip())
             return len(body)
