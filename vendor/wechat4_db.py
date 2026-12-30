@@ -2909,14 +2909,20 @@ class WeChatDB:
                 table_where = self._message_sql_fragment(conn, table, where, columns=columns)
                 expected_index = table + "_SORTSEQ"
                 index_names = {
-                    str(item[1]) for item in conn.execute(
-                        "PRAGMA index_list(%s)" % table
+                    str(item[1]).casefold(): str(item[1]) for item in conn.execute(
+                        "PRAGMA index_list(%s)" % self._quote_identifier(table)
                     ).fetchall()
                 }
-                index_sql = (
-                    " INDEXED BY %s" % expected_index
-                    if expected_index in index_names else ""
-                )
+                actual_index = index_names.get(expected_index.casefold())
+                if actual_index:
+                    idx_ident = (
+                        actual_index
+                        if actual_index.replace("_", "").isalnum()
+                        else self._quote_identifier(actual_index)
+                    )
+                    index_sql = " INDEXED BY %s" % idx_ident
+                else:
+                    index_sql = ""
                 shard_key = f"{id(conn)}:{table}"
                 cur = conn.execute(
                     "SELECT %s FROM %s%s %s ORDER BY sort_seq ASC, local_id ASC" % (
@@ -2946,6 +2952,11 @@ class WeChatDB:
                         shard_accepted += len(converted_batch)
                 finally:
                     cur.close()
+                    cache_lock = getattr(self, "_group_sender_cache_lock", None)
+                    all_caches = getattr(self, "_group_sender_id_cache", None)
+                    if cache_lock is not None and isinstance(all_caches, dict):
+                        with cache_lock:
+                            all_caches.pop((shard_key, str(user)), None)
             return collected
 
         converted = self._run_msg_query(user, range_rows)
@@ -3074,7 +3085,7 @@ class WeChatDB:
                 tables, "WHERE sort_seq > ?",
                 (since_seq,),
                 order_ext=self._MSG_ORDER_ASC, per_shard_limit=cap,
-                strict=True,
+                strict=True, include_media_cols=False,
             ),
         )
         if not rows:
@@ -3099,6 +3110,7 @@ class WeChatDB:
                 rows = self._shard_rows(
                     tables, "WHERE sort_seq > ?", (since_seq,),
                     order_ext=self._MSG_ORDER_ASC, strict=True,
+                    include_media_cols=False,
                 ) if tables else []
                 rows.sort(key=lambda row: (row["sort_seq"], row["local_id"]))
                 result[user] = self._msg_rows_to_dicts(rows, user)
@@ -3131,6 +3143,11 @@ class WeChatDB:
             if all_caches is None:
                 all_caches = {}
                 self._group_sender_id_cache = all_caches
+            if cache_key not in all_caches and len(all_caches) >= 128:
+                try:
+                    all_caches.pop(next(iter(all_caches)), None)
+                except StopIteration:
+                    pass
             sender_cache = all_caches.setdefault(cache_key, {})
 
             for item in converted:
@@ -4169,18 +4186,18 @@ class WeChatDB:
         # md5 -> [(conn, table), ...] 按消息库聚合（会话跨分库分片）
         buckets: Dict[str, list] = {}
         all_conns: List[sqlite3.Connection] = []
-        for rel in self._message_dbs():
-            conn = self._open(rel)
-            all_conns.append(conn)
-            tabs = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'"
-            ).fetchall()
-            for (t,) in tabs:
-                md5 = t[4:]
-                if target_md5s is not None and md5 not in target_md5s:
-                    continue
-                buckets.setdefault(md5, []).append((conn, t))
         try:
+            for rel in self._message_dbs():
+                conn = self._open(rel)
+                all_conns.append(conn)
+                tabs = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'"
+                ).fetchall()
+                for (t,) in tabs:
+                    md5 = t[4:]
+                    if target_md5s is not None and md5 not in target_md5s:
+                        continue
+                    buckets.setdefault(md5, []).append((conn, t))
             total = 0
             chat_info = []
             order = sorted(buckets.keys())

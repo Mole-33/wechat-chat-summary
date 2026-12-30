@@ -2844,6 +2844,85 @@ class TestStatsAndPrivacy(unittest.TestCase):
             leftovers = list(Path(tmp).glob("*.tmp"))
             self.assertEqual(leftovers, [])
 
+    def test_v118_wave44_balanced_url_mixed_case_quote_mention_dedup_and_paste(self):
+        from core.summarizer import (
+            _clean_extracted_url,
+            _dedup_merged_summary,
+            _extract_deterministic_links_files,
+            _extract_direct_self_mentions,
+            _sanitize_summary_output,
+            extract_shared_resources,
+            parse_pasted_chat_text,
+        )
+
+        # 1. Balanced-paren URLs stay intact while unmatched trailing prose ')' is trimmed; mixed-case Https:// is harvested.
+        self.assertEqual(
+            _clean_extracted_url("https://en.wikipedia.org/wiki/Python_(programming_language))。"),
+            "https://en.wikipedia.org/wiki/Python_(programming_language)",
+        )
+        msgs = [
+            ChatMessage(
+                datetime(2026, 9, 17, 10, 0),
+                "技术群",
+                "张三",
+                "参考 (Https://en.wikipedia.org/wiki/Python_(programming_language)) 文档",
+                sender_id="u1",
+            ),
+        ]
+        lf = _extract_deterministic_links_files(msgs)
+        self.assertEqual(len(lf), 1)
+        self.assertEqual(lf[0]["value"], "Https://en.wikipedia.org/wiki/Python_(programming_language)")
+        res_hub = extract_shared_resources(msgs)
+        self.assertEqual(res_hub["counts"]["link"], 1)
+        self.assertEqual(res_hub["resources"][0]["value"], "Https://en.wikipedia.org/wiki/Python_(programming_language)")
+
+        # 2. @self inside someone else's quoted block is NOT falsely flagged as a fresh @提及,
+        #    while quoting self still triggers 回复我 and fresh @self triggers @提及.
+        mention_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 1), "技术群", "李四", "[引用 张三: 之前 @小明 提到的配置] 我看过了", sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 10, 2), "技术群", "王五", "[引用 小明: 明早发版] 收到", sender_id="u3"),
+            ChatMessage(datetime(2026, 9, 17, 10, 3), "技术群", "赵六", "@小明 请确认上线窗口", sender_id="u4"),
+        ]
+        hits = _extract_direct_self_mentions(mention_msgs, ["小明"])
+        self.assertEqual([(h["type"], h["evidence"][0]["sender"]) for h in hits], [
+            ("回复我", "王五"),
+            ("@提及", "赵六"),
+        ])
+
+        # 3. _dedup_merged_summary upgrades near-duplicate decisions to richer wording and prevents redundant topic bloat;
+        #    _sanitize_summary_output cleans placeholder links_files & hallucinated senders.
+        merged = _dedup_merged_summary({
+            "topics": [
+                {"title": "发版排期", "summary": "确定周五晚八点上线", "evidence": []},
+                {"title": "发版排期讨论", "summary": "确定周五晚八点上线并灰度放量", "evidence": []},
+            ],
+            "decisions": [
+                {"text": "确定周五晚八点发版上线", "evidence": []},
+                {"text": "确定周五晚八点发版上线，由运维先灰度 10% 观察半小时", "evidence": []},
+            ],
+        })
+        self.assertEqual(len(merged["topics"]), 1)
+        self.assertEqual(merged["topics"][0]["summary"], "确定周五晚八点上线并灰度放量")
+        self.assertEqual(len(merged["decisions"]), 1)
+        self.assertIn("灰度 10%", merged["decisions"][0]["text"])
+
+        sanitized = _sanitize_summary_output(
+            {
+                "links_files": [
+                    {"type": "链接", "value": "暂无", "sender": "张三"},
+                    {"type": "链接", "value": "https://example.com/a", "sender": "群友A"},
+                ],
+            },
+            known_senders=["张三"],
+        )
+        self.assertEqual(len(sanitized["links_files"]), 1)
+        self.assertEqual(sanitized["links_files"][0]["sender"], "未明确")
+
+        # 4. parse_pasted_chat_text preserves mixed-case Https:// lines cleanly as message body.
+        parsed = parse_pasted_chat_text("张三 10:00\nHttps://example.com/report 10:05")
+        self.assertEqual(len(parsed), 1)
+        self.assertIn("Https://example.com/report", parsed[0].content)
+
 
 if __name__ == "__main__":
     unittest.main()

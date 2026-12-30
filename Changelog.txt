@@ -365,3 +365,18 @@ v1.17 群聊总结提示词全面升级、国内 Webhook 免关 VPN 直连与四
 - **运行时 `zstandard` 诊断门禁与前端交互打磨**（`gui/server.py`、`gui/static/app.js`、`.github/workflows/release.yml`）：
   - `/api/diagnostics` 与设置页诊断条新增运行时 `zstandard_available` 状态，且 Release 流程的单文件 EXE 与便携 ZIP 双冒烟测试同步校验运行时 Zstd 解压模块可用性与便携包 `README.en.md`；`_watch_last_notified` 增加过期条目清理防长驻内存缓慢增长。
   - 海报长图修复超长群名静默裁切（补省略号）并完整渲染 `atmosphere.note` 氛围速评；设置页点击「获取模型」后若尚未填写模型自动智能预选推荐默认模型。
+
+v1.18 五阶深度工程优化：零泄漏查询、平衡括号链接提取与 Obsidian 批量导出
+
+- **微信 4.x 数据库热路径防泄漏与实时轮询提速**（`vendor/wechat4_db.py`）：
+  - 修复 `get_messages_in_range()` 范围查询中以临时 `id(conn)` 作为 `_group_sender_id_cache` 键导致的持续内存增长与地址复用风险：查询结束后在 `finally` 中自动清理临时分片键，并对跨群缓存设置 128 项上限；同时将 `_SORTSEQ` 索引探测改为大小写无关匹配并安全引用标识符。
+  - 实时轮询热路径 `get_new_messages()` 与 `get_new_messages_batch()` 显式传参 `include_media_cols=False`，跳过每条消息未使用的 10–100 KB `source`/`packed_info_data` 溢出页读取。
+  - `export_history()` 将分片打开循环纳入 `try/finally` 保护，避免后续分片打开异常时永久泄漏前序分片连接与 `_ShardRWLock` 读锁。
+- **总结引擎精度、平衡括号 URL 提取与多段去重升级**（`core/summarizer.py`）：
+  - 新增 `_clean_extracted_url()` 平衡括号清洗器，完整保留含括号的维基百科/技术文档链接（如 `.../Python_(programming_language)`）同时精准剔除中文句子末尾多余右括号；统一将链接提取、资源汇总与粘贴文本解析升级为大小写无关的 `http`/`https` 识别。
+  - 修复 `_extract_direct_self_mentions()` 在他人 `[引用 ...]` 块中出现 `@我` 时误报为新 `@提及` 的问题：先剥离引用块再扫描 `@自己`，同时保留对 `[引用 自己:]` 的「回复我」精确命中。
+  - 优化 `_dedup_merged_summary()` 与 `_sanitize_summary_output()`：跨段合并话题与结论/未决问题时优先保留更完整的超集描述并避免重复拼接膨胀，同步清理 `links_files` 中的占位项与幻觉发言人。
+- **服务端安全收口、Obsidian 批量导出与首次选模型零摩擦**（`gui/server.py`、`gui/static/app.js`）：
+  - 定时总结异常写入 SQLite `schedule_last_error` 前先行脱敏（杜绝异常文本里的密钥/代理信息落盘），同步脱敏笔记库自动归档异常日志；总结任务结束统一封顶 `progress = 100` 消除偶发进度条停留未满。
+  - 聊天记录导出（文本与流式字节路径）统一净化关键词参数中的 NUL 字节与多余空白；`/api/summary/download-all` 补齐 `format=obsidian` 批量导出支持（含 YAML Frontmatter 与待办复选框）。
+  - 前端设置页「获取模型」自动预选推荐模型后立即静默持久化保存，首次配置关闭弹窗即可直接总结；清空实时消息列表同步复位延迟渲染状态与分页上限。

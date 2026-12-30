@@ -3174,6 +3174,68 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertIn("zstandard_available", js_t)
         self.assertEqual(js_t.count('document.addEventListener("click"'), 1)
 
+    def test_v118_wave45_export_keyword_nul_obsidian_download_all_and_autopick_persist(self):
+        from core.models import ChatMessage
+
+        auth = {"X-Session-Token": self.token}
+        self.manager.groups["g1@chatroom"] = {"id": "g1@chatroom", "name": "研发群", "member_count": 3}
+        self.manager.reader = SimpleNamespace(
+            connected=True,
+            read_range=lambda _gid, gname, _s, _e, progress=None: [
+                ChatMessage(datetime(2026, 9, 17, 10, 0, 1), gname, "张三", "发布清单已确认", sender_id="u1"),
+            ],
+            self_display_names=lambda _gid: [],
+        )
+
+        # 1. export_messages_bytes strips NUL bytes & surrounding whitespace from keyword.
+        raw_b, ext, _mime, _safe, _gz = self.manager.export_messages_bytes(
+            ["g1@chatroom"],
+            datetime(2026, 9, 17, 0, 0),
+            datetime(2026, 9, 17, 23, 59),
+            fmt="json",
+            keyword="  发布\x00  ",
+        )
+        self.assertEqual(ext, "json")
+        exported = json.loads(raw_b.decode("utf-8"))
+        self.assertEqual(exported["keyword"], "发布")
+        self.assertEqual(exported["count"], 1)
+
+        # 2. /api/summary/download-all?format=obsidian renders YAML frontmatter + Obsidian Tasks checkboxes.
+        self.manager._ensure_summary_job_state()
+        job_id = "job-v118-obs"
+        self.manager.summary_jobs[job_id] = {
+            "id": job_id,
+            "status": "completed",
+            "results": {
+                "g1@chatroom": {
+                    "summary": {
+                        "group_name": "研发群",
+                        "start": "2026-09-17 00:00:00",
+                        "end": "2026-09-17 23:59:59",
+                        "message_count": 10,
+                        "core_summary": "完成发版",
+                        "topics": [],
+                        "action_items": [{"task": "提交变更日志", "owner": "张三", "deadline": "今晚"}],
+                    },
+                    "markdown": "# 研发群\n",
+                },
+            },
+            "errors": {},
+        }
+        st_obs, _, body_obs = self._raw_request(
+            "GET", f"/api/summary/download-all?id={job_id}&format=obsidian", headers=auth
+        )
+        self.assertEqual(st_obs, 200)
+        obs_txt = body_obs.decode("utf-8")
+        self.assertIn("tags:", obs_txt)
+        self.assertIn("- [ ] 提交变更日志", obs_txt)
+
+        # 3. Frontend fetchModels persists auto-picked model immediately via saveProvider(true).
+        _, _, js_b = self._raw_request("GET", "/app.js")
+        js_t = js_b.decode("utf-8")
+        self.assertIn("已自动选用并保存", js_t)
+        self.assertEqual(js_t.count('document.addEventListener("click"'), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

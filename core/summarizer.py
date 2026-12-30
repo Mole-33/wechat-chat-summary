@@ -99,7 +99,7 @@ _PLACEHOLDER_VALUES = frozenset({
     "未提及", "没有", "待补充", "略", "n/a", "na", "none", "null", "nil", "-", "—", "--",
 })
 _HALLUCINATED_SPEAKER_RE = re.compile(
-    r"^(?:发送人|发送者|发言人|群成员\s*[A-Z0-9一二三四五]?|成员\s*[0-9一二三四五]|"
+    r"^(?:发送人|发送者|发言人|群成员\s*[A-Z0-9一二三四五]?|群友\s*[A-Z0-9一二三四五]|成员\s*[0-9一二三四五]|"
     r"用户\s*[A-Z0-9一二三四五]?|某成员|某某|未知成员|测试用户|"
     r"sender|speaker|user\s*\d*|member\s*\d*)$",
     re.I,
@@ -1490,8 +1490,14 @@ def _dedup_merged_summary(result: Dict) -> Dict:
         if match_idx >= 0:
             prev = dedup_topics[match_idx]
             prev_sum = str(prev.get("summary") or "").strip()
-            if summary and _norm_dedup_key(summary) not in _norm_dedup_key(prev_sum):
-                prev["summary"] = f"{prev_sum}；{summary}" if prev_sum else summary
+            norm_s = _norm_dedup_key(summary)
+            norm_p = _norm_dedup_key(prev_sum)
+            if summary and norm_s and norm_s not in norm_p:
+                if not prev_sum or (len(norm_p) >= 6 and norm_p in norm_s):
+                    prev["summary"] = summary[:320] + ("…" if len(summary) > 320 else "")
+                elif not (len(norm_s) >= 8 and len(norm_p) >= 8 and _bigram_dice(norm_s, norm_p) >= 0.72) and len(prev_sum) < 280:
+                    combined_sum = f"{prev_sum}；{summary}"
+                    prev["summary"] = combined_sum[:320] + ("…" if len(combined_sum) > 320 else "")
             prev["evidence"] = _merge_evidence_lists(prev.get("evidence") or [], item.get("evidence") or [])
         else:
             copied = dict(item)
@@ -1527,6 +1533,12 @@ def _dedup_merged_summary(result: Dict) -> Dict:
                     hit_idx = idx
                     break
             if hit_idx >= 0:
+                if list_key in {"decisions", "open_questions", "about_me"}:
+                    prev_txt = str(kept[hit_idx].get(text_field) or "").strip()
+                    cand_txt = str(item.get(text_field) or "").strip()
+                    if cand_txt and len(cand_txt) > len(prev_txt) and len(cand_txt) <= 220:
+                        kept[hit_idx][text_field] = cand_txt
+                        kept_keys[hit_idx] = k
                 if "evidence" in kept[hit_idx] or item.get("evidence"):
                     kept[hit_idx]["evidence"] = _merge_evidence_lists(
                         kept[hit_idx].get("evidence") or [], item.get("evidence") or []
@@ -1678,6 +1690,21 @@ def _sanitize_summary_output(result: Dict, known_senders: Optional[Iterable[str]
             "contribution": str(item.get("contribution") or "").strip(),
         })
     result["active_members"] = cleaned_members
+
+    cleaned_links: List[Dict] = []
+    for item in (result.get("links_files") or []):
+        if not isinstance(item, dict):
+            continue
+        val = str(item.get("value") or "").strip()
+        if not val or _is_placeholder_text(val):
+            continue
+        entry = dict(item)
+        entry["value"] = val
+        sender = str(entry.get("sender") or "").strip()
+        if enforce_speakers and _is_hallucinated_speaker(sender, known_folded):
+            entry["sender"] = "未明确"
+        cleaned_links.append(entry)
+    result["links_files"] = cleaned_links
     return result
 
 
@@ -2073,19 +2100,20 @@ def _extract_direct_self_mentions(
             continue
         body = redact_sensitive_text(raw) if redact_pii else raw
         folded = body.casefold()
+        non_quote_folded = _QUOTE_BLOCK_RE.sub(" ", body).casefold() if "[引用 " in body else folded
         hit_kind = ""
         for at_pat, q_colon, q_close in patterns:
             search_from = 0
             while True:
-                pos = folded.find(at_pat, search_from)
+                pos = non_quote_folded.find(at_pat, search_from)
                 if pos < 0:
                     break
-                left_ok = pos == 0 or not (folded[pos - 1].isalnum() or folded[pos - 1] in "._-+")
+                left_ok = pos == 0 or not (non_quote_folded[pos - 1].isalnum() or non_quote_folded[pos - 1] in "._-+")
                 end_pos = pos + len(at_pat)
                 right_ok = (
-                    end_pos >= len(folded)
-                    or folded[end_pos].isspace()
-                    or folded[end_pos] in "\u2005,，.。!！?？:：;；)）]】、@/"
+                    end_pos >= len(non_quote_folded)
+                    or non_quote_folded[end_pos].isspace()
+                    or non_quote_folded[end_pos] in "\u2005,，.。!！?？:：;；)）]】、@/"
                 )
                 if left_ok and right_ok:
                     hit_kind = "@提及"
@@ -2114,6 +2142,14 @@ def _extract_direct_self_mentions(
     return hits
 
 
+def _clean_extracted_url(raw_url: str) -> str:
+    """Trim trailing prose punctuation while keeping balanced parentheses in URLs (e.g. Wikipedia)."""
+    url = str(raw_url or "").strip().rstrip(".,;!?，。；！？")
+    while url.endswith(")") and url.count(")") > url.count("("):
+        url = url[:-1].rstrip(".,;!?，。；！？")
+    return url
+
+
 def _extract_deterministic_links_files(
     messages: List[ChatMessage], *, redact_pii: bool = False, limit: int = 30,
 ) -> List[Dict[str, str]]:
@@ -2125,7 +2161,7 @@ def _extract_deterministic_links_files(
         if not raw:
             continue
         starts_bracket = raw[0] == "["
-        has_http = ("http" in raw) or ("HTTP" in raw)
+        has_http = "http" in raw.lower()
         if not starts_bracket and not has_http:
             continue
         t = msg.timestamp
@@ -2149,7 +2185,7 @@ def _extract_deterministic_links_files(
                 continue
             m_link = _RICH_LINK_RE.match(raw)
             if m_link:
-                url = m_link.group(2).strip().rstrip(".,;!?，。；！？")
+                url = _clean_extracted_url(m_link.group(2))
                 if redact_pii:
                     url = redact_sensitive_text(url)
                 key = f"url:{url.casefold()}"
@@ -2169,7 +2205,7 @@ def _extract_deterministic_links_files(
         ts_str = ""
         sender = _display_sender(msg.sender_nickname, redact_pii) or "群友"
         for u_match in _URL_EXTRACT_RE.finditer(raw):
-            url = u_match.group(0).strip().rstrip(".,;!?，。；！？)")
+            url = _clean_extracted_url(u_match.group(0))
             if redact_pii:
                 url = redact_sensitive_text(url)
             key = f"url:{url.casefold()}"
@@ -2238,7 +2274,7 @@ def extract_shared_resources(
     candidates: List[Tuple[ChatMessage, str]] = []
     for m in (messages or []):
         raw = str(getattr(m, "content", "") or "").strip()
-        if raw and (raw[0] == "[" or "http" in raw or "HTTP" in raw):
+        if raw and (raw[0] == "[" or "http" in raw.lower()):
             candidates.append((m, raw))
     candidates.sort(key=lambda pair: (pair[0].timestamp, pair[0].id or 0), reverse=True)
     for msg, raw in candidates:
@@ -2251,7 +2287,7 @@ def extract_shared_resources(
             m_link = _RICH_LINK_RE.match(raw)
             if m_link:
                 title = m_link.group(1).strip()
-                url = m_link.group(2).strip().rstrip(".,;!?，。；！？")
+                url = _clean_extracted_url(m_link.group(2))
                 _add("link", "链接", title, url, msg)
                 continue
             m_mini = _RICH_MINIPROG_RE.match(raw)
@@ -2269,10 +2305,10 @@ def extract_shared_resources(
                 body = m_fwd.group(1).strip()
                 _add("forward", "转发记录", body, body, msg)
                 continue
-        if "http" not in raw and "HTTP" not in raw:
+        if "http" not in raw.lower():
             continue
         for u_match in _URL_EXTRACT_RE.finditer(raw):
-            url = u_match.group(0).strip().rstrip(".,;!?，。；！？)")
+            url = _clean_extracted_url(u_match.group(0))
             if len(url) >= 10:
                 context_title = raw.replace(url, "").strip(" ：:-—\n\t")[:60]
                 _add("link", "链接", context_title or url, url, msg)
@@ -2380,7 +2416,7 @@ def parse_pasted_chat_text(raw_text: str, title: str = "粘贴聊天记录") -> 
             continue
 
         m_tf = _PASTE_TIME_FIRST_RE.match(line)
-        if m_tf and not line.startswith(("http://", "https://")):
+        if m_tf and not line.lower().startswith(("http://", "https://")):
             flush_pending()
             pending_ts = _parse_loose_dt(m_tf.group(1), m_tf.group(2), base_dt)
             pending_sender = m_tf.group(3).strip() or "发言人"
@@ -2389,7 +2425,7 @@ def parse_pasted_chat_text(raw_text: str, title: str = "粘贴聊天记录") -> 
             continue
 
         m_hdr = _PASTE_HEADER_RE.match(line)
-        if m_hdr and not line.startswith(("http://", "https://")):
+        if m_hdr and not line.lower().startswith(("http://", "https://")):
             flush_pending()
             pending_sender = m_hdr.group(1).strip() or "发言人"
             pending_ts = _parse_loose_dt(m_hdr.group(2), m_hdr.group(3), base_dt)
