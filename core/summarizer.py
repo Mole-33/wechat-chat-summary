@@ -1191,7 +1191,7 @@ def chunk_messages(
                     if "〔M" in ln:
                         for scode, snick in dropped_aliases.items():
                             if scode in ln:
-                                ln = ln.replace(scode, snick)
+                                ln = ln.replace(scode, _display_sender(snick, redact_pii))
                     body_lines.append(ln)
             if kept_aliases:
                 legend = "成员简称：" + "；".join(
@@ -1310,8 +1310,9 @@ def chunk_messages(
             current_tokens += cost
             last_minute_key = msg_minute
             last_msg_ts = t
-            # Never leak unexpanded 〔M1〕 codes into the next chunk's overlap context.
-            tail_line = line.replace(code, nick_raw, 1) if (code and code in line) else line
+            # Never leak unexpanded 〔M1〕 codes or unredacted PII nicknames into the next chunk's overlap context.
+            tail_sender = _display_sender(nick_raw, redact_pii)
+            tail_line = line.replace(code, tail_sender, 1) if (code and code in line) else line
             recent_tail_lines.append(tail_line)
             if len(recent_tail_lines) > 2:
                 recent_tail_lines.pop(0)
@@ -1386,7 +1387,7 @@ def _salvage_truncated_json(text: str) -> Optional[Dict]:
     m_core = _SALVAGE_CORE_SUMMARY_RE.search(text)
     if m_core:
         try:
-            salvaged["core_summary"] = json.loads(f'"{m_core.group(1)}"')
+            salvaged["core_summary"] = json.loads(f'"{m_core.group(1)}"', strict=False)
         except json.JSONDecodeError:
             salvaged["core_summary"] = m_core.group(1).replace("\\n", "\n").replace('\\"', '"')
     decoder = json.JSONDecoder(strict=False)
@@ -2878,13 +2879,20 @@ def summarize_messages(
     result = _sanitize_summary_output(_dedup_merged_summary(expanded_summary), known_senders=known_senders)
     if deterministic_hits:
         existing_about = list(result.get("about_me") or [])
-        existing_blob = json.dumps(existing_about, ensure_ascii=False)
+        existing_norm = _norm_dedup_key(
+            " ".join(
+                f"{x.get('summary', '')} " + " ".join(str(e.get("quote", "")) for e in (x.get("evidence") or []) if isinstance(e, dict))
+                if isinstance(x, dict) else str(x)
+                for x in existing_about
+            )
+        )
         for hit in deterministic_hits:
             ev_quote = (hit.get("evidence") or [{}])[0].get("quote", "")
-            if ev_quote and ev_quote[:16] in existing_blob:
+            q_norm = _norm_dedup_key(ev_quote[:20])
+            if q_norm and len(q_norm) >= 4 and q_norm in existing_norm:
                 continue
             existing_about.append(hit)
-            existing_blob += " " + ev_quote
+            existing_norm += " " + q_norm
         result["about_me"] = existing_about[:16]
     if det_resources:
         existing_links = list(result.get("links_files") or [])
@@ -3188,11 +3196,22 @@ def ask_group_messages(
     raw_content = _strip_reasoning_blocks(str(response.get("content") or ""))
     text = raw_content.lstrip("\ufeff").strip()
     parsed_obj = None
+    def _unwrap_ask_dict(obj: Any) -> Optional[Dict]:
+        if not isinstance(obj, dict):
+            return None
+        if "answer" in obj:
+            return obj
+        for wrap_key in ("result", "data", "output", "response"):
+            inner = obj.get(wrap_key)
+            if isinstance(inner, dict) and "answer" in inner:
+                return inner
+        return obj
+
     # Try direct JSON parse first so valid answers containing ```code``` fences are never corrupted.
     try:
         obj = json.loads(text, strict=False)
         if isinstance(obj, dict):
-            parsed_obj = obj
+            parsed_obj = _unwrap_ask_dict(obj)
     except json.JSONDecodeError:
         pass
     if parsed_obj is None:
@@ -3200,7 +3219,7 @@ def ask_group_messages(
         candidates_to_try.extend([text, _TRAILING_COMMA_RE.sub(r"\1", text)])
         for candidate_text in candidates_to_try:
             try:
-                obj = json.loads(candidate_text, strict=False)
+                obj = _unwrap_ask_dict(json.loads(candidate_text, strict=False))
                 if isinstance(obj, dict) and ("answer" in obj or len(candidates_to_try) <= 2):
                     parsed_obj = obj
                     break
@@ -3210,8 +3229,9 @@ def ask_group_messages(
                 while idx >= 0:
                     try:
                         obj, _ = decoder.raw_decode(candidate_text, idx)
-                        if isinstance(obj, dict) and "answer" in obj:
-                            parsed_obj = obj
+                        unwrapped = _unwrap_ask_dict(obj)
+                        if isinstance(unwrapped, dict) and "answer" in unwrapped:
+                            parsed_obj = unwrapped
                             break
                     except json.JSONDecodeError:
                         pass
@@ -3232,11 +3252,14 @@ def ask_group_messages(
                 dec = json.JSONDecoder(strict=False)
                 ev_pos = m_ev.end()
                 while ev_pos < len(text) and len(salvaged_ev) < 12:
-                    obj_start = text.find("{", ev_pos)
-                    if obj_start < 0:
+                    while ev_pos < len(text) and text[ev_pos] in " \t\r\n,":
+                        ev_pos += 1
+                    if ev_pos >= len(text) or text[ev_pos] == "]":
+                        break
+                    if text[ev_pos] != "{":
                         break
                     try:
-                        ev_item, ev_end = dec.raw_decode(text, obj_start)
+                        ev_item, ev_end = dec.raw_decode(text, ev_pos)
                         if isinstance(ev_item, dict):
                             salvaged_ev.append(ev_item)
                         ev_pos = ev_end
@@ -3383,10 +3406,10 @@ def combine_group_summaries(
         mergeable_count = sum(1 for b in batches if len(b) > 1)
         if mergeable_count > 1 and combine_workers > 1:
             next_level, _ = _run_parallel_indexed(
-                batches,
-                _combine_batch,
-                workers=min(combine_workers, len(batches)),
-                cancel_event=cancel_event,
+                lambda item, ev: _combine_batch(item[0], item[1], ev),
+                list(enumerate(batches, 1)),
+                min(combine_workers, mergeable_count),
+                cancel_event,
                 tolerate_partial_failures=False,
             )
         else:
