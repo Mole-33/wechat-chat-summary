@@ -837,6 +837,73 @@ class TestCompatibleAIClient(unittest.TestCase):
         # 5. autostart._extract_exe_path parses quoted & unquoted HKCU Run commands.
         self.assertEqual(_extract_exe_path('"C:\\App\\WeChatAISummary.exe" --flag'), "C:\\App\\WeChatAISummary.exe")
 
+    def test_v115_wave30_rejected_params_cache_qwen3_concurrency_and_gemini_errors(self):
+        from core.ai_client import (
+            CompatibleAIClient,
+            _REJECTED_PARAMS_CACHE,
+            _REJECTED_PARAMS_LOCK,
+            _error_message,
+            _is_reasoning_model,
+        )
+
+        # 1. _is_reasoning_model covers qwq, glm-z1, gemini-2.5, -thinking/-reasoner/-r1.
+        for name in ("qwq-32b", "glm-z1-air", "gemini-2.5-pro", "claude-3-7-sonnet-thinking", "deepseek-r1"):
+            self.assertTrue(_is_reasoning_model(name), msg=name)
+        self.assertFalse(_is_reasoning_model("deepseek-chat"))
+        self.assertFalse(_is_reasoning_model("qwen3-32b"))
+
+        # 2. Explicit max_concurrency=1 is honored instead of being bumped to 6.
+        c_low = CompatibleAIClient({
+            "kind": "ollama",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "model": "qwen3:8b",
+            "max_concurrency": 1,
+        })
+        self.assertEqual(c_low._concurrency_gate.max_limit, 1)
+
+        # 3. _error_message unwraps Gemini list-wrapped error envelopes.
+        gem_err = json.dumps([{"error": {"message": "API key expired", "status": "UNAUTHENTICATED"}}])
+        self.assertIn("API key expired", _error_message(gem_err, 400))
+
+        # 4. Per-(base_url, model) rejected-param cache avoids repeating 400 on 2nd call + Qwen3 enable_thinking=False.
+        base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        model = "qwen3-32b-wave30-test"
+        with _REJECTED_PARAMS_LOCK:
+            _REJECTED_PARAMS_CACHE.pop((base_url, model), None)
+
+        client = CompatibleAIClient({
+            "kind": "qwen",
+            "base_url": base_url,
+            "api_key": "sk-test-wave30",
+            "model": model,
+        })
+        seen_payloads = []
+
+        def fake_request(method, url, payload=None, timeout=None, max_attempts=1, cancel_event=None):
+            seen_payloads.append(dict(payload or {}))
+            if "response_format" in (payload or {}):
+                raise APIClientError("HTTP 400: unsupported parameter response_format")
+            return {
+                "choices": [{"message": {"content": '{"ok": true}'}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            }
+
+        client._request = fake_request
+        r1 = client.chat([{"role": "user", "content": "hi"}], json_mode=True)
+        self.assertEqual(r1["finish_reason"], "stop")
+        self.assertEqual(len(seen_payloads), 2)
+        self.assertIs(seen_payloads[0].get("enable_thinking"), False)
+        self.assertNotIn("response_format", seen_payloads[1])
+
+        # Second call skips response_format immediately (only 1 HTTP request).
+        r2 = client.chat([{"role": "user", "content": "hi2"}], json_mode=True)
+        self.assertEqual(r2["content"], '{"ok": true}')
+        self.assertEqual(len(seen_payloads), 3)
+        self.assertNotIn("response_format", seen_payloads[2])
+
+        with _REJECTED_PARAMS_LOCK:
+            _REJECTED_PARAMS_CACHE.pop((base_url, model), None)
+
 
 if __name__ == "__main__":
     unittest.main()

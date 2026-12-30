@@ -38,7 +38,10 @@ REDIRECT_HTTP_CODES = {301, 302, 303, 307, 308}
 MAX_RETRY_AFTER_SECONDS = 30.0
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 DEFAULT_CLIENT_MAX_INFLIGHT = 6
-_REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5", "deepseek-reasoner", "deepseek-r1")
+_REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5", "deepseek-reasoner", "deepseek-r1", "qwq", "glm-z1", "gemini-2.5")
+_REASONING_MODEL_SUFFIXES = ("-thinking", "-reasoner", "-r1")
+_REJECTED_PARAMS_LOCK = threading.Lock()
+_REJECTED_PARAMS_CACHE: Dict[tuple[str, str], set] = {}
 _TRANSIENT_STREAM_ERRORS = (
     http.client.RemoteDisconnected,
     http.client.IncompleteRead,
@@ -109,7 +112,13 @@ class _HTTPSConnectionPool:
                     if hasattr(conn.sock, "fileno") and select.select([conn.sock], [], [], 0)[0]:
                         conn.close()
                         continue
-                except (OSError, ValueError, TypeError):
+                except (OSError, ValueError):
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    continue
+                except TypeError:
                     pass
                 try:
                     if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
@@ -315,7 +324,9 @@ def _decompress_http_body(raw_bytes: bytes, headers: object, max_bytes: int) -> 
 
 
 def _error_message(payload) -> str:
-    """Extract an actionable message from common OpenAI-compatible errors."""
+    """Extract an actionable message from common OpenAI-compatible errors (incl. Gemini list errors)."""
+    if isinstance(payload, list) and payload:
+        return _error_message(payload[0])
     if not isinstance(payload, dict):
         return ""
     error = payload.get("error")
@@ -440,10 +451,12 @@ def _extract_message_text(content) -> str:
 def _is_reasoning_model(model: str) -> bool:
     lowered = model.strip().lower()
     tail = lowered.rsplit("/", 1)[-1]
-    return any(
+    if any(
         tail == prefix or tail.startswith(f"{prefix}-") or tail.startswith(f"{prefix}:")
         for prefix in _REASONING_MODEL_PREFIXES
-    )
+    ):
+        return True
+    return any(tail.endswith(suf) for suf in _REASONING_MODEL_SUFFIXES)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -527,10 +540,11 @@ class CompatibleAIClient:
         self._proxy_auth_url = _build_proxy_url(self.proxy_url, proxy_username, proxy_password)
         raw_conc = profile.get("max_concurrency")
         try:
-            gate_cap = max(DEFAULT_CLIENT_MAX_INFLIGHT, int(raw_conc) * 2) if raw_conc not in (None, "") else DEFAULT_CLIENT_MAX_INFLIGHT
+            # Respect explicit user max_concurrency (e.g. 1-2 for local Ollama or strict free-tier APIs).
+            gate_cap = max(1, min(int(raw_conc), 10)) if raw_conc not in (None, "") else DEFAULT_CLIENT_MAX_INFLIGHT
         except (TypeError, ValueError):
             gate_cap = DEFAULT_CLIENT_MAX_INFLIGHT
-        self._concurrency_gate = _AdaptiveConcurrencyGate(max_limit=min(gate_cap, 10))
+        self._concurrency_gate = _AdaptiveConcurrencyGate(max_limit=gate_cap)
         self._https_pool = _get_shared_https_pool()
         shared_ssl = _get_shared_ssl_context()
         handlers: List[urllib.request.BaseHandler] = [_NoRedirectHandler()]
@@ -601,10 +615,16 @@ class CompatibleAIClient:
                     raw = raw_bytes.decode("utf-8", errors="replace")
                 if cancel_event is not None and cancel_event.is_set():
                     raise APIClientCancelledError("请求已取消")
-                parsed_resp = json.loads(raw)
-                if gate is not None:
-                    gate.on_success()
-                return parsed_resp
+                if not raw.strip():
+                    if attempt + 1 < attempts:
+                        retry_sleep = 0.75 * (2 ** attempt)
+                    else:
+                        raise APIClientError("平台返回了空响应体，请稍后重试")
+                else:
+                    parsed_resp = json.loads(raw)
+                    if gate is not None:
+                        gate.on_success()
+                    return parsed_resp
             except APIClientError:
                 raise
             except urllib.error.HTTPError as exc:
@@ -772,8 +792,15 @@ class CompatibleAIClient:
             # M3 enables reasoning by default. A chat-summary task benefits from
             # direct JSON output and lower latency rather than a visible chain of thought.
             body["thinking"] = {"type": "disabled"}
-        request_body = dict(body)
-        for _fallback_step in range(6):
+        if self.profile.get("kind") == "qwen" and "qwen3" in model.lower():
+            # DashScope rejects non-streaming qwen3-* calls unless enable_thinking=False is explicit.
+            body["enable_thinking"] = False
+        param_cache_key = (url.lower(), model.lower())
+        with _REJECTED_PARAMS_LOCK:
+            previously_rejected = set(_REJECTED_PARAMS_CACHE.get(param_cache_key, ()))
+        request_body = {k: v for k, v in body.items() if k not in previously_rejected}
+        newly_rejected: set = set()
+        for _fallback_step in range(7):
             try:
                 payload = self._request(
                     "POST", url, request_body, timeout=timeout, max_attempts=max_attempts, cancel_event=cancel_event,
@@ -792,23 +819,41 @@ class CompatibleAIClient:
                     )
                 ):
                     request_body.pop("response_format", None)
+                    newly_rejected.add("response_format")
                     stripped = True
                 if "temperature" in request_body and "temperature" in msg:
                     request_body.pop("temperature", None)
+                    newly_rejected.add("temperature")
                     stripped = True
                 if "store" in request_body and "store" in msg:
                     request_body.pop("store", None)
+                    newly_rejected.add("store")
                     stripped = True
                 if "max_tokens" in request_body and "max_tokens" in msg:
                     request_body.pop("max_tokens", None)
+                    newly_rejected.add("max_tokens")
                     stripped = True
                 if "thinking" in request_body and "thinking" in msg:
                     request_body.pop("thinking", None)
+                    newly_rejected.add("thinking")
                     stripped = True
+                if "enable_thinking" in msg:
+                    if "enable_thinking" not in request_body and "false" in msg:
+                        request_body["enable_thinking"] = False
+                        stripped = True
+                    elif "enable_thinking" in request_body:
+                        request_body.pop("enable_thinking", None)
+                        newly_rejected.add("enable_thinking")
+                        stripped = True
                 if not stripped:
                     raise
         else:
             raise APIClientError("平台拒绝了当前模型参数组合")
+        if newly_rejected:
+            with _REJECTED_PARAMS_LOCK:
+                if len(_REJECTED_PARAMS_CACHE) > 64:
+                    _REJECTED_PARAMS_CACHE.clear()
+                _REJECTED_PARAMS_CACHE.setdefault(param_cache_key, set()).update(newly_rejected)
         if not isinstance(payload, dict):
             raise APIClientError("平台返回了格式异常的 JSON 响应")
         error = _error_message(payload)
@@ -819,9 +864,10 @@ class CompatibleAIClient:
             content = _extract_message_text(choice["message"]["content"])
         except (KeyError, IndexError, TypeError):
             raise APIClientError("平台响应中缺少模型输出文本") from None
-        if not content.strip() and str(choice.get("finish_reason") or "").lower() == "length":
+        finish_reason = str(choice.get("finish_reason") or "").lower()
+        if not content.strip() and finish_reason == "length":
             raise APIClientError("模型输出被长度上限截断，请调小“单段 Token 上限”后重试")
-        return {"content": content, "usage": payload.get("usage", {})}
+        return {"content": content, "usage": payload.get("usage", {}), "finish_reason": finish_reason}
 
     def _resolve_temperature(self, model: str, override: float | None) -> float | None:
         if override is not None:

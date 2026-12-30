@@ -199,6 +199,42 @@ class TestWebhookClient(unittest.TestCase):
             self.assertEqual(reloaded.webhook_config()["url"], "")
             self.assertEqual(reloaded.webhook_config()["secret"], "")
 
+    def test_v115_wave30_webhook_no_timeout_retry_feishu_statuscode_and_dingtalk_urlsplit(self):
+        from core.webhook import _dingtalk_signed_url
+
+        # 1. Feishu {"code": null, "StatusCode": 9499} raises WebhookError instead of silent success.
+        fake_opener = mock.MagicMock()
+        fake_opener.open.return_value = _DummyHTTPResp({"code": None, "StatusCode": 9499, "StatusMessage": "bad sign"})
+        with mock.patch("core.webhook._build_opener", return_value=fake_opener):
+            with self.assertRaisesRegex(WebhookError, "9499"):
+                send_webhook("feishu", "https://open.feishu.cn/hook", "签名测试", "正文")
+
+        # 2. TimeoutError does NOT retry (avoids duplicate group card delivery).
+        fake_opener2 = mock.MagicMock()
+        fake_opener2.open.side_effect = TimeoutError("timed out")
+        with mock.patch("core.webhook._build_opener", return_value=fake_opener2), mock.patch("core.webhook.time.sleep") as m_sleep:
+            with self.assertRaises(WebhookError):
+                send_webhook("feishu", "https://open.feishu.cn/hook", "超时测试", "正文")
+        self.assertEqual(fake_opener2.open.call_count, 1)
+        m_sleep.assert_not_called()
+
+        # 3. _dingtalk_signed_url preserves fragment & replaces duplicate timestamp/sign; DingTalk uses "  \n"; Feishu strips ** inside ##.
+        signed = _dingtalk_signed_url(
+            "https://oapi.dingtalk.com/robot/send?access_token=abc&timestamp=1&sign=old#frag",
+            "SEC_test",
+        )
+        self.assertTrue(signed.endswith("#frag"))
+        self.assertEqual(signed.count("timestamp="), 1)
+        self.assertEqual(signed.count("sign="), 1)
+
+        _, dt_payload = build_webhook_request("dingtalk", "https://oapi.dingtalk.com/robot/send?access_token=abc", "日报", "第一行\n第二行")
+        self.assertIn("第一行  \n第二行", dt_payload["markdown"]["text"])
+
+        _, fs_payload = build_webhook_request("feishu", "https://open.feishu.cn/hook", "日报", "## **核心结论**\n正文")
+        fs_content = fs_payload["card"]["elements"][0]["content"]
+        self.assertNotIn("****", fs_content)
+        self.assertIn("**核心结论**", fs_content)
+
 
 if __name__ == "__main__":
     unittest.main()
