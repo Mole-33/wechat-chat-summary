@@ -366,7 +366,7 @@ v1.17 群聊总结提示词全面升级、国内 Webhook 免关 VPN 直连与四
   - `/api/diagnostics` 与设置页诊断条新增运行时 `zstandard_available` 状态，且 Release 流程的单文件 EXE 与便携 ZIP 双冒烟测试同步校验运行时 Zstd 解压模块可用性与便携包 `README.en.md`；`_watch_last_notified` 增加过期条目清理防长驻内存缓慢增长。
   - 海报长图修复超长群名静默裁切（补省略号）并完整渲染 `atmosphere.note` 氛围速评；设置页点击「获取模型」后若尚未填写模型自动智能预选推荐默认模型。
 
-v1.18 五阶深度工程优化：零泄漏查询、平衡括号链接提取与 Obsidian 批量导出
+v2.8 五阶深度工程优化：零泄漏查询、平衡括号链接提取与 Obsidian 批量导出（十进制版本号）
 
 - **微信 4.x 数据库热路径防泄漏与实时轮询提速**（`vendor/wechat4_db.py`）：
   - 修复 `get_messages_in_range()` 范围查询中以临时 `id(conn)` 作为 `_group_sender_id_cache` 键导致的持续内存增长与地址复用风险：查询结束后在 `finally` 中自动清理临时分片键，并对跨群缓存设置 128 项上限；同时将 `_SORTSEQ` 索引探测改为大小写无关匹配并安全引用标识符。
