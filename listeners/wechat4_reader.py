@@ -708,9 +708,16 @@ class EphemeralWeChatDB(WeChatDB):
         ordered = sorted(rels, key=self._shard_last_mtime, reverse=True)
         rows = []
         best_create_time = 0
+        shard_gens: Dict[str, tuple] = {}
         for rel in ordered:
+            try:
+                pre_gen = self._source_generation(rel)[:5]
+            except OSError:
+                pre_gen = ()
             shard_mtime = self._shard_last_mtime(rel)
             if rows and best_create_time > 0 and shard_mtime > 0 and (shard_mtime + 300.0) < best_create_time:
+                if pre_gen:
+                    shard_gens[rel] = pre_gen
                 continue
             for attempt in (0, 1):
                 conn = None
@@ -727,6 +734,11 @@ class EphemeralWeChatDB(WeChatDB):
                             ct = int(r["create_time"] or 0)
                             if ct > best_create_time:
                                 best_create_time = ct
+                    cached_stamp = self._stamp_cache.get(rel)
+                    if cached_stamp is not None and (not pre_gen or cached_stamp[0] == pre_gen):
+                        shard_gens[rel] = cached_stamp[0]
+                    elif pre_gen and cached_stamp is None:
+                        shard_gens[rel] = pre_gen
                     break
                 except sqlite3.DatabaseError as exc:
                     if conn is not None:
@@ -747,6 +759,11 @@ class EphemeralWeChatDB(WeChatDB):
         if not rows:
             return []
         rows.sort(key=lambda r: r["sort_seq"], reverse=True)
+        max_seq = int(rows[0]["sort_seq"] or 0)
+        if shard_gens and max_seq > 0:
+            with self._polled_gen_lock:
+                for rel, g_key in shard_gens.items():
+                    self._polled_shard_gen[(rel, user)] = (g_key, max_seq)
         return self._msg_rows_to_dicts(rows[:limit], user)
 
     def get_new_messages_batch(self, cursors: Dict[str, int]) -> Dict[str, List[dict]]:
@@ -812,11 +829,14 @@ class EphemeralWeChatDB(WeChatDB):
                             )
                         )
                     cached_stamp = self._stamp_cache.get(rel)
-                    # Record the exact generation confirmed by _open() (never post-query live stat or WAL-less fallback).
+                    # Record the exact generation confirmed by _open() (never post-query live stat).
                     if cached_stamp is not None and (not gen_key or cached_stamp[0] == gen_key):
                         opened_gen = cached_stamp[0]
                         for user in users_needed:
                             completed_marks.append((rel, user, opened_gen))
+                    elif cached_stamp is None and gen_key:
+                        for user in users_needed:
+                            completed_marks.append((rel, user, gen_key))
                     break
                 except sqlite3.DatabaseError as exc:
                     if conn is not None:

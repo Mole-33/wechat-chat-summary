@@ -422,6 +422,7 @@ class ReportGenerator:
             )
             center_align = Alignment(horizontal="center", vertical="center")
             left_align = Alignment(horizontal="left", vertical="center")
+            left_wrap_align = Alignment(horizontal="left", vertical="top", wrap_text=True)
             right_align = Alignment(horizontal="right", vertical="center")
 
             def _cell(ws, val, *, font=None, fill=None, alignment=None, border=None, num_fmt=None):

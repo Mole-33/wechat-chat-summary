@@ -1869,6 +1869,7 @@ class RangeQueryTests(unittest.TestCase):
             self.assertEqual(applied_bad, 0)
 
     def test_v116_wave34_malformed_no_deadlock_convert_prefix_wal_salt_guard_and_closed_flag(self):
+        import shutil
         import struct
         from listeners.wechat4_reader import EphemeralWeChatDB, WeChat4Reader, _ShardRWLock
 

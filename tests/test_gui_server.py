@@ -3086,10 +3086,10 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertEqual(st_disabled, 403)
 
         st_en, _, body_en = self._raw_request(
-            "POST", "/api/settings/mcp", body=json.dumps({"enabled": True}).encode("utf-8"), headers=auth
+            "POST", "/api/mcp/save", body=json.dumps({"enabled": True, "redact_pii": True}).encode("utf-8"), headers=auth
         )
         self.assertEqual(st_en, 200)
-        st_cfg, _, body_cfg = self._raw_request("GET", "/api/settings/mcp/config", headers=auth)
+        st_cfg, _, body_cfg = self._raw_request("POST", "/api/mcp/config", body=b"{}", headers=auth)
         self.assertEqual(st_cfg, 200)
         bearer_header = json.loads(json.loads(body_cfg)["config_json"])["mcpServers"]["wechat-ai-summary"]["headers"]["Authorization"]
 

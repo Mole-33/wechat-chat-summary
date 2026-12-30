@@ -701,8 +701,8 @@ def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[Ch
         media_key = "" if ack_key else _normalize_media_placeholder_key(clean)
         group_key = ack_key or media_key
         if not group_key:
-            # Also fold cross-sender/same-sender exact WeChat echo chains (2..80 chars, gap <= 600s, run >= 2).
-            if 2 <= len(clean) <= 80 and not clean.startswith("["):
+            # Also fold cross-sender/same-sender exact short WeChat echo chains (2..35 chars, gap <= 600s, run >= 2).
+            if 2 <= len(clean) <= 35 and not clean.startswith("["):
                 echo_key = " ".join(clean.split()).casefold()
                 echo_end = idx + 1
                 echo_senders: List[str] = [str(msg.sender_nickname or "群友")]
@@ -872,8 +872,8 @@ def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[Ch
                 result.append(same_sender_collapsed[j])
             idx = run_end
 
-    # Third pass: merge rapid-fire consecutive plain-text bubbles from the same sender (inter-message gap <= 75s)
-    # to eliminate repeated "[HH:MM] nickname: " prefixes and save 15-28% input tokens.
+    # Third pass: merge rapid-fire consecutive plain-text bubbles from the same sender
+    # (inter-message gap <= 45s and total merged span <= 90s) to save input tokens without collapsing separate turns.
     merged: List[Tuple[ChatMessage, int, datetime]] = []
     for msg, cnt in result:
         clean = _ZERO_WIDTH_RE.sub("", (msg.content or "").replace("\x00", "")).strip()
@@ -895,12 +895,15 @@ def _collapse_consecutive_spam(messages: Iterable[ChatMessage]) -> List[Tuple[Ch
             )
             try:
                 gap = abs((msg.timestamp - prev_last_ts).total_seconds())
+                total_span = abs((msg.timestamp - prev_msg.timestamp).total_seconds())
             except Exception:
                 gap = 9999.0
+                total_span = 9999.0
             if (
                 same_sender
                 and msg.group_name == prev_msg.group_name
-                and gap <= 75.0
+                and gap <= 45.0
+                and total_span <= 90.0
                 and not prev_clean.startswith("[")
                 and "[引用 " not in prev_clean
                 and len(prev_clean) + len(clean) + 1 <= 360
@@ -1120,8 +1123,8 @@ def format_message_compact(
     if seen_long_texts is not None and estimate_tokens(clean) >= 24:
         long_key = " ".join(clean.split()).casefold()
         if long_key in seen_long_texts:
-            preview = clean.replace("\n", " ")[:12]
-            return f"{time_prefix}{display_sender}: [重复前文: {preview}…]"
+            preview = clean.replace("\n", " ")[:18]
+            return f"{time_prefix}{display_sender}: [重复前文，略去{len(clean)}字: {preview}…]"
         seen_long_texts.add(long_key)
     if strip_url_tracking:
         clean = _strip_url_tracking_for_llm(clean)
@@ -1881,6 +1884,8 @@ def _call_and_parse(
     )
     with usage_lock:
         _accumulate_usage(usage_totals, response.get("usage"))
+    if cancel_event is not None and cancel_event.is_set():
+        raise SummaryCancelledError("总结任务已取消")
     content = str(response.get("content") or "")
     parsed, ok = _try_parse_json(content)
     if ok:
