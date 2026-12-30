@@ -3476,7 +3476,7 @@ def summary_to_obsidian_markdown(summary: Dict) -> str:
     mood = str(atmo.get("mood") or "").strip()
 
     def _yaml_tag(val: object) -> str:
-        cleaned = re.sub(r"[\s/\\,，、;；:：()（）\[\]【】]+", "-", str(val or "").strip()).strip("-")
+        cleaned = re.sub(r"[\s#/\\,，、;；:：()（）\[\]【】]+", "-", str(val or "").strip()).strip("-")
         return cleaned
 
     tags = ["微信群聊总结", _yaml_tag(tpl_name)]
