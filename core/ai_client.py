@@ -616,8 +616,8 @@ class CompatibleAIClient:
                 _PooledHTTPSHandler(shared_ssl, self._https_pool),
             )
 
-        if self.profile.get("bypass_system_proxy") or is_loopback_base:
-            # Explicit direct mode or localhost Ollama/LM Studio: never route through system/app proxy.
+        if self.profile.get("bypass_system_proxy"):
+            # Explicit direct mode: bypass both configured app proxy and Windows system proxy.
             self.opener = _build_direct_opener()
         elif self._proxy_auth_url:
             self.opener = urllib.request.build_opener(
@@ -633,6 +633,9 @@ class CompatibleAIClient:
                 # automatically fall back to a direct connection.
                 self._fallback_opener = _build_direct_opener()
                 self._fallback_mode = "direct_from_explicit_proxy"
+        elif is_loopback_base:
+            # Never route localhost Ollama/LM Studio through Windows system proxy (e.g. Clash/V2Ray).
+            self.opener = _build_direct_opener()
         else:
             with _PROXY_FALLBACK_LOCK:
                 prefer_direct = (
