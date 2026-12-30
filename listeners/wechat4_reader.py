@@ -396,9 +396,6 @@ class EphemeralWeChatDB(WeChatDB):
             return list(legacy_scoped)
         return super()._message_dbs()
 
-    def _snapshot_wal_consistent(self, rel: str, snap_wal: str, expected_main: tuple) -> Optional[tuple]:
-        """Copy only the small -wal file (~4 MiB) and confirm no concurrent checkpoint occurred.
-
     def _snapshot_wal_consistent(
         self,
         rel: str,
