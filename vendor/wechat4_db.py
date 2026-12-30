@@ -2914,10 +2914,15 @@ class WeChatDB:
                     ).fetchall()
                 }
                 actual_index = index_names.get(expected_index.casefold())
-                index_sql = (
-                    " INDEXED BY %s" % self._quote_identifier(actual_index)
-                    if actual_index else ""
-                )
+                if actual_index:
+                    idx_ident = (
+                        actual_index
+                        if actual_index.replace("_", "").isalnum()
+                        else self._quote_identifier(actual_index)
+                    )
+                    index_sql = " INDEXED BY %s" % idx_ident
+                else:
+                    index_sql = ""
                 shard_key = f"{id(conn)}:{table}"
                 cur = conn.execute(
                     "SELECT %s FROM %s%s %s ORDER BY sort_seq ASC, local_id ASC" % (

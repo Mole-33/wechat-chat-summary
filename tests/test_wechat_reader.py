@@ -2072,7 +2072,8 @@ class RangeQueryTests(unittest.TestCase):
                 closed["n"] += 1
 
         db4 = WeChatDB.__new__(WeChatDB)
-        db4._user_index = lambda: ({}, {})
+        db4._build_md5_index = lambda: {}
+        db4._nickname_index = lambda: {}
         db4.get_self_info = lambda: {"nick_name": "我"}
         db4._sender_id_index = lambda: {}
         db4._message_dbs = lambda: ["message/message_0.db", "message/message_1.db"]

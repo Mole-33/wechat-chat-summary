@@ -2874,7 +2874,7 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertEqual(lf[0]["value"], "Https://en.wikipedia.org/wiki/Python_(programming_language)")
         res_hub = extract_shared_resources(msgs)
         self.assertEqual(res_hub["counts"]["link"], 1)
-        self.assertEqual(res_hub["items"][0]["value"], "Https://en.wikipedia.org/wiki/Python_(programming_language)")
+        self.assertEqual(res_hub["resources"][0]["value"], "Https://en.wikipedia.org/wiki/Python_(programming_language)")
 
         # 2. @self inside someone else's quoted block is NOT falsely flagged as a fresh @提及,
         #    while quoting self still triggers 回复我 and fresh @self triggers @提及.
