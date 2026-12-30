@@ -155,7 +155,20 @@ def _parse_appmsg_xml(raw_xml: str) -> Tuple[str, str]:
                 ref_content = ref_stripped.strip()
         if ref_content.startswith("<") or "<appmsg" in ref_content[:512].lower():
             nested_title = _xml_tag_text(ref_content, "title")
-            ref_content = nested_title or "[引用消息]"
+            if nested_title:
+                ref_content = nested_title
+            else:
+                low_ref = ref_content[:512].lower()
+                if "<img" in low_ref:
+                    ref_content = "[图片]"
+                elif "<voicemsg" in low_ref:
+                    ref_content = "[语音]"
+                elif "<videomsg" in low_ref:
+                    ref_content = "[视频]"
+                elif "<emoji" in low_ref:
+                    ref_content = "[动画表情]"
+                else:
+                    ref_content = "[引用消息]"
         ref_content = " ".join(ref_content.split())
         if len(ref_content) > 60:
             ref_content = ref_content[:59] + "…"
@@ -2401,7 +2414,14 @@ class WeChatDB:
                     os.remove(dst + suffix)
                 except OSError:
                     pass
-            os.replace(tmp_dst, dst)
+            for rep_attempt in range(4):
+                try:
+                    os.replace(tmp_dst, dst)
+                    break
+                except PermissionError:
+                    if rep_attempt >= 3:
+                        raise
+                    time.sleep(0.025 * (2 ** rep_attempt))
         except Exception:
             if page_tags_out is not None:
                 page_tags_out.clear()
@@ -2550,14 +2570,26 @@ class WeChatDB:
             for rel, _, _ in self._db_files
         )
         now_mono = time.monotonic()
+        last_retry_at = float(getattr(self, "_last_key_retry_at", 0.0) or 0.0)
+        last_scanned = getattr(self, "_last_scanned_msg_files", None)
         if cur == prev:
-            if not missing_required_msg or (now_mono - float(getattr(self, "_last_key_retry_at", 0.0) or 0.0)) < 5.0:
+            if not missing_required_msg or (now_mono - last_retry_at) < 5.0:
                 return
+        elif last_scanned == cur and (now_mono - last_retry_at) < 5.0:
+            # Avoid hammering ReadProcessMemory every 2s poll while an unmaterialized/unkeyed shard stays unchanged.
+            return
         refresh_lock = getattr(self, "_refresh_files_lock", None)
         if refresh_lock is None:
             refresh_lock = threading.Lock()
             self._refresh_files_lock = refresh_lock
         with refresh_lock:
+            now_locked = time.monotonic()
+            if (
+                cur != prev
+                and getattr(self, "_last_scanned_msg_files", None) == cur
+                and (now_locked - float(getattr(self, "_last_key_retry_at", 0.0) or 0.0)) < 5.0
+            ):
+                return
             current = self._collect_db_files()
             files_changed = current != self._db_files
             req_fn = getattr(self, "_required_key_rels", None)
@@ -2568,8 +2600,10 @@ class WeChatDB:
                     if _MSG_DB_RE.match(rel.replace(os.sep, "/")):
                         allowed_rels.add(rel)
             if not files_changed and not missing_required_msg:
+                self._last_scanned_msg_files = list(cur)
                 return
             self._last_key_retry_at = time.monotonic()
+            self._last_scanned_msg_files = list(cur)
             # Probe keys for newly discovered shards before publishing them into self._db_files.
             prev_files = self._db_files
             if files_changed:
@@ -2634,7 +2668,12 @@ class WeChatDB:
         self._sender_id_cache = None
         group_cache = getattr(self, "_group_sender_id_cache", None)
         if isinstance(group_cache, dict):
-            group_cache.clear()
+            cache_lock = getattr(self, "_group_sender_cache_lock", None)
+            if cache_lock is not None:
+                with cache_lock:
+                    group_cache.clear()
+            else:
+                group_cache.clear()
         try:
             names = os.listdir(self.workdir)
         except OSError:

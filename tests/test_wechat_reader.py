@@ -2156,6 +2156,57 @@ class RangeQueryTests(unittest.TestCase):
         reader3._convert_live_rows("g1@chatroom", "研发群", 5, [])
         self.assertEqual(reader3._live_seen, {})
 
+    def test_v30_wave53_quoted_media_labels_and_unkeyed_rollover_shard_scan_cooldown(self):
+        from pathlib import Path
+        from vendor.wechat4_db import _parse_appmsg_xml
+
+        # 1. Quoted image/voice/video/emoji AppMsg XML resolves to specific Chinese media tags.
+        for inner_xml, expected_tag in (
+            ("<msg><img md5='abc'/></msg>", "[图片]"),
+            ("<msg><voicemsg voicelength='3000'/></msg>", "[语音]"),
+            ("<msg><videomsg length='100'/></msg>", "[视频]"),
+            ("<msg><emoji md5='def'/></msg>", "[动画表情]"),
+        ):
+            xml = (
+                "<msg><appmsg><type>57</type><title>看看这个</title>"
+                f"<refermsg><displayname>张三</displayname><content>{inner_xml}</content></refermsg>"
+                "</appmsg></msg>"
+            )
+            lbl, text = _parse_appmsg_xml(xml)
+            self.assertEqual(lbl, "引用回复")
+            self.assertIn(expected_tag, text)
+
+        # 2. _refresh_db_files throttles repeated memory scans when an unkeyed/unmaterialized shard persists.
+        with tempfile.TemporaryDirectory() as tmp:
+            msg_dir = Path(tmp) / "db_storage" / "message"
+            msg_dir.mkdir(parents=True, exist_ok=True)
+            m0 = msg_dir / "message_0.db"
+            m1 = msg_dir / "message_1.db"
+            m0.write_bytes(b"\x00" * 4096)
+            m1.write_bytes(b"")  # brand-new 0-byte unmaterialized shard
+
+            extract_calls = {"n": 0}
+            db = WeChatDB.__new__(WeChatDB)
+            db.account_dir = tmp
+            db._db_files = [("message/message_0.db", str(m0), 4096)]
+            db._keys = {"message/message_0.db": b"k" * 32}
+            db._collect_db_files = lambda: [
+                ("message/message_0.db", str(m0), 4096),
+                ("message/message_1.db", str(m1), 0),
+            ]
+            db._key_works = lambda rel: rel == "message/message_0.db"
+            db._save_keys = lambda: None
+
+            def _fake_extract(required_rels=None):
+                extract_calls["n"] += 1
+                return {}
+
+            db.extract_keys = _fake_extract
+            db._refresh_db_files()
+            db._refresh_db_files()
+            db._refresh_db_files()
+            self.assertEqual(extract_calls["n"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
