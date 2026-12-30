@@ -2551,8 +2551,10 @@ class TestStatsAndPrivacy(unittest.TestCase):
             "atmosphere": {"mood": "高效协作", "score": 9, "note": "大家配合默契"},
         })
         self.assertIn("大家配合默契", html_out)
-        obs = summary_to_obsidian_markdown({"group_name": "群: [测试] #1", "core_summary": "ok"})
-        self.assertNotIn("群: [测试]", obs.split("---", 2)[1])
+        obs = summary_to_obsidian_markdown({"group_name": "研发群", "template_name": "工作: [测试] #1", "core_summary": "ok"})
+        tags_part = obs.split("tags:", 1)[1].split("---", 1)[0]
+        self.assertNotIn("[测试]", tags_part)
+        self.assertNotIn("#1", tags_part)
 
         # 6. anonymize_summary restricts 1-char CJK nickname so ordinary words ("大家") are not corrupted.
         anon = anonymize_summary({
