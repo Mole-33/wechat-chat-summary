@@ -378,7 +378,9 @@ def _create_single_instance_mutex():
     else:
         mutex_name = "Local\\WeChatAISummary-0E5F9A31"
     handle = kernel32.CreateMutexW(None, False, mutex_name)
-    already_exists = ctypes.get_last_error() == 183
+    last_error = ctypes.get_last_error()
+    # ERROR_ALREADY_EXISTS (183) or ERROR_ACCESS_DENIED (5, when elevated instance owns the mutex).
+    already_exists = (last_error == 183) or (not handle and last_error == 5)
     return handle, already_exists
 
 
@@ -387,6 +389,11 @@ def _close_mutex(mutex_handle) -> None:
         ctypes.windll.kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         ctypes.windll.kernel32.CloseHandle.restype = wintypes.BOOL
         ctypes.windll.kernel32.CloseHandle(mutex_handle)
+
+
+def _has_cli_flag(flag: str, argv: Optional[list] = None) -> bool:
+    args = list(sys.argv[1:] if argv is None else argv)
+    return flag in args
 
 
 def _parse_wait_pid(argv: Optional[list] = None) -> int:
@@ -476,6 +483,19 @@ def run() -> None:
         state.restore_saved_session_async()
 
         tray = None
+        cleanup_done = threading.Event()
+        start_in_tray = _has_cli_flag("--tray")
+        if getattr(sys, "frozen", False) and sys.platform == "win32":
+            # Auto-refresh stale HKCU Run autostart path after upgrading versioned single-file EXE.
+            try:
+                from core.autostart import autostart_status, set_autostart
+
+                auto_info = autostart_status()
+                if auto_info.get("enabled") and auto_info.get("stale"):
+                    set_autostart(True)
+                    LOGGER.info("已自动更新开机自启动注册路径至当前版本 EXE")
+            except Exception as exc:
+                LOGGER.debug("检查开机自启动路径失败（已忽略）：%s", exc)
         if sys.platform == "win32" and os.getenv("WECHAT_AI_SUMMARY_NO_BROWSER") != "1":
             try:
                 from core.tray import WindowsTrayIcon
@@ -495,21 +515,23 @@ def run() -> None:
                     on_open=lambda: launch_default_browser(dashboard_url),
                     on_logs=_open_logs_folder,
                     on_exit=_request_exit,
+                    cleanup_done=cleanup_done,
                 )
                 tray.start()
             except Exception as exc:
                 LOGGER.debug("启动系统托盘失败（已忽略）：%s", exc)
 
         try:
-            if not launch_default_browser(dashboard_url):
+            if start_in_tray and tray is not None:
+                LOGGER.info("开机静默驻留模式（--tray）：跳过自动打开浏览器，可双击系统托盘打开看板")
+            elif not launch_default_browser(dashboard_url):
                 show_error(f"无法自动打开默认浏览器，请手动访问：\n{dashboard_url}", log_path)
             while not state.should_exit:
                 state.wait_for_exit(5.0)
         finally:
-            if tray is not None:
-                tray.stop()
             _clear_instance_record(port)
-            # Stop accepting/serving HTTP requests BEFORE cleaning up state/temp dirs.
+            # Stop HTTP server and wipe decrypted temp copies BEFORE signaling WM_ENDSESSION cleanup_done
+            # so Windows shutdown never terminates the process with plaintext DB copies stranded on disk.
             try:
                 server.shutdown()
             finally:
@@ -522,6 +544,9 @@ def run() -> None:
             except Exception:
                 pass
             cleanup_stale_temp_artifacts(max_age_seconds=0.0)
+            cleanup_done.set()
+            if tray is not None and not getattr(tray, "ending_session", False):
+                tray.stop()
             LOGGER.info("应用已安全退出")
     finally:
         _close_mutex(mutex_handle)

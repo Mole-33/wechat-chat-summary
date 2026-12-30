@@ -84,13 +84,14 @@ try {
 from PyInstaller.utils.hooks import collect_all
 
 winotify_datas, winotify_binaries, winotify_hiddenimports = collect_all('winotify')
+zstd_datas, zstd_binaries, zstd_hiddenimports = collect_all('zstandard')
 
 a = Analysis(
     ['$RootPy/gui_app.py'],
     pathex=['$RootPy'],
-    binaries=winotify_binaries,
-    datas=[('$RootPy/gui/static', 'gui/static')] + winotify_datas,
-    hiddenimports=['winotify', 'core.tray', 'core.autostart', 'core.mcp_server'] + winotify_hiddenimports,
+    binaries=winotify_binaries + zstd_binaries,
+    datas=[('$RootPy/gui/static', 'gui/static')] + winotify_datas + zstd_datas,
+    hiddenimports=['winotify', 'zstandard', 'core.tray', 'core.autostart', 'core.mcp_server'] + winotify_hiddenimports + zstd_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -109,7 +110,7 @@ exe_dir = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -124,7 +125,7 @@ coll = COLLECT(
     a.binaries,
     a.datas,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     name='$Name',
 )
@@ -139,7 +140,7 @@ exe_onefile = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     runtime_tmpdir=None,
     console=False,
@@ -157,7 +158,11 @@ exe_onefile = EXE(
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller 统一构建（便携目录版 + 单文件 EXE）失败" }
 
     $Target = Join-Path $ProjectRoot "dist\$Name"
-    Copy-Item -LiteralPath "README.md","Changelog.txt","LICENSE","THIRD_PARTY_NOTICES.md" -Destination $Target -Force
+    $ZstdFiles = Get-ChildItem -LiteralPath (Join-Path $Target "_internal") -Recurse -File -Filter "*zstd*" -ErrorAction SilentlyContinue
+    if (-not $ZstdFiles) {
+        throw "构建校验失败：dist\$Name\_internal 缺少 zstandard 模块，微信 4.x 压缩消息将无法解压"
+    }
+    Copy-Item -LiteralPath "README.md","README.en.md","Changelog.txt","LICENSE","THIRD_PARTY_NOTICES.md" -Destination $Target -Force
     Copy-Item -LiteralPath "vendor\LICENSE.wechatauto-replica" -Destination $Target -Force
     foreach ($PrivateName in @("data", "reports", "exports", "logs", ".secrets")) {
         $PrivatePath = Join-Path $Target $PrivateName
