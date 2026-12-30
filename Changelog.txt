@@ -308,3 +308,23 @@ v1.14 全仓库 P0/P1 深度根因修复、中文热词恢复、省 Token 强化
   - 修复多群总结期间 `_group_steps` 并发修改与 `/api/summary/job` 序列化竞态（移出共享字典并在快照中过滤内部 `_` 字段）；`/api/settings/chat-scope` 与 3 个 MCP 读取工具统一接入 `_db_read_guard()` 读写锁；切换微信账号自动清空前账号实时流与总结缓存；`export_messages_bytes()` 提前释放 `rows` 降低导出峰值内存。
   - `core/mcp_server.py` 为全部 9 个工具补齐 MCP `2025-03-26` `annotations`（`readOnlyHint` / `destructiveHint` / `openWorldHint`），支持 `initialize` 协议版本协商、全量无 `id` JSON-RPC 通知合规静音及超 32 条批处理明确返回 `-32600` 错误。
   - 前端修复会话历史切换 5 秒后被轮询拉回最新任务、「重新生成跨群联合总览」未传 `force_refresh: true`、记录导出报错跳转整页冲毁看板（改为 `fetch` + `_downloadBlobFile`）、搜索关键词高亮破坏 `&amp;`/`&lt;` HTML 实体、资源「加载更多」清空分类计数、以及断开/切换账号与取消私聊时的私密问答缓存与 Phantom 选中数残留。
+
+v1.15 二阶深度工程加固、OOXML 极速流式导出、SQLite 写提速与全链路稳定性收口
+
+- **微信 4.x 底层精准解析、WAL 校验与 SQLite 5–20x 写入提速**（`vendor/wechat4_db.py`、`listeners/wechat4_reader.py`、`core/storage.py`、`core/stats_engine.py`、`core/models.py`）：
+  - 群聊消息改为优先解析正文内嵌 `wxid_xxx:\n` 发送人前缀（消除分片局部 `real_sender_id in (2, 3)` 误判为本人发言）；WAL 合并补齐魔数/页大小与累计校验和（`s0, s1`）验证并改为 256 帧（1 MiB）分块流式读取；Zstd 解压新增 `stream_reader` 流式回退兼容 >256 KiB 合并转发记录；修复 48 字节 `key+salt` 页 1 头判断与显式盐去重、`_sync_decrypted_file()` 缩表再扩表页标签对齐与 `_refresh_db_files()` 仅扫必需库键；补齐微信视频号（`type=51`）、群接龙（`type=53`）、视频号直播（`type=63`）、文件上传（`type=74`）及系统提示（`10002`）解析与动态 `get_sessions()` 兼容。
+  - 实时轮询水位改为 `(gen_key, since_seq)` 并在读取失败时回滚，避免空结果推进水位导致漏读；`_open()` 回退解密保留页标签且支持 `wal_salt=""` 直接从帧 0 合并；`close()` 获取全部分片写锁防并发关闭竞态；私聊会话跳过冗余群成员查询。
+  - `StorageManager` 写事务内启用 `PRAGMA synchronous = NORMAL`（批量统计写入提速 5x–20x），`init_db()` 串行化并补齐忙等待重试，`_read_snapshot()` 增加 `SQLITE_BUSY` 重试，`get_storage_stats()` 不再因瞬时锁库误报损坏，`get_meta_by_prefixes()` 改 B-tree 区间前缀精确查找并新增日期/话题联合索引。
+  - 统计与热词引擎支持 3–4 字中文词条剥离首尾助词（「发版了」→「发版」、「的接口」→「接口」），过滤 `[聊天记录]`/`[视频号]`/`KB`/`MB`/`GB` 噪声；`extract_interactions()` 排除邮箱并兼容含空格多词英文昵称（`@Alex Chen`）；`is_system_message()` 识别 `msg_type="系统消息"`；`ChatMessage.word_count` 改用 `rfind("[引用 ")` 避免正文含 `[引用 ` 被误截断。
+- **OOXML 模板直写极速导出、省 Token 强化、AI 网关提速与 Webhook 防重推**（`core/reporter.py`、`core/summarizer.py`、`core/ai_client.py`、`core/webhook.py`）：
+  - 大数据量 Excel 导出（>800 行）升级为 OOXML 模板压缩包直写流式生成 Sheet 3（大群导出再提速 15x–30x、内存直降 ~70%，完整保留 Sheet 1 合并单元格与自动筛选），同时清除 XML 非法非字符 `U+FFFE`/`U+FFFF` 与孤立代理项。
+  - 压缩前先行脱敏 PII（杜绝 `[重复前文]` 泄漏原始隐私），邮箱与密钥正则改为 ASCII 边界并覆盖中文紧邻场景与 `sk_`/`AIza`/`github_pat_`；合法 JSON 优先直解析（修复正文含 Markdown 代码围栏被截断），截断抢救兼容字符串数组且在已有丰富字段时跳过冗余付费修复请求，最终合并放宽 `max_tokens` 至 1500；400/422/429/敏感词拦截改为快速失败，说话人别名改为首次出现顺序分配以最大化跨时段分片缓存命中；跨群联合总览自动放宽长上下文单批上限并零 Token 汇总标注来源群的 `about_me`；修复 HTML 报告渲染 `atmosphere.note`、非法 IPv6 URL 容错、Obsidian YAML 标签净化及单字中文昵称匿名化不破坏日常词汇。
+  - `CompatibleAIClient` 新增按 `(base_url, model)` 缓存已拒绝参数（第 2 段起免重复 HTTP 400/422 往返）、通义千问 Qwen3 自动注入 `enable_thinking: False` 避免思考模式拖慢总结与烧 Token、扩展推理模型识别（`qwq` / `glm-z1` / `gemini-2.5` / `-thinking` / `-reasoner` / `-r1`）、严格尊重用户显式 `max_concurrency`、重试空响应体、兼容 Gemini 列表型错误信封并在连接池 `select` 异常时安全关闭失效套接字。
+  - `core/webhook.py` 对 `TimeoutError`/DNS/TLS 错误不再重试（杜绝群机器人重复刷屏），修复飞书 `code: null` + `StatusCode != 0` 静默吞错、钉钉签名 URL 改用 `urlsplit` 保留锚点与去重参数并补齐 Markdown 双空格硬换行、修复飞书二级标题重复加粗 `****`。
+- **服务端 Keep-Alive/UAC 交接、DPAPI 事务回滚、MCP/前端打磨与构建双冒烟**（`gui/server.py`、`gui_app.py`、`core/secure_settings.py`、`core/mcp_server.py`、`gui/static/app.js`、`gui/static/style.css`、`gui/static/index.html`、`tools/build_portable.ps1`、`.github/workflows/release.yml`）：
+  - 管理员提权重启（`/api/wechat/relaunch-admin`）规范 `ShellExecuteW` 64 位类型签名并透传 `--wait-pid`，新进程等待旧进程释放互斥锁与端口并在等待循环中重新夺取单实例互斥锁，消除提权重启偶发「另一个实例正在启动」报错。
+  - 本地 HTTP/1.1 服务支持有界 `Transfer-Encoding: chunked` 请求体解码，提前拒绝（401/403/超长体）主动发送 `Connection: close` 防长连接错帧，响应头发出后异常不再重复写响应；`select_groups()` 保留监控中既有群聊实时水位不回退；取消任务后严格拦截竞态回写，单群重试同步清理跨群联合总览缓存并剥离内部 `_` 字段。
+  - `SettingsStore.set_webhook()` 与 `set_mcp()` 修复 DPAPI 保存失败时先污染内存配置的缺陷，确保凭据与 JSON 配置严格原子回滚。
+  - `core/mcp_server.py` 补齐中文紧邻新前缀密钥脱敏、严格解析字符串型布尔参数（`"false"`/`"0"` 不再误判为 `True`）、支持单数字日期（`2026-9-5`）、`get_recent_messages` 返回含日期的完整时间字符串、`summarize_group` 透传退出取消信号。
+  - 前端修复首次加载自定义模板被覆盖重置、多处任务完成后同步 `seenLatestJobId`、热词/互动/离线话题点击检索自动清空残留发言人筛选、消息导出增加按钮防重入与时间倒挂校验及 403 会话失效提示、设置弹窗粘性标题栏顶部裁切修复与无障碍标签补全。
+  - `tools/build_portable.ps1` 改为生成单一共享 `build\WeChatAISummary.spec` 复用一次 `Analysis` + `PYZ` 同时产出便携目录 ZIP 与单文件 EXE（打包提速 ~40% 且仓库根目录零 `.spec` 残留）；`.github/workflows/release.yml` 新增便携 ZIP 解压实机冒烟测试与单文件 EXE 双重门禁。
