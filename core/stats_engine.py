@@ -34,7 +34,7 @@ _SYSTEM_REGEXES = (
 
 _URL_RE = re.compile(r"https?://\S+", re.I)
 _PLACEHOLDER_RE = re.compile(r"\[(?:图片|语音|视频|视频号|动画表情|表情|链接|文件|位置|红包|音视频通话|通话|系统消息|小程序|群公告|转发聊天记录|聊天记录|笔记)[^\]]*\]")
-_QUOTE_BLOCK_RE = re.compile(r"\[引用\s+(?:[^\[\]]|\[[^\[\]]*\])*\]")
+_QUOTE_BLOCK_RE = re.compile(r"\[引用\s+(?:(?:[^\[\]]|\[[^\[\]]*\])*\]|[^\n]*\]$)")
 _MENTION_RE = re.compile(r"(?<![A-Za-z0-9._%+\-])@[^\s\u2005]{1,32}")
 _QUOTE_TARGET_RE = re.compile(r"\[引用\s+([^:\]]{1,40})(?::|\])")
 _AT_TARGET_RE = re.compile(r"(?<![A-Za-z0-9._%+\-])@([^\s\u2005@，,。!！?？:：;；]{1,24})")
@@ -172,12 +172,13 @@ def extract_hot_words(messages: List[ChatMessage], top_n: int = 12) -> List[Dict
             limit_len = min(run_len, 40)
             for n in (2, 3):
                 for i in range(0, limit_len - n + 1):
+                    c0 = run[i]
+                    if c0 in _STOP_EDGE_CHARS or run[i + n - 1] in _STOP_EDGE_CHARS:
+                        continue
+                    if c0 == run[i + 1] and (n == 2 or run[i + 1] == run[i + 2]):
+                        continue
                     gram = run[i : i + n]
                     if gram in _HOT_WORD_STOPWORDS:
-                        continue
-                    if gram[0] in _STOP_EDGE_CHARS or gram[-1] in _STOP_EDGE_CHARS:
-                        continue
-                    if gram[0] == gram[1] and (n == 2 or gram[1] == gram[2]):
                         continue
                     if gram not in seen_in_msg:
                         seen_in_msg.add(gram)
@@ -210,16 +211,21 @@ def extract_hot_words(messages: List[ChatMessage], top_n: int = 12) -> List[Dict
             continue
         merged[w] = c
 
-    ranked = sorted(
+    import heapq
+
+    top_limit = max(1, int(top_n or 12))
+    ranked = heapq.nsmallest(
+        top_limit,
         ((w, c) for w, c in merged.items() if c >= 2),
         key=lambda item: (-item[1], -len(item[0]), item[0]),
     )
     if not ranked and len(messages) >= 2:
-        ranked = sorted(
-            ((w, c) for w, c in [(w, t) for w, _b, t in canonical_en.values()] + list(ngram_counts.items())),
+        ranked = heapq.nsmallest(
+            top_limit,
+            [(w, t) for w, _b, t in canonical_en.values()] + list(ngram_counts.items()),
             key=lambda item: (-item[1], -len(item[0]), item[0]),
         )
-    return [{"word": w, "count": int(c)} for w, c in ranked[: max(1, int(top_n or 12))]]
+    return [{"word": w, "count": int(c)} for w, c in ranked]
 
 
 class StatsEngine:

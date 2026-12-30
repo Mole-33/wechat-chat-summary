@@ -2568,6 +2568,33 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertIn("@成员A", anon["core_summary"])
         self.assertEqual(anon["action_items"][0]["owner"], "成员A、成员B")
 
+    def test_v116_wave34_storage_integrity_non_corrupt_raises_and_truncated_quote_strip(self):
+        import sqlite3
+        from unittest.mock import patch
+        from core.models import ChatMessage
+        from core.stats_engine import extract_hot_words, extract_interactions
+        from core.storage import StorageManager
+
+        # 1. check_integrity raises on non-corruption OperationalError instead of returning False and wiping healthy DB.
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "healthy.db"
+            sm = StorageManager(db_path=db_path)
+            with patch.object(sm, "_get_connection", side_effect=sqlite3.OperationalError("unable to open database file")):
+                with self.assertRaises(sqlite3.OperationalError):
+                    sm.check_integrity()
+            self.assertFalse(sm.recovered_from_corruption)
+
+        # 2. Truncated trailing quote with unclosed inner '[' is stripped from hotwords and @mentions.
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, i), "研发群", "张三", "收到发版 [引用 李四: 请看 [未闭合标题 @王五…]", sender_id="u1")
+            for i in range(3)
+        ]
+        hw = {item["word"] for item in extract_hot_words(msgs, top_n=10)}
+        self.assertNotIn("未闭合", hw)
+        pairs = {(p["from"], p["to"]) for p in extract_interactions(msgs)}
+        self.assertIn(("张三", "李四"), pairs)
+        self.assertNotIn(("张三", "王五"), pairs)
+
 
 if __name__ == "__main__":
     unittest.main()

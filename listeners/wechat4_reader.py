@@ -245,6 +245,10 @@ class EphemeralWeChatDB(WeChatDB):
         if not hasattr(self, "_shard_locks_guard"):
             self._shard_locks_guard = threading.Lock()
             self._shard_locks: Dict[str, _ShardRWLock] = {}
+        if not hasattr(self, "_polled_gen_lock"):
+            self._polled_gen_lock = threading.Lock()
+        if not hasattr(self, "_closed"):
+            self._closed = False
         if not hasattr(self, "_tls"):
             self._tls = threading.local()
 
@@ -273,8 +277,9 @@ class EphemeralWeChatDB(WeChatDB):
                 self._dirty_wal_pages.pop(rel, None)
                 self._stamp_cache.pop(rel, None)
                 self._shard_tables_cache.pop(rel, None)
-                for key in [k for k in self._polled_shard_gen if k[0] == rel]:
-                    self._polled_shard_gen.pop(key, None)
+                with self._polled_gen_lock:
+                    for key in [k for k in self._polled_shard_gen if k[0] == rel]:
+                        self._polled_shard_gen.pop(key, None)
                 dst = os.path.join(self.workdir, rel.replace(os.sep, "__"))
                 for target in (dst, dst + ".stamp", dst + "-wal", dst + "-shm"):
                     try:
@@ -296,7 +301,8 @@ class EphemeralWeChatDB(WeChatDB):
         try:
             self._page_tags.clear()
             self._dirty_wal_pages.clear()
-            self._polled_shard_gen.clear()
+            with self._polled_gen_lock:
+                self._polled_shard_gen.clear()
             self._stamp_cache.clear()
             self._shard_tables_cache.clear()
             super()._invalidate_cache()
@@ -393,6 +399,16 @@ class EphemeralWeChatDB(WeChatDB):
     def _snapshot_wal_consistent(self, rel: str, snap_wal: str, expected_main: tuple) -> Optional[tuple]:
         """Copy only the small -wal file (~4 MiB) and confirm no concurrent checkpoint occurred.
 
+    def _snapshot_wal_consistent(
+        self,
+        rel: str,
+        snap_wal: str,
+        expected_main: tuple,
+        *,
+        expected_salt: Optional[bytes] = None,
+    ) -> Optional[tuple]:
+        """Copy the tiny -wal file only while main file and WAL salt remain stable.
+
         Note: WeChat 4.x (WCDB) pre-allocates persistent -wal files to 4 MiB
         (4,194,304 bytes = 32 + 1018*4120 + 112 trailing padding bytes), so we
         MUST NOT require ``(wal_size - 32) % 4120 == 0``; ``_merge_wal`` reads
@@ -405,6 +421,8 @@ class EphemeralWeChatDB(WeChatDB):
             try:
                 before = self._source_generation(rel)
                 if before[:2] != expected_main or before[3] < self.WAL_HEADER_SZ:
+                    return None
+                if expected_salt is not None and before[4] != expected_salt:
                     return None
                 shutil.copyfile(wal_path, snap_wal)
                 after = self._source_generation(rel)
@@ -434,6 +452,8 @@ class EphemeralWeChatDB(WeChatDB):
            copy) followed by small WAL snapshot merge.
         """
         self._ensure_ephemeral_state()
+        if self._closed:
+            raise RuntimeError("数据库连接已关闭")
         if rel not in self._keys:
             return super()._open(rel)
 
@@ -487,6 +507,8 @@ class EphemeralWeChatDB(WeChatDB):
         rw.acquire_read()
         fast_handed_off = False
         try:
+            if self._closed:
+                raise RuntimeError("数据库连接已关闭")
             cached_entry = self._stamp_cache.get(rel)
             current_fast = None
             if cached_entry is not None and os.path.exists(dst):
@@ -505,6 +527,8 @@ class EphemeralWeChatDB(WeChatDB):
         rw.acquire_write()
         handed_off = False
         try:
+            if self._closed:
+                raise RuntimeError("数据库连接已关闭")
             current = self._source_generation(rel)
             # 路径 1 & 2：缓存完全一致（瞬时复用）或仅 WAL 同世代增长（毫秒级增量合并）。
             if os.path.exists(dst) and stamp_path.exists():
@@ -539,14 +563,16 @@ class EphemeralWeChatDB(WeChatDB):
                         if current[3] >= info.wal_size and current[3] > self.WAL_HEADER_SZ:
                             snap_wal = f"{dst}.wal.{os.getpid()}.{threading.get_ident()}.tmp"
                             try:
-                                wal_gen = self._snapshot_wal_consistent(rel, snap_wal, current[:2])
-                                if wal_gen is not None:
+                                wal_gen = self._snapshot_wal_consistent(
+                                    rel, snap_wal, current[:2], expected_salt=current[4],
+                                )
+                                if wal_gen is not None and wal_gen[4] == current[4]:
                                     dirty = self._dirty_wal_pages.setdefault(rel, set())
-                                    start_frame = info.applied if info.wal_salt == current_salt_hex else 0
+                                    start_frame = info.applied if info.wal_salt == wal_gen[4].hex() else 0
                                     applied = self._merge_wal(
                                         dst, snap_wal, key, start_frame, touched_pages=dirty,
                                     )
-                                    if self._check_merged(dst):
+                                    if applied >= 0 and self._check_merged(dst):
                                         write_stamp(wal_gen, applied)
                                         rw.downgrade_write_to_read()
                                         handed_off = True
@@ -688,10 +714,6 @@ class EphemeralWeChatDB(WeChatDB):
         for rel in ordered:
             shard_mtime = self._shard_last_mtime(rel)
             if rows and best_create_time > 0 and shard_mtime > 0 and (shard_mtime + 300.0) < best_create_time:
-                try:
-                    self._polled_shard_gen[(rel, user)] = self._source_generation(rel)[:5]
-                except OSError:
-                    pass
                 continue
             for attempt in (0, 1):
                 conn = None
@@ -708,18 +730,23 @@ class EphemeralWeChatDB(WeChatDB):
                             ct = int(r["create_time"] or 0)
                             if ct > best_create_time:
                                 best_create_time = ct
-                    try:
-                        self._polled_shard_gen[(rel, user)] = self._source_generation(rel)[:5]
-                    except OSError:
-                        pass
                     break
                 except sqlite3.DatabaseError as exc:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conn = None
                     if attempt or "malformed" not in str(exc).lower():
                         raise
                     self._invalidate_cache(rel)
                 finally:
                     if conn is not None:
-                        conn.close()
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
         if not rows:
             return []
         rows.sort(key=lambda r: r["sort_seq"], reverse=True)
@@ -737,6 +764,8 @@ class EphemeralWeChatDB(WeChatDB):
             return {}
         rels = self._message_dbs()
         changed_by_rel: List[Tuple[str, tuple, List[str]]] = []
+        with self._polled_gen_lock:
+            polled_snapshot = dict(self._polled_shard_gen)
         for rel in rels:
             try:
                 gen_key = self._source_generation(rel)[:5]
@@ -747,16 +776,15 @@ class EphemeralWeChatDB(WeChatDB):
                 if not gen_key:
                     users_needed.append(user)
                     continue
-                prev_mark = self._polled_shard_gen.get((rel, user))
+                prev_mark = polled_snapshot.get((rel, user))
                 if (
                     isinstance(prev_mark, tuple)
                     and len(prev_mark) == 2
                     and isinstance(prev_mark[0], tuple)
                     and isinstance(prev_mark[1], int)
+                    and prev_mark[0] == gen_key
+                    and prev_mark[1] <= clean[user]
                 ):
-                    if prev_mark[0] == gen_key and prev_mark[1] <= clean[user]:
-                        continue
-                elif prev_mark == gen_key:
                     continue
                 users_needed.append(user)
             if users_needed:
@@ -786,28 +814,39 @@ class EphemeralWeChatDB(WeChatDB):
                                 include_media_cols=False,
                             )
                         )
-                    if gen_key:
-                        cached_stamp = self._stamp_cache.get(rel)
-                        # Do not mark shard as polled at gen_key if _open() fell back to a WAL-less snapshot.
-                        if cached_stamp is None or cached_stamp[0] == gen_key:
-                            for user in users_needed:
-                                completed_marks.append((rel, user, gen_key))
+                    cached_stamp = self._stamp_cache.get(rel)
+                    # Record the exact generation confirmed by _open() (never post-query live stat or WAL-less fallback).
+                    if cached_stamp is not None and (not gen_key or cached_stamp[0] == gen_key):
+                        opened_gen = cached_stamp[0]
+                        for user in users_needed:
+                            completed_marks.append((rel, user, opened_gen))
                     break
                 except sqlite3.DatabaseError as exc:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conn = None
                     if attempt or "malformed" not in str(exc).lower():
                         raise
                     self._invalidate_cache(rel)
                 finally:
                     if conn is not None:
-                        conn.close()
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
 
         result: Dict[str, List[dict]] = {}
         for user in clean:
             rows = rows_by_user[user]
             rows.sort(key=lambda row: (row["sort_seq"], row["local_id"]))
             result[user] = self._msg_rows_to_dicts(rows, user)
-        for rel, user, gen_key in completed_marks:
-            self._polled_shard_gen[(rel, user)] = (gen_key, clean[user])
+        if completed_marks:
+            with self._polled_gen_lock:
+                for rel, user, opened_gen in completed_marks:
+                    self._polled_shard_gen[(rel, user)] = (opened_gen, clean[user])
         return result
 
     def _prewarm_shards_parallel(
@@ -1077,26 +1116,34 @@ class WeChat4Reader:
     def close(self) -> None:
         with self._lock:
             if self.db is not None:
-                # Drain any active per-shard readers/writers before clearing keys & removing temp workdir.
+                # Mark DB closed first so in-flight readers fail cleanly without spawning tasklist.exe.
                 locks_guard = getattr(self.db, "_shard_locks_guard", None)
                 shard_locks = getattr(self.db, "_shard_locks", None)
                 ordered_locks = []
                 if locks_guard is not None and isinstance(shard_locks, dict):
                     with locks_guard:
+                        self.db._closed = True
                         ordered_locks = [
                             shard_locks[k]
                             for k in sorted(shard_locks)
                             if isinstance(shard_locks[k], _ShardRWLock)
                         ]
+                else:
+                    self.db._closed = True
                 for rw in ordered_locks:
                     rw.acquire_write()
                 try:
                     self.db._keys.clear()
                     self.db.master_key = None
+                    polled_lock = getattr(self.db, "_polled_gen_lock", None)
                     for attr in ("_page_tags", "_dirty_wal_pages", "_polled_shard_gen", "_stamp_cache", "_shard_tables_cache", "_group_sender_id_cache"):
                         mapping = getattr(self.db, attr, None)
                         if isinstance(mapping, dict):
-                            mapping.clear()
+                            if attr == "_polled_shard_gen" and polled_lock is not None:
+                                with polled_lock:
+                                    mapping.clear()
+                            else:
+                                mapping.clear()
                     self.db = None
                 finally:
                     for rw in reversed(ordered_locks):
@@ -1240,8 +1287,12 @@ class WeChat4Reader:
             and str(row.get("sender_username") or "").strip() not in members
         }
         if unknown:
-            members = self._members(group_id, force=True)
-            unknown = {username for username in unknown if username not in members}
+            with self._lock:
+                age = time.monotonic() - self._member_cache_time.get(group_id, 0.0)
+            # Skip redundant 2nd contact.db open if _members() already returned populated members <1s ago.
+            if not members or age >= 1.0:
+                members = self._members(group_id, force=True)
+                unknown = {username for username in unknown if username not in members}
         if unknown:
             db = self._require_db()
             fallback = db.get_nicknames(unknown)
@@ -1297,7 +1348,12 @@ class WeChat4Reader:
             db = self._require_db()
         if members is None:
             members = self._members(group_id)
-        if row.get("is_self") or row.get("sender_id") in (2, "2", 3, "3"):
+        is_self_flag = row.get("is_self")
+        if is_self_flag is True or (
+            is_self_flag is None
+            and not row.get("sender_username")
+            and row.get("sender_id") in (2, "2", 3, "3")
+        ):
             sender_id, self_nickname = self_identity if self_identity is not None else self._self_identity(db)
             sender = members.get(sender_id) or self_nickname or "我"
         elif (is_private if is_private is not None else (group_id in getattr(self, "_private_chat_ids", ()))) :
@@ -1379,25 +1435,29 @@ class WeChat4Reader:
         is_private = group_id in getattr(self, "_private_chat_ids", ())
         self_ident = self._self_identity(db)
         total = max(len(rows), 1)
+        row_count = len(rows)
         convert = self._convert
+        messages: List[ChatMessage] = []
+        append_msg = messages.append
         if progress:
-            messages: List[ChatMessage] = []
-            append_msg = messages.append
-            for index, row in enumerate(rows, 1):
+            for idx in range(row_count):
+                row = rows[idx]
+                rows[idx] = None  # Release raw dict immediately to cut peak RAM on 100K+ ranges.
                 append_msg(convert(
                     group_id, group_name, row, members,
                     db=db, is_private=is_private, self_identity=self_ident,
                 ))
+                index = idx + 1
                 if index == total or index % 1000 == 0:
-                    progress(70 + round(index / total * 30), f"正在解析聊天记录 {index}/{len(rows)}")
+                    progress(70 + round(index / total * 30), f"正在解析聊天记录 {index}/{row_count}")
         else:
-            messages = [
-                convert(
+            for idx in range(row_count):
+                row = rows[idx]
+                rows[idx] = None
+                append_msg(convert(
                     group_id, group_name, row, members,
                     db=db, is_private=is_private, self_identity=self_ident,
-                )
-                for row in rows
-            ]
+                ))
         rows.clear()
         return messages
 
@@ -1542,7 +1602,13 @@ class WeChat4Reader:
                     else:
                         self._live_seen[group_id] = previous
             polled = getattr(db, "_polled_shard_gen", None)
+            polled_lock = getattr(db, "_polled_gen_lock", None)
             if isinstance(polled, dict):
-                for k in [k for k in list(polled) if isinstance(k, tuple) and len(k) == 2 and k[1] in group_map]:
-                    polled.pop(k, None)
+                if polled_lock is not None:
+                    with polled_lock:
+                        for k in [k for k in list(polled) if isinstance(k, tuple) and len(k) == 2 and k[1] in group_map]:
+                            polled.pop(k, None)
+                else:
+                    for k in [k for k in list(polled) if isinstance(k, tuple) and len(k) == 2 and k[1] in group_map]:
+                        polled.pop(k, None)
             raise
