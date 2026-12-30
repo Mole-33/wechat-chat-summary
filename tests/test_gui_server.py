@@ -2992,6 +2992,7 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
     def test_v115_wave31_chunked_keepalive_rollback_handoff_and_frontend_contracts(self):
         import http.client
         import tempfile
+        from pathlib import Path
         import gui_app
         from core.secure_settings import SettingsStore
 

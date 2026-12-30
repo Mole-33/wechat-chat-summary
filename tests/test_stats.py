@@ -2444,6 +2444,7 @@ class TestStatsAndPrivacy(unittest.TestCase):
             self.assertNotIn("LAST_SUMMARY:g2", got)
 
     def test_v115_wave30_ooxml_stream_excel_pii_fenced_json_about_me_and_html_note(self):
+        import json
         import openpyxl
         from core.models import ChatMessage, GroupDailySummary, MemberDailyStat
         from core.reporter import ReportGenerator, STREAM_EXCEL_THRESHOLD
