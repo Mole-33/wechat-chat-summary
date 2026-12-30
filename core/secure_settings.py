@@ -505,24 +505,23 @@ class SettingsStore:
             norm_kind = str(kind or self._settings.get("webhook_kind") or "wecom").strip().lower()
             if norm_kind not in WEBHOOK_KINDS:
                 raise ValueError("不支持的 Webhook 平台类型")
-            self._settings["webhook_kind"] = norm_kind
-            if auto_schedule is not None:
-                self._settings["webhook_auto_schedule"] = bool(auto_schedule)
-            if notify_watch is not None:
-                self._settings["watch_notify_webhook"] = bool(notify_watch)
 
+            validated_url: Optional[str] = None
+            if not clear_url and url is not None and str(url).strip():
+                validated_url = validate_webhook_url(str(url).strip())
+
+            # Snapshot secrets BEFORE any mutation so DPAPI save failure rolls back cleanly without corrupting state.
+            prev_secrets = dict(self._secrets)
             secret_changed = False
             if clear_url:
                 if self._secrets.pop("webhook_url", None) is not None:
                     secret_changed = True
                 if self._secrets.pop("webhook_secret", None) is not None:
                     secret_changed = True
-            elif url is not None and str(url).strip():
-                validated = validate_webhook_url(str(url).strip())
-                self._secrets["webhook_url"] = validated
+            elif validated_url is not None:
+                self._secrets["webhook_url"] = validated_url
                 secret_changed = True
 
-            prev_secrets = dict(self._secrets)
             if clear_secret or secret == "":
                 if self._secrets.pop("webhook_secret", None) is not None:
                     secret_changed = True
@@ -536,6 +535,11 @@ class SettingsStore:
                 except Exception:
                     self._secrets = prev_secrets
                     raise
+            self._settings["webhook_kind"] = norm_kind
+            if auto_schedule is not None:
+                self._settings["webhook_auto_schedule"] = bool(auto_schedule)
+            if notify_watch is not None:
+                self._settings["watch_notify_webhook"] = bool(notify_watch)
             self._save_settings()
             return {
                 "webhook_kind": norm_kind,
@@ -563,13 +567,10 @@ class SettingsStore:
         rotate_token: bool = False,
     ) -> Dict[str, Any]:
         with self._lock:
-            if enabled is not None:
-                self._settings["mcp_enabled"] = bool(enabled)
-            if redact_pii is not None:
-                self._settings["mcp_redact_pii"] = bool(redact_pii)
+            next_enabled = bool(enabled) if enabled is not None else bool(self._settings.get("mcp_enabled", False))
             prev_secrets = dict(self._secrets)
             secret_changed = False
-            if rotate_token or (self._settings.get("mcp_enabled") and not self._secrets.get("mcp_token")):
+            if rotate_token or (next_enabled and not self._secrets.get("mcp_token")):
                 self._secrets["mcp_token"] = secrets.token_urlsafe(24)
                 secret_changed = True
             if secret_changed:
@@ -578,6 +579,10 @@ class SettingsStore:
                 except Exception:
                     self._secrets = prev_secrets
                     raise
+            if enabled is not None:
+                self._settings["mcp_enabled"] = next_enabled
+            if redact_pii is not None:
+                self._settings["mcp_redact_pii"] = bool(redact_pii)
             self._save_settings()
             return {
                 "mcp_enabled": bool(self._settings.get("mcp_enabled", False)),

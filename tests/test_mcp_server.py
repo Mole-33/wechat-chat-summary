@@ -313,6 +313,36 @@ class TestMCPServer(unittest.TestCase):
         r_batch = handle_mcp_payload(mgr, oversized)
         self.assertEqual(r_batch["error"]["code"], -32600)
 
+    def test_v115_wave31_bool_args_short_dates_datetime_str_and_cjk_secret_scrub(self):
+        from core.mcp_server import _parse_bool_arg, _parse_iso_or_default, _scrub_mcp_error
+
+        # 1. CJK-adjacent sk_/AIza/github_pat_ keys scrubbed cleanly.
+        scrubbed = _scrub_mcp_error("失败sk_live_1234567890abcdef和AIzaSyA1234567890abcdefghijk测试")
+        self.assertNotIn("sk_live_1234567890abcdef", scrubbed)
+        self.assertNotIn("AIzaSyA1234567890abcdefghijk", scrubbed)
+
+        # 2. String boolean "false"/"0" parses as False instead of bool("false") == True.
+        self.assertFalse(_parse_bool_arg("false", True))
+        self.assertFalse(_parse_bool_arg("0", True))
+        self.assertTrue(_parse_bool_arg("true", False))
+
+        # 3. Single-digit dates like "2026-9-5" parse cleanly, and get_recent_messages returns full datetime_str.
+        dt_end = _parse_iso_or_default("2026-9-5", datetime(2026, 9, 1), is_end=True)
+        self.assertEqual(dt_end, datetime(2026, 9, 5, 23, 59, 59))
+
+        mgr = self._make_manager()
+        r_msgs = handle_mcp_request(mgr, {
+            "jsonrpc": "2.0", "id": 501, "method": "tools/call",
+            "params": {
+                "name": "get_recent_messages",
+                "arguments": {"group_id": "g1@chatroom", "start": "2026-9-1", "end": "2026-9-30"},
+            },
+        })
+        self.assertFalse(r_msgs["result"].get("isError"))
+        parsed_msgs = json.loads(r_msgs["result"]["content"][0]["text"])
+        if parsed_msgs["messages"]:
+            self.assertIn("-", parsed_msgs["messages"][0]["time"])
+
 
 if __name__ == "__main__":
     unittest.main()

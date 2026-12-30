@@ -77,7 +77,7 @@
           <div class="step-title"><span class="step-chip">1</span><h2>连接微信账号</h2></div>
           <span id="accountState" class="badge badge-gray">未连接</span>
         </div>
-        <label>本机微信账号</label>
+        <label for="accountSelect">本机微信账号</label>
         <div class="inline-controls">
           <select id="accountSelect" class="form-control"><option>正在检测…</option></select>
           <button id="btnReloadAccounts" type="button" class="btn btn-secondary">刷新</button>
@@ -321,7 +321,7 @@
             <div id="resourceResults" class="search-results hidden"></div>
           </div>
 
-          <div id="tabPanePaste" class="tab-pane hidden">
+          <div id="tabPanePaste" class="tab-pane hidden" role="tabpanel" aria-labelledby="tabBtnPaste">
             <div class="paste-controls">
               <input id="pasteTitleInput" class="form-control" placeholder="主题名称（可选，如：客户私聊记录 / 周会纪要）" aria-label="粘贴文本主题" autocomplete="off">
               <textarea id="pasteTextInput" class="form-control paste-textarea" rows="5" placeholder="粘贴任意微信复制的聊天记录、转发记录、私聊或会议纪要（无需连接微信即可总结；复用上方已选 AI 平台、模板与脱敏开关）"></textarea>

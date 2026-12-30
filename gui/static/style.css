@@ -865,9 +865,9 @@ select.form-control{cursor:pointer}
 #statsPanel .panel-header .inline-controls{flex-wrap:wrap}
 #statsGroup{width:auto;min-width:140px;max-width:240px}
 .dialog-card>.panel-header{
-  position:sticky;top:-24px;z-index:5;
+  position:sticky;top:0;z-index:5;
   background:var(--surface-elev);
-  margin:-24px -24px 16px;padding:18px 24px 14px;
+  margin:0 -24px 16px;padding:18px 24px 14px;
   border-bottom:1px solid var(--line);
 }
 .summary-hero{
@@ -1090,7 +1090,7 @@ select.form-control{cursor:pointer}
   color:var(--text);
 }
 .settings-dialog::backdrop{background:rgba(8,12,24,.66);backdrop-filter:blur(8px)}
-.dialog-card{border-radius:24px;padding:24px;max-height:calc(100vh - 36px);overflow-y:auto;overscroll-behavior:contain}
+.dialog-card{border-radius:24px;padding:0 24px 24px;max-height:calc(100vh - 36px);overflow-y:auto;overscroll-behavior:contain}
 .settings-columns{display:grid;grid-template-columns:1.38fr .82fr;gap:24px}
 .advanced-settings{
   margin-top:14px;padding:11px 14px;

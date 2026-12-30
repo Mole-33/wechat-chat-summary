@@ -38,11 +38,13 @@ _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 _THINK_CLOSED_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
 _THINK_UNCLOSED_RE = re.compile(r"<think>.*$", re.S | re.I)
-_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.S | re.I)
+_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S | re.I)
 _CN_MOBILE_RE = re.compile(r"(?<!\d)(1[3-9]\d)\d{4}(\d{4})(?!\d)")
-_EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+_EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})(?![A-Za-z0-9._%+-])")
 _ID_CARD_RE = re.compile(r"(?<!\d)(\d{4})\d{10,13}(\d{3}[\dXx])(?!\d)")
-_SECRET_TOKEN_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b")
+_SECRET_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_\-])(?:sk-[A-Za-z0-9_\-]{16,}|sk_[A-Za-z0-9_\-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{20,})(?![A-Za-z0-9_\-])"
+)
 _BANK_CARD_RE = re.compile(r"(?<!\d)(\d{4})\d{8,11}(\d{4})(?!\d)")
 _URL_EXTRACT_RE = re.compile(r"https?://[^\s<>\"'\]）】》]+", re.I)
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2060\ufeff]")
@@ -274,7 +276,14 @@ def redact_sensitive_text(text: str) -> str:
     if not text:
         return ""
     masked = text
-    if "sk-" in masked or "ghp_" in masked or "AKIA" in masked:
+    if (
+        "sk-" in masked
+        or "sk_" in masked
+        or "ghp_" in masked
+        or "github_pat_" in masked
+        or "AKIA" in masked
+        or "AIza" in masked
+    ):
         masked = _SECRET_TOKEN_RE.sub("[已脱敏密钥]", masked)
     if _HAS_DIGIT_RE.search(masked) is not None:
         masked = _ID_CARD_RE.sub(r"\1**********\2", masked)
@@ -312,7 +321,12 @@ def anonymize_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
     for key in ("action_items",):
         for item in data.get(key) or []:
             if isinstance(item, dict):
-                register(item.get("owner"))
+                raw_owner = str(item.get("owner") or "").strip()
+                if any(sep in raw_owner for sep in ("、", ",", "，", "/", "&")):
+                    for part in re.split(r"[、,/，&]+", raw_owner):
+                        register(part)
+                else:
+                    register(raw_owner)
     for key in ("highlights", "links_files"):
         for item in data.get(key) or []:
             if isinstance(item, dict):
@@ -333,6 +347,10 @@ def anonymize_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
             esc = re.escape(real_name)
             if real_name.isascii() and len(real_name) <= 2 and real_name.isalnum():
                 parts.append(rf"(?<![A-Za-z0-9_]){esc}(?![A-Za-z0-9_])")
+            elif len(real_name) == 1 and not real_name.isascii():
+                # Avoid corrupting unrelated CJK words ("大家" -> "成员A家") for 1-char CJK nicknames;
+                # still scrub @name mentions in prose while identity fields match directly below.
+                parts.append(rf"(?<=@){esc}(?=\s|\u2005|[,，.。!！?？:：;；]|$)")
             else:
                 parts.append(esc)
         name_pattern = re.compile("|".join(parts))
@@ -349,8 +367,16 @@ def anonymize_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
         if isinstance(obj, str):
             if field_name in {"start", "end", "time", "template_id", "model"}:
                 return obj
-            if field_name in {"sender", "owner", "name"} and obj.strip() in alias_map:
-                return alias_map[obj.strip()]
+            if field_name in {"sender", "owner", "name"}:
+                stripped = obj.strip()
+                if stripped in alias_map:
+                    return alias_map[stripped]
+                if field_name == "owner" and re.search(r"[,，、/&+]", stripped):
+                    return re.sub(
+                        r"([^,，、/&+\s]+)",
+                        lambda m: alias_map.get(m.group(1), scrub_str(m.group(1))),
+                        stripped,
+                    )
             return scrub_str(obj)
         if isinstance(obj, list):
             return [scrub_obj(v) for v in obj]
@@ -928,13 +954,16 @@ def _is_trivial_partial_summary(item: Dict) -> bool:
 
 
 def _build_speaker_alias_map(messages: Iterable[ChatMessage]) -> Tuple[Dict[str, str], Dict[str, str]]:
-    """Build lossless short codes (〔M1〕..) for frequent high-token nicknames (incl. 5-9 char CJK titles)."""
+    """Build lossless short codes (〔M1〕..) ordered by first appearance so extended ranges keep chunk_cache hits."""
     counts: Dict[str, int] = {}
-    for msg in messages:
+    first_seen: Dict[str, int] = {}
+    for pos, msg in enumerate(messages):
         nick = str(msg.sender_nickname or "").strip()
         if len(nick) >= 4:
+            if nick not in first_seen:
+                first_seen[nick] = pos
             counts[nick] = counts.get(nick, 0) + 1
-    scored: List[Tuple[int, str]] = []
+    eligible: List[Tuple[int, int, str]] = []
     for nick, cnt in counts.items():
         if cnt < 4:
             continue
@@ -943,11 +972,13 @@ def _build_speaker_alias_map(messages: Iterable[ChatMessage]) -> Tuple[Dict[str,
             continue
         net_saved = (nick_tokens - 3) * cnt
         if net_saved >= 12:
-            scored.append((net_saved, nick))
-    scored.sort(key=lambda item: (-item[0], item[1]))
+            eligible.append((net_saved, first_seen[nick], nick))
+    # Cap to top 30 savers, then assign 〔M1〕.. in chronological first-appearance order for stable cache keys.
+    eligible.sort(key=lambda item: (-item[0], item[1], item[2]))
+    top_nicks = sorted(eligible[:30], key=lambda item: (item[1], item[2]))
     forward: Dict[str, str] = {}
     reverse: Dict[str, str] = {}
-    for idx, (_saved, nick) in enumerate(scored[:30], 1):
+    for idx, (_saved, _pos, nick) in enumerate(top_nicks, 1):
         code = f"〔M{idx}〕"
         forward[nick] = code
         reverse[code] = nick
@@ -1012,14 +1043,15 @@ def format_message_compact(
     clean = _MULTI_NEWLINE_RE.sub("\n\n", clean.strip())
     if "[图片 md5=" in clean:
         clean = _IMG_MD5_TAG_RE.sub("[图片]", clean)
+    # Redact PII/secrets BEFORE seen_long_texts so repeated-post previews never leak raw sensitive data.
+    if redact_pii:
+        clean = redact_sensitive_text(clean)
     if seen_long_texts is not None and len(clean) >= 36:
         long_key = " ".join(clean.split()).casefold()
         if long_key in seen_long_texts:
             preview = clean.replace("\n", " ")[:20]
             return f"{time_prefix}{display_sender}: [重复前文，略去{len(clean)}字: {preview}…]"
         seen_long_texts.add(long_key)
-    if redact_pii:
-        clean = redact_sensitive_text(clean)
     if strip_url_tracking:
         clean = _strip_url_tracking_for_llm(clean)
     clean = _compress_noise_for_llm(clean)
@@ -1298,11 +1330,11 @@ def _salvage_truncated_json(text: str) -> Optional[Dict]:
                 pos += 1
             if pos >= len(text) or text[pos] == "]":
                 break
-            if text[pos] != "{":
+            if text[pos] not in ('{', '"'):
                 break
             try:
                 obj, end_pos = decoder.raw_decode(text, pos)
-                if isinstance(obj, dict):
+                if isinstance(obj, (dict, str)):
                     items.append(obj)
                 pos = end_pos
             except json.JSONDecodeError:
@@ -1633,10 +1665,9 @@ def _scan_summary_json(text: str) -> Optional[Dict]:
 
 def _try_parse_json(content: str) -> Tuple[Dict, bool]:
     cleaned = _strip_reasoning_blocks(content)
-    text = cleaned.lstrip("\ufeff")
-    fenced = _FENCED_JSON_RE.search(text)
-    if fenced:
-        text = fenced.group(1).strip()
+    text = cleaned.lstrip("\ufeff").strip()
+    # 1. Try direct JSON parse FIRST so valid JSON containing Markdown ```json``` blocks inside
+    #    string fields is never destroyed by code-fence extraction!
     try:
         parsed = json.loads(text, strict=False)
         if isinstance(parsed, dict):
@@ -1644,14 +1675,30 @@ def _try_parse_json(content: str) -> Tuple[Dict, bool]:
     except json.JSONDecodeError:
         pass
 
-    # Tolerate leading/trailing prose or notes around a valid JSON object without
-    # modifying string contents or spending an extra repair API call; require at
-    # least one schema key so an inner topic/evidence sub-dict never hijacks it.
+    # 2. Try non-greedy fenced blocks (preferring blocks containing summary schema keys).
+    best_fenced: Optional[Dict] = None
+    for m_fence in _FENCED_JSON_RE.finditer(text):
+        inner = m_fence.group(1).strip()
+        for cand_txt in (inner, _TRAILING_COMMA_RE.sub(r"\1", inner)):
+            try:
+                obj = json.loads(cand_txt, strict=False)
+                if isinstance(obj, dict):
+                    if _SUMMARY_KEYS.intersection(obj):
+                        return _normalize_summary_dict(obj), True
+                    if best_fenced is None:
+                        best_fenced = obj
+                    break
+            except json.JSONDecodeError:
+                continue
+    if best_fenced is not None:
+        return _normalize_summary_dict(best_fenced), True
+
+    # 3. Tolerate leading/trailing prose around a valid JSON object without spending a repair call.
     candidate = _scan_summary_json(text)
     if candidate is not None:
         return _normalize_summary_dict(candidate), True
 
-    # Fallback: strip common LLM trailing commas inside objects/arrays, then re-parse.
+    # 4. Strip common LLM trailing commas inside objects/arrays, then re-parse.
     repaired = _TRAILING_COMMA_RE.sub(r"\1", text)
     if repaired != text:
         try:
@@ -1750,6 +1797,13 @@ def _call_and_parse(
     content = str(response.get("content") or "")
     parsed, ok = _try_parse_json(content)
     if ok:
+        return parsed
+    # Skip expensive repair_prompt when max_tokens cutoff already yielded rich salvaged structured fields.
+    if (
+        str(response.get("finish_reason") or "").lower() == "length"
+        and parsed.get("core_summary")
+        and any(parsed.get(k) for k in ("topics", "decisions", "action_items", "about_me"))
+    ):
         return parsed
     if cancel_event is not None and cancel_event.is_set():
         raise SummaryCancelledError("总结任务已取消")
@@ -2505,11 +2559,15 @@ def summarize_messages(
         except Exception as exc:
             if not allow_partial:
                 raise
-            # Fail fast on permanent auth/billing/model errors instead of wasting a full extra retry cycle.
+            # Fail fast on permanent auth/billing/model/filter/exhausted-429 errors instead of wasting extra calls.
             err_low = str(exc or "").lower()
             if any(
                 tok in err_low
-                for tok in ("http 401", "http 402", "http 403", "http 404", "api key", "invalid_api_key", "余额", "模型不存在")
+                for tok in (
+                    "http 400", "http 401", "http 402", "http 403", "http 404", "http 422", "http 429",
+                    "api key", "invalid_api_key", "余额", "模型不存在",
+                    "context_length", "content_filter", "data_inspection_failed", "sensitive", "敏感",
+                )
             ):
                 raise
             if active_cancel is not None and active_cancel.is_set():
@@ -2621,10 +2679,13 @@ def summarize_messages(
                 f"群聊：{group_name}（{start:%Y-%m-%d %H:%M} 至 {end:%Y-%m-%d %H:%M}）\n"
                 f"分段结果：\n{json.dumps(compact_batch, ensure_ascii=False, separators=(',', ':'))}"
             )
+            merge_max_tokens = (
+                max(output_max_tokens, 1500) if (output_max_tokens and is_final_merge) else output_max_tokens
+            )
             merged = _call_and_parse(
                 client, merge_prompt, usage_totals, usage_lock,
                 cancel_event=effective_cancel, system_prompt=effective_system_prompt,
-                max_tokens=output_max_tokens,
+                max_tokens=merge_max_tokens,
             )
             done_label = (
                 "分段总结合并完成"
@@ -2780,7 +2841,7 @@ def _select_relevant_messages(
             if g_low and any(t in g_low for t in terms):
                 score += 0.25
             scored.append((score, idx))
-    if not scored and total_est <= token_budget:
+    if total_est <= token_budget and (len(scored) <= 2 or total_est <= min(token_budget, 3000)):
         return prepared
     scored.sort(key=lambda item: (-item[0], -item[1]))
 
@@ -2808,10 +2869,12 @@ def _select_relevant_messages(
         if used_tokens >= hit_cap:
             break
 
-    # When lexical hits were found, only append a small recency tail (<=600 tokens) for pronoun
-    # continuity instead of stuffing thousands of tokens of unrelated chatter; otherwise fill budget.
+    # When lexical hits were found, append a small recency tail (larger floor if only 1-2 weak hits).
     if chosen_indices:
-        tail_limit = min(token_budget, used_tokens + min(600, max(120, token_budget // 6)))
+        if len(scored) <= 2:
+            tail_limit = min(token_budget, max(used_tokens + 600, token_budget // 2))
+        else:
+            tail_limit = min(token_budget, used_tokens + min(600, max(120, token_budget // 6)))
     else:
         tail_limit = token_budget
     for idx in range(len(prepared) - 1, -1, -1):
@@ -2854,6 +2917,9 @@ def ask_group_messages(
             continue
         q_txt = str(turn.get("question") or "").replace("\x00", "").strip()[:300]
         a_txt = str(turn.get("answer") or "").replace("\x00", "").strip()[:800]
+        if redact_pii:
+            q_txt = redact_sensitive_text(q_txt)
+            a_txt = redact_sensitive_text(a_txt)
         if q_txt or a_txt:
             clean_history.append({"question": q_txt, "answer": a_txt})
 
@@ -2862,10 +2928,12 @@ def ask_group_messages(
     budget = _resolve_int_setting(
         token_budget, profile, "ask_token_budget", ASK_DEFAULT_TOKEN_BUDGET, low=1_500, high=60_000
     )
-    # Include the latest follow-up history question in retrieval terms so pronouns ("第二点/它") find the right turns.
+    # Include latest follow-up question + answer snippet in retrieval terms so pronouns ("第一个方案") find matches.
     retrieval_query = clean_question
     if clean_history:
-        retrieval_query = f"{clean_history[-1].get('question', '')} {clean_question}".strip()
+        last_q = clean_history[-1].get("question", "")
+        last_a = clean_history[-1].get("answer", "")[:160]
+        retrieval_query = f"{last_q} {last_a} {clean_question}".strip()
     selected = _select_relevant_messages(non_empty, retrieval_query, budget, redact_pii=bool(redact_pii))
     multi_group = len({m.group_name for m in selected if m.group_name}) > 1
     formatted_lines: List[str] = []
@@ -2919,31 +2987,38 @@ def ask_group_messages(
     _accumulate_usage(usage_totals, response.get("usage"))
 
     raw_content = _strip_reasoning_blocks(str(response.get("content") or ""))
-    text = raw_content.lstrip("\ufeff")
-    fenced = _FENCED_JSON_RE.search(text)
-    if fenced:
-        text = fenced.group(1).strip()
+    text = raw_content.lstrip("\ufeff").strip()
     parsed_obj = None
-    for candidate_text in (text, _TRAILING_COMMA_RE.sub(r"\1", text)):
-        try:
-            obj = json.loads(candidate_text, strict=False)
-            if isinstance(obj, dict):
-                parsed_obj = obj
-                break
-        except json.JSONDecodeError:
-            decoder = json.JSONDecoder(strict=False)
-            idx = candidate_text.find("{")
-            while idx >= 0:
-                try:
-                    obj, _ = decoder.raw_decode(candidate_text, idx)
-                    if isinstance(obj, dict) and "answer" in obj:
-                        parsed_obj = obj
-                        break
-                except json.JSONDecodeError:
-                    pass
-                idx = candidate_text.find("{", idx + 1)
-            if parsed_obj is not None:
-                break
+    # Try direct JSON parse first so valid answers containing ```code``` fences are never corrupted.
+    try:
+        obj = json.loads(text, strict=False)
+        if isinstance(obj, dict):
+            parsed_obj = obj
+    except json.JSONDecodeError:
+        pass
+    if parsed_obj is None:
+        candidates_to_try = [m.group(1).strip() for m in _FENCED_JSON_RE.finditer(text)]
+        candidates_to_try.extend([text, _TRAILING_COMMA_RE.sub(r"\1", text)])
+        for candidate_text in candidates_to_try:
+            try:
+                obj = json.loads(candidate_text, strict=False)
+                if isinstance(obj, dict) and ("answer" in obj or len(candidates_to_try) <= 2):
+                    parsed_obj = obj
+                    break
+            except json.JSONDecodeError:
+                decoder = json.JSONDecoder(strict=False)
+                idx = candidate_text.find("{")
+                while idx >= 0:
+                    try:
+                        obj, _ = decoder.raw_decode(candidate_text, idx)
+                        if isinstance(obj, dict) and "answer" in obj:
+                            parsed_obj = obj
+                            break
+                    except json.JSONDecodeError:
+                        pass
+                    idx = candidate_text.find("{", idx + 1)
+                if parsed_obj is not None:
+                    break
     if parsed_obj is None and text.startswith("{"):
         m_ans = re.search(r'"answer"\s*:\s*"((?:\\.|[^"\\])*)"', text, re.S)
         if m_ans:
@@ -3054,8 +3129,12 @@ def combine_group_summaries(
         for item in compact_inputs
     ]
     profile = getattr(client, "profile", {}) or {}
+    combine_kind = str(profile.get("kind") or "").strip().lower()
+    default_combine_limit = (
+        CLOUD_LONG_CONTEXT_CHUNK_LIMIT if combine_kind in _LONG_CONTEXT_PROVIDER_KINDS else CHUNK_TOKEN_LIMIT
+    )
     combine_merge_limit = _resolve_int_setting(
-        None, profile, "merge_token_limit", CHUNK_TOKEN_LIMIT, low=1_500, high=200_000,
+        None, profile, "merge_token_limit", default_combine_limit, low=1_500, high=200_000,
     )
     current_level: List[Dict[str, Any]] = compacted_payload
     while len(current_level) > 1:
@@ -3115,6 +3194,34 @@ def combine_group_summaries(
         if len(merged_links) >= 40:
             break
     merged["links_files"] = merged_links
+    # Deterministically preserve & tag all source groups' about_me (@mentions/replies/assignments) at 0 extra tokens.
+    merged_about: List[Dict[str, Any]] = list(merged.get("about_me") or [])
+    seen_about: set = {
+        _norm_dedup_key(x.get("summary") if isinstance(x, dict) else x)
+        for x in merged_about
+    }
+    for src_orig in valid:
+        gname = str(src_orig.get("group_name") or "").strip()
+        for ab in src_orig.get("about_me") or []:
+            if not isinstance(ab, dict):
+                continue
+            sum_txt = str(ab.get("summary") or "").strip()
+            if not sum_txt:
+                continue
+            k_ab = _norm_dedup_key(sum_txt)
+            if k_ab in seen_about:
+                continue
+            seen_about.add(k_ab)
+            tagged_ab = copy.deepcopy(ab)
+            if gname and f"【{gname}】" not in sum_txt:
+                tagged_ab["summary"] = f"【{gname}】{sum_txt}"
+            merged_about.append(tagged_ab)
+            if len(merged_about) >= 24:
+                break
+        if len(merged_about) >= 24:
+            break
+    if merged_about:
+        merged["about_me"] = merged_about
 
     starts = sorted(s["start"] for s in compact_inputs if s["start"])
     ends = sorted(s["end"] for s in compact_inputs if s["end"])
@@ -3376,11 +3483,16 @@ def summary_to_obsidian_markdown(summary: Dict) -> str:
     atmo = summary.get("atmosphere") if isinstance(summary.get("atmosphere"), dict) else {}
     mood = str(atmo.get("mood") or "").strip()
 
-    tags = ["微信群聊总结", tpl_name]
+    def _yaml_tag(val: object) -> str:
+        cleaned = re.sub(r"[\s#/\\,，、;；:：()（）\[\]【】]+", "-", str(val or "").strip()).strip("-")
+        return cleaned
+
+    tags = ["微信群聊总结", _yaml_tag(tpl_name)]
     if mood:
-        tags.append(mood)
+        tags.append(_yaml_tag(mood))
     if summary.get("is_combined"):
         tags.append("跨群联合总览")
+    tags = [t for t in dict.fromkeys(tags) if t]
 
     frontmatter = [
         "---",
@@ -3420,8 +3532,11 @@ def _safe_html_link(value: object) -> str:
     if not raw:
         return ""
     if raw.lower().startswith(("http://", "https://")) and not any(ch.isspace() for ch in raw):
-        parsed = urllib.parse.urlsplit(raw)
-        if parsed.scheme in {"http", "https"} and parsed.netloc:
+        try:
+            parsed = urllib.parse.urlsplit(raw)
+        except ValueError:
+            parsed = None
+        if parsed is not None and parsed.scheme in {"http", "https"} and parsed.netloc:
             escaped = html.escape(raw, quote=True)
             return f'<a href="{escaped}" target="_blank" rel="noopener noreferrer">{escaped}</a>'
     return html.escape(raw, quote=True)
@@ -3534,6 +3649,8 @@ def summary_to_html(summary: Dict) -> str:
 
     group_title = esc(summary.get("group_name") or "群聊")
     core_summary = esc(summary.get("core_summary") or "暂无")
+    atmo_note = esc(atmo.get("note") or "") if isinstance(atmo, dict) else ""
+    atmo_note_html = f'<p class="muted">氛围简评：{atmo_note}</p>' if atmo_note else ""
     meta_html = " · ".join(meta_parts)
 
     return f"""<!doctype html>
@@ -3570,6 +3687,7 @@ def summary_to_html(summary: Dict) -> str:
   <section>
     <h2>核心摘要</h2>
     <div class="hero">{core_summary}</div>
+    {atmo_note_html}
   </section>
   {"".join(section_blocks)}
 </main>

@@ -22,6 +22,7 @@ const state = {
   askInFlight: false,
   startingSummary: false,
   initialized: false,
+  templatesLoaded: false,
   currentJob: null,
   checkedTodos: {},
   askHistory: [],
@@ -491,11 +492,14 @@ async function loadSummaryBookmarks() {
       state.templates = data.templates;
       const sel = $("summaryTemplate");
       if (sel) {
-        const prev = sel.value || state.settings.summary_template || "general";
+        const prev = state.templatesLoaded
+          ? sel.value || state.settings.summary_template || "general"
+          : state.settings.summary_template || sel.value || "general";
         sel.innerHTML = "";
         sel.add(new Option("按分群配置（自动）", "auto"));
         data.templates.forEach((t) => sel.add(new Option(t.is_custom ? `★ ${t.name}` : t.name, t.id)));
         if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+        state.templatesLoaded = true;
       }
       updateGroupTemplateHint();
       syncCustomTemplateControls();
@@ -1278,6 +1282,7 @@ function renderHotWords(words) {
     btn.onclick = () => {
       switchExploreTab("search");
       if ($("msgSearchInput")) $("msgSearchInput").value = item.word;
+      if ($("msgSearchSender")) $("msgSearchSender").value = "";
       const day = $("statsDate")?.value || "";
       if (day && $("summaryStart") && $("summaryEnd")) {
         $("summaryStart").value = `${day}T00:00`;
@@ -1313,6 +1318,7 @@ function renderInteractions(items) {
     btn.onclick = () => {
       switchExploreTab("search");
       if ($("msgSearchInput")) $("msgSearchInput").value = `${item.from} ${item.to}`;
+      if ($("msgSearchSender")) $("msgSearchSender").value = "";
       const day = $("statsDate")?.value || "";
       if (day && $("summaryStart") && $("summaryEnd")) {
         $("summaryStart").value = `${day}T00:00`;
@@ -1759,6 +1765,7 @@ async function runSummary() {
       }),
     });
     state.jobId = data.job_id;
+    state.seenLatestJobId = data.job_id;
     state.startingSummary = false;
     state.jobPollFailures = 0;
     startElapsedTicker();
@@ -1923,6 +1930,7 @@ async function pollJob() {
         renderSummaryResults(job);
       }
       state.lastJobId = jobId;
+      state.seenLatestJobId = jobId;
       state.jobId = "";
       setSummaryRunningUI(false);
       $("btnRunSummary").textContent = "再次开始总结";
@@ -3056,6 +3064,7 @@ async function summarizePastedText() {
       }),
     });
     state.lastJobId = res.job_id;
+    state.seenLatestJobId = res.job_id;
     setSummaryStatusBadge("completed", "文本总结完成");
     renderSummaryResults(res.job);
     loadSummaryHistory(res.job_id);
@@ -3150,12 +3159,15 @@ async function importSettingsFile(file) {
   }
 }
 
-async function exportFilteredMessages(fmt) {
+async function exportFilteredMessages(fmt, btnOverride = null) {
+  const btn = btnOverride || $({ md: "btnExportMsgsMd", txt: "btnExportMsgsTxt", csv: "btnExportMsgsCsv" }[fmt]);
+  if (btn?.disabled) return;
   const groups = selectedGroups();
   if (!groups.length) return toast("请先连接微信并选择群聊", "error");
   const start = $("summaryStart").value;
   const end = $("summaryEnd").value;
   if (!start || !end) return toast("请先选择时间范围", "error");
+  if (new Date(end) <= new Date(start)) return toast("结束时间必须晚于开始时间", "error");
   const keyword = ($("msgSearchInput")?.value || "").trim();
   const sender = ($("msgSearchSender")?.value || "").trim();
   const params = new URLSearchParams({
@@ -3166,6 +3178,11 @@ async function exportFilteredMessages(fmt) {
   });
   if (keyword) params.set("keyword", keyword);
   if (sender) params.set("sender", sender);
+  const original = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "导出中…";
+  }
   try {
     const resp = await fetch(`/api/messages/export?${params.toString()}`, { credentials: "same-origin" });
     if (!resp.ok) {
@@ -3174,6 +3191,10 @@ async function exportFilteredMessages(fmt) {
         const j = await resp.json();
         if (j?.message) errMsg = j.message;
       } catch (_) {}
+      if (resp.status === 403) {
+        state.sessionExpired = true;
+        errMsg = "本地会话已失效，请重新打开看板后再导出";
+      }
       return toast(errMsg, "error");
     }
     const cd = resp.headers.get("Content-Disposition") || "";
@@ -3190,6 +3211,11 @@ async function exportFilteredMessages(fmt) {
     toast(`已导出 ${fname}`, "success");
   } catch (e) {
     toast(e?.message || "导出请求失败，请检查本地服务状态", "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = original;
+    }
   }
 }
 
@@ -3507,6 +3533,7 @@ async function searchOfflineTopicHistory() {
         if ($("summaryStart")) $("summaryStart").value = `${item.date}T00:00`;
         if ($("summaryEnd")) $("summaryEnd").value = `${item.date}T23:59`;
         if ($("msgSearchInput")) $("msgSearchInput").value = item.term;
+        if ($("msgSearchSender")) $("msgSearchSender").value = "";
         setActivePreset("");
         if ($("statsScope")) $("statsScope").value = "day";
         if ($("statsGroup") && [...$("statsGroup").options].some((o) => o.value === item.group_id)) {
@@ -4318,6 +4345,13 @@ function bind() {
   $("btnSettings").onclick = () => {
     $("settingsDialog").showModal();
     loadDiagnosticsSummary();
+    if ($("providerProfile") && !$("providerProfile").value) {
+      const activeId = $("summaryProvider")?.value || state.settings.active_provider_id || "";
+      if (activeId && [...$("providerProfile").options].some((o) => o.value === activeId)) {
+        $("providerProfile").value = activeId;
+        loadProviderForm(activeId);
+      }
+    }
   };
   if ($("btnGuideOpenSettings")) {
     $("btnGuideOpenSettings").onclick = () => {

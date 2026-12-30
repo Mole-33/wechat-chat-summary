@@ -389,10 +389,42 @@ def _close_mutex(mutex_handle) -> None:
         ctypes.windll.kernel32.CloseHandle(mutex_handle)
 
 
+def _parse_wait_pid(argv: Optional[list] = None) -> int:
+    """Parse optional --wait-pid <pid> passed during UAC admin relaunch handoff."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    for idx, token in enumerate(args):
+        raw = ""
+        if token == "--wait-pid" and idx + 1 < len(args):
+            raw = str(args[idx + 1])
+        elif token.startswith("--wait-pid="):
+            raw = token.split("=", 1)[1]
+        if raw:
+            try:
+                pid = int(raw.strip())
+                return pid if pid > 0 else 0
+            except ValueError:
+                return 0
+    return 0
+
+
+def _wait_for_previous_pid(old_pid: int, *, timeout_seconds: float = 15.0) -> None:
+    """Wait briefly for a handoff predecessor process to exit and release its mutex/port."""
+    if old_pid <= 0 or old_pid == os.getpid():
+        return
+    deadline = time.monotonic() + max(0.5, float(timeout_seconds))
+    while time.monotonic() < deadline and _pid_is_alive(old_pid):
+        time.sleep(0.15)
+
+
 def run() -> None:
     ensure_app_dirs()
     log_path = configure_logging()
     LOGGER.info("启动 %s v%s，PID=%s", APP_NAME, APP_VERSION, os.getpid())
+
+    wait_pid = _parse_wait_pid()
+    if wait_pid:
+        LOGGER.info("等待旧实例退出（PID=%s）...", wait_pid)
+        _wait_for_previous_pid(wait_pid)
 
     mutex_handle, already_exists = _create_single_instance_mutex()
     try:
@@ -401,17 +433,23 @@ def run() -> None:
             if existing:
                 open_existing_dashboard(existing)
                 return
-            for _ in range(20):
+            for _ in range(24):
                 time.sleep(0.25)
                 existing = find_existing_instance(scan_ports=False)
                 if existing:
                     open_existing_dashboard(existing)
                     return
-            existing = find_existing_instance(scan_ports=True)
-            if existing:
-                open_existing_dashboard(existing)
-                return
-            raise RuntimeError("另一个实例正在启动，请稍候再试")
+                # If the predecessor exited during handoff/shutdown, re-acquire mutex ownership cleanly.
+                _close_mutex(mutex_handle)
+                mutex_handle, already_exists = _create_single_instance_mutex()
+                if not already_exists:
+                    break
+            if already_exists:
+                existing = find_existing_instance(scan_ports=True)
+                if existing:
+                    open_existing_dashboard(existing)
+                    return
+                raise RuntimeError("另一个实例正在启动，请稍候再试")
 
         existing = find_existing_instance(scan_ports=False)
         if existing:

@@ -521,10 +521,14 @@ class EphemeralWeChatDB(WeChatDB):
                         and info.version == STAMP_VERSION
                         and info.src_mtime == current[5]
                         and info.src_size == current[1]
-                        and info.wal_salt == current_salt_hex
+                        and (
+                            info.wal_salt == current_salt_hex
+                            or (info.wal_salt == "" and info.applied == 0)
+                        )
                     ):
                         if (
-                            info.wal_mtime == current[6]
+                            info.wal_salt == current_salt_hex
+                            and info.wal_mtime == current[6]
                             and info.wal_size == current[3]
                             and (cached_entry is None or cached_entry[0] == current[:5])
                         ):
@@ -538,8 +542,9 @@ class EphemeralWeChatDB(WeChatDB):
                                 wal_gen = self._snapshot_wal_consistent(rel, snap_wal, current[:2])
                                 if wal_gen is not None:
                                     dirty = self._dirty_wal_pages.setdefault(rel, set())
+                                    start_frame = info.applied if info.wal_salt == current_salt_hex else 0
                                     applied = self._merge_wal(
-                                        dst, snap_wal, key, info.applied, touched_pages=dirty,
+                                        dst, snap_wal, key, start_frame, touched_pages=dirty,
                                     )
                                     if self._check_merged(dst):
                                         write_stamp(wal_gen, applied)
@@ -634,11 +639,13 @@ class EphemeralWeChatDB(WeChatDB):
                             self._page_tags[rel] = restored_tags
                             self._dirty_wal_pages[rel] = set()
                         except OSError:
-                            self._page_tags.pop(rel, None)
-                            self._decrypt_file(src, dst, key)
+                            fb_tags = bytearray()
+                            self._decrypt_file(src, dst, key, page_tags_out=fb_tags)
+                            self._page_tags[rel] = fb_tags
                     elif not self._check_merged(dst):
-                        self._page_tags.pop(rel, None)
-                        self._decrypt_file(src, dst, key)
+                        fb_tags = bytearray()
+                        self._decrypt_file(src, dst, key, page_tags_out=fb_tags)
+                        self._page_tags[rel] = fb_tags
                     if self._check_merged(dst):
                         LOGGER.warning("数据库 %s 的 WAL 快照并发竞争，已回退至主文件只读快照", rel)
                         fb_gen = self._source_generation(rel)
@@ -735,10 +742,23 @@ class EphemeralWeChatDB(WeChatDB):
                 gen_key = self._source_generation(rel)[:5]
             except OSError:
                 gen_key = ()
-            users_needed = [
-                user for user in clean
-                if not gen_key or self._polled_shard_gen.get((rel, user)) != gen_key
-            ]
+            users_needed = []
+            for user in clean:
+                if not gen_key:
+                    users_needed.append(user)
+                    continue
+                prev_mark = self._polled_shard_gen.get((rel, user))
+                if (
+                    isinstance(prev_mark, tuple)
+                    and len(prev_mark) == 2
+                    and isinstance(prev_mark[0], tuple)
+                    and isinstance(prev_mark[1], int)
+                ):
+                    if prev_mark[0] == gen_key and prev_mark[1] <= clean[user]:
+                        continue
+                elif prev_mark == gen_key:
+                    continue
+                users_needed.append(user)
             if users_needed:
                 changed_by_rel.append((rel, gen_key, users_needed))
         if not changed_by_rel:
@@ -787,7 +807,7 @@ class EphemeralWeChatDB(WeChatDB):
             rows.sort(key=lambda row: (row["sort_seq"], row["local_id"]))
             result[user] = self._msg_rows_to_dicts(rows, user)
         for rel, user, gen_key in completed_marks:
-            self._polled_shard_gen[(rel, user)] = gen_key
+            self._polled_shard_gen[(rel, user)] = (gen_key, clean[user])
         return result
 
     def _prewarm_shards_parallel(
@@ -1057,13 +1077,30 @@ class WeChat4Reader:
     def close(self) -> None:
         with self._lock:
             if self.db is not None:
-                self.db._keys.clear()
-                self.db.master_key = None
-                for attr in ("_page_tags", "_dirty_wal_pages", "_polled_shard_gen", "_stamp_cache", "_shard_tables_cache"):
-                    mapping = getattr(self.db, attr, None)
-                    if isinstance(mapping, dict):
-                        mapping.clear()
-                self.db = None
+                # Drain any active per-shard readers/writers before clearing keys & removing temp workdir.
+                locks_guard = getattr(self.db, "_shard_locks_guard", None)
+                shard_locks = getattr(self.db, "_shard_locks", None)
+                ordered_locks = []
+                if locks_guard is not None and isinstance(shard_locks, dict):
+                    with locks_guard:
+                        ordered_locks = [
+                            shard_locks[k]
+                            for k in sorted(shard_locks)
+                            if isinstance(shard_locks[k], _ShardRWLock)
+                        ]
+                for rw in ordered_locks:
+                    rw.acquire_write()
+                try:
+                    self.db._keys.clear()
+                    self.db.master_key = None
+                    for attr in ("_page_tags", "_dirty_wal_pages", "_polled_shard_gen", "_stamp_cache", "_shard_tables_cache", "_group_sender_id_cache"):
+                        mapping = getattr(self.db, attr, None)
+                        if isinstance(mapping, dict):
+                            mapping.clear()
+                    self.db = None
+                finally:
+                    for rw in reversed(ordered_locks):
+                        rw.release_write()
             self.account = ""
             self._self_username = ""
             self._self_nickname = ""
@@ -1191,6 +1228,9 @@ class WeChat4Reader:
     def _members_for_rows(self, group_id: str, rows: List[dict]) -> Dict[str, str]:
         """Refresh once for unknown senders, then bulk-resolve WeChat nicknames."""
         if not rows:
+            return {}
+        # 1-on-1 private chats have no chat_room membership rows; skip 2x wasted contact.db opens.
+        if group_id in getattr(self, "_private_chat_ids", ()):
             return {}
         members = self._members(group_id)
         unknown = {
@@ -1501,4 +1541,8 @@ class WeChat4Reader:
                         self._live_seen.pop(group_id, None)
                     else:
                         self._live_seen[group_id] = previous
+            polled = getattr(db, "_polled_shard_gen", None)
+            if isinstance(polled, dict):
+                for k in [k for k in list(polled) if isinstance(k, tuple) and len(k) == 2 and k[1] in group_map]:
+                    polled.pop(k, None)
             raise

@@ -2405,6 +2405,169 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertGreaterEqual(len(bd_chunks), 2)
         self.assertNotIn("[重复前文", bd_chunks[-1])
 
+    def test_v115_wave29_hotwords_particle_trim_interactions_email_and_storage_prefix_seek(self):
+        from core.models import ChatMessage
+        from core.stats_engine import StatsEngine, extract_hot_words, extract_interactions
+        from core.storage import StorageManager
+
+        # 1. 3-4 char Chinese runs with leading/trailing particles ("发版了", "的接口") extract core words & skip KB/MB.
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, i, 0), "研发群", "张三", "发版了 的接口 [文件] 报告.pdf (12 MB) API", sender_id="u1")
+            for i in range(4)
+        ] + [
+            ChatMessage(datetime(2026, 9, 17, 10, 5), "研发群", "李四", "api", sender_id="u2"),
+            ChatMessage(datetime(2026, 9, 17, 10, 6), "研发群", "王五", "Api", sender_id="u3"),
+        ]
+        hw = {item["word"] for item in extract_hot_words(msgs, top_n=12)}
+        self.assertIn("发版", hw)
+        self.assertIn("接口", hw)
+        self.assertIn("API", hw)
+        self.assertNotIn("MB", hw)
+
+        # 2. extract_interactions ignores emails and matches multi-word nicknames (@Alex Chen\u2005).
+        inter = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "Alex Chen", "大家好", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 1), "研发群", "张三", "发邮件给 alice@company.com 并 @Alex Chen\u2005请核对", sender_id="u2"),
+        ]
+        pairs = {(p["from"], p["to"]) for p in extract_interactions(inter)}
+        self.assertIn(("张三", "Alex Chen"), pairs)
+        self.assertNotIn(("张三", "company.com"), pairs)
+
+        # 3. StatsEngine.is_system_message recognizes msg_type="系统消息" & StorageManager.get_meta_by_prefixes is exact-case.
+        self.assertTrue(StatsEngine().is_system_message("任意内容", "系统消息"))
+        with tempfile.TemporaryDirectory() as tmp:
+            sm = StorageManager(db_path=Path(tmp) / "stats.db")
+            sm.set_meta("last_summary:g1", "2026-09-17")
+            sm.set_meta("LAST_SUMMARY:g2", "2026-09-17")
+            got = sm.get_meta_by_prefixes(("last_summary:",))
+            self.assertIn("last_summary:g1", got)
+            self.assertNotIn("LAST_SUMMARY:g2", got)
+
+    def test_v115_wave30_ooxml_stream_excel_pii_fenced_json_about_me_and_html_note(self):
+        import json
+        import openpyxl
+        from core.models import ChatMessage, GroupDailySummary, MemberDailyStat
+        from core.reporter import ReportGenerator, STREAM_EXCEL_THRESHOLD
+        from core.summarizer import (
+            _safe_html_link,
+            _try_parse_json,
+            anonymize_summary,
+            combine_group_summaries,
+            format_message_compact,
+            redact_sensitive_text,
+            summary_to_html,
+            summary_to_obsidian_markdown,
+        )
+
+        # 1. OOXML template-zip streaming Sheet 3 (>STREAM_EXCEL_THRESHOLD rows) loads cleanly via openpyxl
+        #    and strips U+FFFE/U+FFFF while preserving Sheet 1 merge & auto_filter.
+        row_count = STREAM_EXCEL_THRESHOLD + 25
+        msgs = [
+            ChatMessage(
+                datetime(2026, 9, 17, 9 + (i // 3600), (i // 60) % 60, i % 60),
+                "研发群",
+                "张三" if i % 2 == 0 else "李四",
+                f"=SUM(A1) 第{i}条消息\ufffe测试",
+                sender_id=f"u{i % 2}",
+            )
+            for i in range(row_count)
+        ]
+        summary_obj = GroupDailySummary(
+            group_name="研发群",
+            date_str="2026-09-17",
+            total_messages=row_count,
+            total_members_spoke=2,
+            total_words=row_count * 8,
+            peak_hour=9,
+            peak_hour_count=row_count,
+            member_stats=[
+                MemberDailyStat(
+                    nickname="张三", member_key="u0", message_count=row_count // 2,
+                    total_words=4000, ratio=0.5, first_msg_time="09:00:00", last_msg_time="09:15:00", rank=1,
+                ),
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            rg = ReportGenerator(output_dir=Path(tmp))
+            xlsx_path = rg.export_to_excel(summary_obj, messages=msgs)
+            wb = openpyxl.load_workbook(xlsx_path, data_only=True)
+            self.assertEqual(len(wb.sheetnames), 3)
+            ws1 = wb.worksheets[0]
+            self.assertTrue(any(str(r) == "A1:G1" for r in ws1.merged_cells.ranges))
+            ws3 = wb.worksheets[2]
+            self.assertEqual(ws3.max_row, row_count + 1)
+            self.assertTrue(str(ws3["E2"].value).startswith("'=SUM(A1)"))
+            self.assertNotIn("\ufffe", str(ws3["E2"].value))
+            wb.close()
+
+        # 2. CJK-adjacent email & API keys (sk_, AIza, github_pat_) redacted; repeated long text redacts PII BEFORE dedup.
+        red = redact_sensitive_text("请联系alice@corp.com或密钥sk_live_1234567890abcdef和AIzaSyA1234567890abcdefghijk测试")
+        self.assertNotIn("alice@corp.com", red)
+        self.assertNotIn("sk_live_1234567890abcdef", red)
+        self.assertNotIn("AIzaSyA1234567890abcdefghijk", red)
+
+        long_secret = "项目排期明细与客户联系方式确认函：" + ("详细步骤说明内容" * 15) + "，电话13812345678请务必保密。"
+        seen_long = set()
+        m_a = ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", long_secret, sender_id="u1")
+        m_b = ChatMessage(datetime(2026, 9, 17, 10, 1), "研发群", "李四", long_secret, sender_id="u2")
+        line_a = format_message_compact(m_a, seen_long_texts=seen_long, redact_pii=True)
+        line_b = format_message_compact(m_b, seen_long_texts=seen_long, redact_pii=True)
+        self.assertNotIn("13812345678", line_a)
+        self.assertNotIn("13812345678", line_b)
+        self.assertIn("[重复前文", line_b)
+
+        # 3. Valid JSON containing ```json``` fence parses directly without truncation.
+        raw_with_fence = json.dumps({"core_summary": "示例：```json\n{\"a\":1}\n``` 完成", "topics": []}, ensure_ascii=False)
+        parsed, ok = _try_parse_json(raw_with_fence)
+        self.assertTrue(ok)
+        self.assertIn("完成", parsed["core_summary"])
+
+        # 4. combine_group_summaries preserves & tags about_me across groups deterministically.
+        class _DummyCombineClient:
+            profile = {"kind": "openai", "model": "gpt-4o"}
+
+            def chat(self, system_prompt, user_prompt, **kwargs):
+                return {
+                    "content": json.dumps({"core_summary": "跨群总览", "topics": [], "decisions": [], "action_items": [], "open_questions": [], "active_members": []}, ensure_ascii=False),
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+                }
+
+        combined = combine_group_summaries(
+            _DummyCombineClient(),
+            [
+                {"group_name": "研发群", "core_summary": "发版", "about_me": [{"type": "被@", "summary": "请确认接口"}], "topics": [], "decisions": [], "action_items": []},
+                {"group_name": "运维群", "core_summary": "监控", "about_me": [{"type": "待办", "summary": "审批工单"}], "topics": [], "decisions": [], "action_items": []},
+            ],
+        )
+        self.assertEqual(len(combined["about_me"]), 2)
+        self.assertTrue(any("研发群" in item["summary"] for item in combined["about_me"]))
+        self.assertTrue(any("运维群" in item["summary"] for item in combined["about_me"]))
+
+        # 5. _safe_html_link handles invalid IPv6 URL; summary_to_html renders atmosphere.note; Obsidian YAML tags sanitized.
+        self.assertNotIn("<a ", _safe_html_link("https://[bad"))
+        html_out = summary_to_html({
+            "group_name": "研发群",
+            "core_summary": "进展顺利",
+            "atmosphere": {"mood": "高效协作", "score": 9, "note": "大家配合默契"},
+        })
+        self.assertIn("大家配合默契", html_out)
+        obs = summary_to_obsidian_markdown({"group_name": "研发群", "template_name": "工作: [测试] #1", "core_summary": "ok"})
+        tags_part = obs.split("tags:", 1)[1].split("---", 1)[0]
+        self.assertNotIn("[测试]", tags_part)
+        self.assertNotIn("#1", tags_part)
+
+        # 6. anonymize_summary restricts 1-char CJK nickname so ordinary words ("大家") are not corrupted.
+        anon = anonymize_summary({
+            "group_name": "研发群",
+            "core_summary": "大家一起开会，@大 确认了发布窗口",
+            "active_members": [{"name": "大", "contribution": "跟进发布"}],
+            "action_items": [{"task": "上线", "owner": "大、李四", "deadline": "今天"}],
+        })
+        self.assertIn("大家一起开会", anon["core_summary"])
+        self.assertNotIn("成员A家", anon["core_summary"])
+        self.assertIn("@成员A", anon["core_summary"])
+        self.assertEqual(anon["action_items"][0]["owner"], "成员A、成员B")
+
 
 if __name__ == "__main__":
     unittest.main()

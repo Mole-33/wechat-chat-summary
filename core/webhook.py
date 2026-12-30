@@ -10,6 +10,7 @@ import ipaddress
 import json
 import logging
 import re
+import socket
 import ssl
 import time
 import urllib.error
@@ -19,7 +20,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, Optional
 
 from config import APP_NAME, APP_VERSION
-from core.ai_client import _build_proxy_url, _get_shared_ssl_context, _parse_retry_after
+from core.ai_client import _build_proxy_url, _decompress_http_body, _get_shared_ssl_context, _parse_retry_after
 
 
 LOGGER = logging.getLogger("wechat_ai_summary")
@@ -127,7 +128,7 @@ def _truncate_chars(text: str, max_chars: int) -> str:
 
 
 def _dingtalk_signed_url(url: str, secret: str, *, timestamp_ms: Optional[int] = None) -> str:
-    """Append DingTalk HMAC-SHA256 timestamp and sign parameters when secret is configured."""
+    """Append DingTalk HMAC-SHA256 timestamp and sign parameters safely via urlsplit."""
     clean_secret = str(secret or "").strip()
     if not clean_secret:
         return url
@@ -135,8 +136,15 @@ def _dingtalk_signed_url(url: str, secret: str, *, timestamp_ms: Optional[int] =
     string_to_sign = f"{ts}\n{clean_secret}".encode("utf-8")
     digest = hmac.new(clean_secret.encode("utf-8"), string_to_sign, hashlib.sha256).digest()
     sign = urllib.parse.quote_plus(base64.b64encode(digest).decode("utf-8"))
-    sep = "&" if "?" in url else "?"
-    return f"{url}{sep}timestamp={ts}&sign={sign}"
+    parts = urllib.parse.urlsplit(url)
+    kept_q = [
+        (k, v)
+        for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+        if k.lower() not in {"timestamp", "sign"}
+    ]
+    base_q = urllib.parse.urlencode(kept_q)
+    new_q = f"{base_q}&timestamp={ts}&sign={sign}" if base_q else f"timestamp={ts}&sign={sign}"
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, new_q, ""))
 
 
 def _feishu_sign(secret: str, timestamp_sec: int) -> str:
@@ -174,7 +182,9 @@ def build_webhook_request(
 
     if norm_kind == "dingtalk":
         signed_url = _dingtalk_signed_url(target_url, secret, timestamp_ms=int(ts_float * 1000))
-        content = _truncate_chars(clean_md, _MAX_BODY_CHARS)
+        # DingTalk Markdown collapses single \n linebreaks unless trailing double-spaces are present.
+        dt_md = re.sub(r"(?<!  )\n", "  \n", clean_md.replace("\r\n", "\n"))
+        content = _truncate_chars(dt_md, _MAX_BODY_CHARS)
         return signed_url, {
             "msgtype": "markdown",
             "markdown": {"title": clean_title, "text": content},
@@ -183,7 +193,7 @@ def build_webhook_request(
     if norm_kind == "feishu":
         ts_sec = int(ts_float)
         # Feishu interactive card markdown doesn't render ATX headings or blockquotes; convert to bold/clean lines.
-        feishu_md = _FEISHU_HEADING_RE.sub(r"**\1**", clean_md)
+        feishu_md = _FEISHU_HEADING_RE.sub(lambda m: f"**{m.group(1).strip('* ')}**", clean_md)
         feishu_md = _FEISHU_QUOTE_RE.sub("｜ ", feishu_md)
         card_body = _truncate_chars(feishu_md, _MAX_BODY_CHARS)
         payload: Dict[str, Any] = {
@@ -251,7 +261,7 @@ def _is_platform_rate_limited(kind: str, raw_body: str) -> bool:
     raw_code = (
         parsed.get("errcode")
         if kind in {"wecom", "dingtalk"}
-        else parsed.get("code", parsed.get("StatusCode"))
+        else (parsed.get("code") if parsed.get("code") is not None else parsed.get("StatusCode"))
     )
     try:
         return int(raw_code) in _TRANSIENT_PLATFORM_CODES
@@ -274,7 +284,7 @@ def _check_platform_response(kind: str, raw_body: str) -> None:
             errmsg = parsed.get("errmsg") or "未知错误"
             raise WebhookError(f"{WEBHOOK_KINDS.get(kind, kind)}返回错误（{errcode}）：{errmsg}")
     elif kind == "feishu":
-        code = parsed.get("code", parsed.get("StatusCode"))
+        code = parsed.get("code") if parsed.get("code") is not None else parsed.get("StatusCode")
         if code not in (None, 0, "0"):
             msg = parsed.get("msg") or parsed.get("StatusMessage") or "未知错误"
             raise WebhookError(f"飞书机器人返回错误（{code}）：{msg}")
@@ -344,7 +354,9 @@ def send_webhook(
                     continue
                 detail = ""
                 try:
-                    detail = exc.read(4096).decode("utf-8", errors="replace").strip()
+                    raw_err = _decompress_http_body(exc.read(4096), getattr(exc, "headers", None) or {}, 8192)
+                    detail = raw_err.decode("utf-8", errors="replace").strip()
+                    detail = re.sub(r"(?i)([?&](?:token|key|sign|access_token|secret)=)[^&\s\"']+", r"\1[REDACTED]", detail)
                 except Exception:
                     pass
                 raise WebhookError(
@@ -356,14 +368,21 @@ def send_webhook(
                 except Exception:
                     pass
         except urllib.error.URLError as exc:
-            # Never retry permanent TLS certificate verification failures.
-            if isinstance(getattr(exc, "reason", None), ssl.SSLCertVerificationError):
-                raise WebhookError(f"Webhook TLS 证书校验失败：{exc.reason}") from None
+            reason = getattr(exc, "reason", None)
+            # Never retry permanent TLS failures, DNS resolution failures, or timeouts on non-idempotent POST.
+            if isinstance(reason, ssl.SSLCertVerificationError):
+                raise WebhookError(f"Webhook TLS 证书校验失败：{reason}") from None
+            if isinstance(reason, (TimeoutError, socket.timeout, socket.gaierror)):
+                raise WebhookError(f"无法连接 Webhook 地址：{reason}") from None
             if attempt + 1 < attempts:
                 time.sleep(0.6 * (2 ** attempt))
                 continue
-            raise WebhookError(f"无法连接 Webhook 地址：{exc.reason}") from None
+            raise WebhookError(f"无法连接 Webhook 地址：{reason}") from None
         except (http.client.HTTPException, OSError) as exc:
+            if isinstance(exc, ssl.SSLCertVerificationError):
+                raise WebhookError(f"Webhook TLS 证书校验失败：{exc}") from None
+            if isinstance(exc, (TimeoutError, socket.timeout, socket.gaierror)):
+                raise WebhookError(f"Webhook 网络请求超时或域名解析失败：{exc}") from None
             if attempt + 1 < attempts:
                 time.sleep(0.6 * (2 ** attempt))
                 continue

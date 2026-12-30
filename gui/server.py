@@ -863,16 +863,23 @@ class GUIStateManager:
         if self.is_monitoring:
             selected_ids = {item["id"] for item in clean}
             with self._lock:
-                watermarks = {
-                    group_id: seq for group_id, seq in self.monitor_watermarks.items()
-                    if group_id in selected_ids
-                }
-            with self._db_read_guard():
-                for item in clean:
-                    if item["id"] not in watermarks:
-                        watermarks[item["id"]] = self.reader.latest_sequence(item["id"])
+                existing_ids = set(self.monitor_watermarks.keys())
+            new_ids = [item["id"] for item in clean if item["id"] not in existing_ids]
+            new_watermarks: Dict[str, int] = {}
+            if new_ids:
+                with self._db_read_guard():
+                    if getattr(self.reader, "connected", True):
+                        for gid in new_ids:
+                            new_watermarks[gid] = self.reader.latest_sequence(gid)
             with self._lock:
-                self.monitor_watermarks = watermarks
+                if self.is_monitoring:
+                    merged = {
+                        group_id: seq for group_id, seq in self.monitor_watermarks.items()
+                        if group_id in selected_ids
+                    }
+                    for gid, seq in new_watermarks.items():
+                        merged.setdefault(gid, seq)
+                    self.monitor_watermarks = merged
                 self.monitor_retry_after = {
                     group_id: retry_at
                     for group_id, retry_at in getattr(self, "monitor_retry_after", {}).items()
@@ -1286,14 +1293,17 @@ class GUIStateManager:
                     .get("partial_failures")
                 )
                 live_job.setdefault("results", {})[gid] = entry
+                live_job.pop("_combine_key", None)
                 if isinstance(live_job.get("errors"), dict):
                     live_job["errors"].pop(gid, None)
                 live_job["status"] = "completed"
                 live_job["stage"] = "completed"
                 live_job["message"] = "断点补全完成" if prev_partial else "单群重试完成"
-                updated_snapshot = copy.deepcopy(live_job)
+                updated_snapshot = None
             else:
                 updated_snapshot = copy.deepcopy(job)
+        if updated_snapshot is None:
+            updated_snapshot = self.get_summary_job(job_id) or copy.deepcopy(job)
         storage = getattr(self, "storage", None)
         if storage is not None:
             storage.set_meta(f"last_manual_summary_end:{gid}", end_dt.isoformat())
@@ -2413,7 +2423,7 @@ class GUIStateManager:
             def update_overall_progress(gid: str, frac: float, text: str, *, stage: Optional[str] = None) -> None:
                 clamped = max(0.0, min(1.0, float(frac)))
                 with self._summary_job_lock:
-                    if job.get("status") == "cancelling":
+                    if job.get("status") in {"cancelling", "cancelled"}:
                         return
                     if clamped > group_progress_map.get(gid, 0.0):
                         group_progress_map[gid] = clamped
@@ -2517,10 +2527,14 @@ class GUIStateManager:
                             if isinstance(raw_cached, dict):
                                 cached_entry = copy.deepcopy(raw_cached)
                     if cached_entry is not None:
+                        if is_cancelled():
+                            return
                         if isinstance(cached_entry.get("summary"), dict):
                             cached_entry["summary"]["deduplicated"] = True
                             cached_entry["summary"]["elapsed_seconds"] = 0.0
                         with self._summary_job_lock:
+                            if is_cancelled():
+                                return
                             job["results"][group_id] = cached_entry
                             job["message"] = f"【{group['name']}】命中本次会话去重缓存（0 Token）"
                     else:
@@ -2538,18 +2552,24 @@ class GUIStateManager:
                             chunk_cache_lock=self._chunk_checkpoint_lock,
                             bypass_chunk_cache_read=bool(force_refresh),
                         )
+                        if is_cancelled():
+                            return
                         fresh_entry = {
                             "summary": result,
                             "markdown": summary_to_markdown(result),
                             "wechat_text": summary_to_wechat_text(result),
                         }
                         with self._summary_job_lock:
+                            if is_cancelled():
+                                return
                             job["results"][group_id] = fresh_entry
                             if not result.get("partial_failures"):
                                 self._summary_dedup_cache[dedup_key] = copy.deepcopy(fresh_entry)
                                 while len(self._summary_dedup_cache) > 64:
                                     oldest_fp = next(iter(self._summary_dedup_cache))
                                     self._summary_dedup_cache.pop(oldest_fp, None)
+                    if is_cancelled():
+                        return
                     storage = getattr(self, "storage", None)
                     if storage is not None:
                         storage.set_meta(f"last_manual_summary_end:{group_id}", end.isoformat())
@@ -2561,10 +2581,14 @@ class GUIStateManager:
                     if is_cancelled():
                         return
                     with self._summary_job_lock:
+                        if is_cancelled():
+                            return
                         job["errors"][group_id] = _scrub_sensitive_text(exc)
                 finally:
                     messages.clear()
                 with self._summary_job_lock:
+                    if is_cancelled() or job.get("status") in {"cancelling", "cancelled"}:
+                        return
                     completed_count += 1
                     group_progress_map[group_id] = 1.0
                     job["progress"] = max(job["progress"], round(completed_count / group_total * 100))
@@ -2886,7 +2910,17 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
         else:
             self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
 
-    def _json(self, data: Any, status: int = 200):
+    def parse_request(self) -> bool:
+        self._headers_sent = False
+        return super().parse_request()
+
+    def end_headers(self) -> None:
+        self._headers_sent = True
+        super().end_headers()
+
+    def _json(self, data: Any, status: int = 200, *, close: bool = False):
+        if close:
+            self.close_connection = True
         body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         use_gzip = (
             len(body) >= 16_384
@@ -2902,14 +2936,16 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if close or getattr(self, "close_connection", False):
+                self.send_header("Connection", "close")
             self._send_security_headers()
             self.end_headers()
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, TimeoutError):
             LOGGER.debug("客户端已关闭连接（%s）", self.path)
 
     def _reject(self, message: str, status: int = 403) -> None:
-        self._json({"success": False, "message": message}, status)
+        self._json({"success": False, "message": message}, status, close=True)
 
     def _extract_request_token(self) -> str:
         header_token = str(self.headers.get(SESSION_HEADER_NAME) or "").strip()
@@ -2965,14 +3001,57 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
         return parsed if isinstance(parsed, dict) else {}
 
     def _raw_json_payload(self) -> Any:
+        max_bytes = 2_000_000
+        te = str(self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            buf = bytearray()
+            while True:
+                size_line = self.rfile.readline(128)
+                if not size_line:
+                    self.close_connection = True
+                    raise ValueError("分块请求体未正常结束")
+                size_token = size_line.split(b";", 1)[0].strip()
+                try:
+                    chunk_size = int(size_token, 16)
+                except ValueError:
+                    self.close_connection = True
+                    raise ValueError("无效的 chunked 分块长度") from None
+                if chunk_size < 0:
+                    self.close_connection = True
+                    raise ValueError("无效的 chunked 分块长度")
+                if chunk_size == 0:
+                    # Drain optional trailer headers until blank CRLF line.
+                    for _ in range(32):
+                        trailer = self.rfile.readline(1024)
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
+                    break
+                if len(buf) + chunk_size > max_bytes:
+                    self.close_connection = True
+                    raise ValueError("请求内容过大")
+                chunk = self.rfile.read(chunk_size)
+                if len(chunk) != chunk_size:
+                    self.close_connection = True
+                    raise ValueError("分块请求体不完整")
+                buf.extend(chunk)
+                crlf = self.rfile.readline(8)
+                if crlf not in (b"\r\n", b"\n"):
+                    self.close_connection = True
+                    raise ValueError("无效的 chunked 分块分隔符")
+            raw = bytes(buf) if buf else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
         raw_length = self.headers.get("Content-Length", "0")
         try:
             length = int(raw_length)
         except ValueError:
+            self.close_connection = True
             raise ValueError("无效的 Content-Length 请求头") from None
         if length < 0:
+            self.close_connection = True
             raise ValueError("无效的 Content-Length 请求头")
-        if length > 2_000_000:
+        if length > max_bytes:
+            self.close_connection = True
             raise ValueError("请求内容过大")
         raw = self.rfile.read(length) if length else b"{}"
         return json.loads(raw.decode("utf-8"))
@@ -2983,6 +3062,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             self._json(
                 {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32001, "message": "本地 MCP 服务未启用，请在看板设置中开启"}},
                 403,
+                close=True,
             )
             return None
         expected_mcp = str(mcp_cfg.get("token") or "")
@@ -2996,13 +3076,18 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             self._json(
                 {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32002, "message": "无效的 MCP Bearer 令牌"}},
                 401,
+                close=True,
             )
             return None
         return mcp_cfg
 
     def _error(self, exc: Exception):
-        if isinstance(exc, (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)):
+        if isinstance(exc, (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, TimeoutError, socket.timeout)):
             LOGGER.debug("客户端连接中断（%s）：%s", self.path, exc)
+            return
+        if getattr(self, "_headers_sent", False):
+            self.close_connection = True
+            LOGGER.debug("响应头已发出后发生异常（%s）：%s", self.path, exc)
             return
         if isinstance(exc, (ValueError, APIClientError, WebhookError)):
             LOGGER.warning("本地接口请求被拒绝（%s）：%s", self.path, exc)
@@ -3490,10 +3575,25 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/wechat/relaunch-admin":
                 if not getattr(sys, "frozen", False):
                     raise ValueError("源码运行时请手动以管理员身份启动终端")
-                result = ctypes.windll.shell32.ShellExecuteW(
-                    None, "runas", sys.executable, "", str(Path(sys.executable).parent), 1
+                shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+                shell32.ShellExecuteW.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_wchar_p,
+                    ctypes.c_wchar_p,
+                    ctypes.c_wchar_p,
+                    ctypes.c_wchar_p,
+                    ctypes.c_int,
+                ]
+                shell32.ShellExecuteW.restype = ctypes.c_void_p
+                result = shell32.ShellExecuteW(
+                    None,
+                    "runas",
+                    sys.executable,
+                    f"--wait-pid {os.getpid()}",
+                    str(Path(sys.executable).parent),
+                    1,
                 )
-                if result <= 32:
+                if int(result or 0) <= 32:
                     raise RuntimeError("未能请求管理员权限")
                 manager.should_exit = True
                 return self._json({"success": True, "message": "正在以管理员身份重新启动"})
