@@ -20,7 +20,13 @@ from datetime import datetime
 from typing import Any, Callable, Dict, Optional
 
 from config import APP_NAME, APP_VERSION
-from core.ai_client import _build_proxy_url, _decompress_http_body, _get_shared_ssl_context, _parse_retry_after
+from core.ai_client import (
+    _build_proxy_url,
+    _decompress_http_body,
+    _get_shared_ssl_context,
+    _is_ssl_or_proxy_transport_error,
+    _parse_retry_after,
+)
 
 
 LOGGER = logging.getLogger("wechat_ai_summary")
@@ -31,6 +37,11 @@ WEBHOOK_KINDS = {
     "feishu": "飞书群机器人",
     "generic": "通用 JSON Webhook",
 }
+_CN_DIRECT_WEBHOOK_HOSTS = frozenset({
+    "qyapi.weixin.qq.com",
+    "oapi.dingtalk.com",
+    "open.feishu.cn",
+})
 DEFAULT_WEBHOOK_TIMEOUT = 15
 _MAX_WECOM_BYTES = 3900
 _MAX_BODY_CHARS = 3800
@@ -232,19 +243,36 @@ def build_webhook_request(
     }
 
 
+def _build_direct_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(
+        _WebhookNoRedirectHandler(),
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=_get_shared_ssl_context()),
+    )
+
+
 def _build_opener(proxy_config: Optional[Dict[str, str]], target_url: str) -> urllib.request.OpenerDirector:
     handlers: list = [_WebhookNoRedirectHandler()]
-    host = urllib.parse.urlsplit(target_url).hostname or ""
+    host = (urllib.parse.urlsplit(target_url).hostname or "").strip().lower()
+    explicit_proxy = (
+        str(proxy_config.get("proxy_url") or "").strip()
+        if isinstance(proxy_config, dict)
+        else ""
+    )
     if _is_loopback_host(host):
         handlers.append(urllib.request.ProxyHandler({}))
-    elif isinstance(proxy_config, dict) and str(proxy_config.get("proxy_url") or "").strip():
+    elif explicit_proxy:
         proxy = _build_proxy_url(
-            proxy_config.get("proxy_url", ""),
+            explicit_proxy,
             proxy_config.get("proxy_username", ""),
             proxy_config.get("proxy_password", ""),
         )
         if proxy:
             handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    elif host in _CN_DIRECT_WEBHOOK_HOSTS:
+        # Bypass Windows VPN/system proxy for domestic CN webhooks (WeCom/DingTalk/Feishu)
+        # to prevent SSL UNEXPECTED_EOF_WHILE_READING under VPN.
+        handlers.append(urllib.request.ProxyHandler({}))
     handlers.append(urllib.request.HTTPSHandler(context=_get_shared_ssl_context()))
     return urllib.request.build_opener(*handlers)
 
@@ -337,10 +365,26 @@ def send_webhook(
     )
     proxy_cfg = proxy_provider() if callable(proxy_provider) else None
     opener = _build_opener(proxy_cfg, target_url)
+    target_host = (urllib.parse.urlsplit(target_url).hostname or "").strip().lower()
+    has_explicit_proxy = bool(isinstance(proxy_cfg, dict) and str(proxy_cfg.get("proxy_url") or "").strip())
     req_timeout = max(3, min(int(timeout or DEFAULT_WEBHOOK_TIMEOUT), 60))
     attempts = max(1, min(int(max_attempts or 1), 3))
     status_code = 200
     resp_text = ""
+
+    def _try_cn_direct_fallback(exc: Exception) -> Optional[tuple[int, str]]:
+        if not (has_explicit_proxy and target_host in _CN_DIRECT_WEBHOOK_HOSTS and _is_ssl_or_proxy_transport_error(exc)):
+            return None
+        try:
+            with _build_direct_opener().open(req, timeout=req_timeout) as fb_resp:
+                fb_status = getattr(fb_resp, "status", 200)
+                fb_bytes = _decompress_http_body(
+                    fb_resp.read(65_536), getattr(fb_resp, "headers", None) or {}, 131_072,
+                )
+                return fb_status, fb_bytes.decode("utf-8", errors="replace")
+        except Exception:
+            return None
+
     for attempt in range(attempts):
         try:
             with opener.open(req, timeout=req_timeout) as resp:
@@ -378,6 +422,10 @@ def send_webhook(
                 except Exception:
                     pass
         except urllib.error.URLError as exc:
+            fb = _try_cn_direct_fallback(exc)
+            if fb is not None:
+                status_code, resp_text = fb
+                break
             reason = getattr(exc, "reason", None)
             # Never retry permanent TLS failures, connection refused, DNS, proxy 403/407, or POST timeouts.
             if isinstance(reason, ssl.SSLError):
@@ -391,6 +439,10 @@ def send_webhook(
                 continue
             raise WebhookError(f"无法连接 Webhook 地址：{reason}") from None
         except (http.client.HTTPException, OSError) as exc:
+            fb = _try_cn_direct_fallback(exc)
+            if fb is not None:
+                status_code, resp_text = fb
+                break
             if isinstance(exc, ssl.SSLError):
                 raise WebhookError(f"Webhook TLS 连接或证书校验失败：{exc}") from None
             if isinstance(exc, (TimeoutError, socket.timeout, socket.gaierror, ConnectionRefusedError)):

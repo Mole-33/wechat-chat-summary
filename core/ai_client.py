@@ -57,6 +57,11 @@ _CN_DIRECT_HOSTS = frozenset({
     "api.moonshot.cn",
     "api.minimax.chat",
     "api.minimaxi.com",
+    "api.hunyuan.cloud.tencent.com",
+    "qianfan.baidubce.com",
+    "api.baichuan-ai.com",
+    "api.stepfun.com",
+    "spark-api-open.xf-yun.com",
 })
 _TRANSIENT_STREAM_ERRORS = (
     http.client.RemoteDisconnected,

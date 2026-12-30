@@ -9,6 +9,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -158,6 +159,10 @@ class UpdateManager:
             raise RuntimeError(f"更新服务器返回 HTTP {code}") from None
         except (http.client.HTTPException, urllib.error.URLError, socket.timeout, TimeoutError) as exc:
             reason = getattr(exc, "reason", exc)
+            if isinstance(reason, ssl.SSLError) or "eof" in str(reason).lower():
+                raise RuntimeError(
+                    f"无法连接 GitHub 更新服务器（TLS 握手被代理或 VPN 中断：{reason}）；请切换 VPN 节点或在设置中检查代理"
+                ) from None
             raise RuntimeError(f"无法连接 GitHub 更新服务器：{reason}；如网络受限请先在设置中配置代理") from None
 
     def _get_json(self, url: str) -> Dict:
@@ -291,6 +296,9 @@ class UpdateManager:
                         raise
                     time.sleep(0.05 * (attempt + 1))
             return target
+        except PermissionError as exc:
+            part_path.unlink(missing_ok=True)
+            raise RuntimeError(f"更新包目标文件被占用，请关闭占用程序后重试：{exc}") from None
         except (http.client.HTTPException, socket.timeout, TimeoutError, ConnectionResetError, OSError) as exc:
             part_path.unlink(missing_ok=True)
             raise RuntimeError(f"更新包下载中断，请检查网络或代理后重试：{exc}") from None

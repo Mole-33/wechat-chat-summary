@@ -2825,6 +2825,25 @@ class TestStatsAndPrivacy(unittest.TestCase):
                 st = sm.get_storage_stats()
             self.assertTrue(st["integrity_ok"])
 
+        # 3. Atomic OOXML Excel export never deletes an existing target file if streaming fails mid-write.
+        import io
+        from core.reporter import ReportGenerator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = Path(tmp) / "existing.xlsx"
+            existing.write_bytes(b"KEEP_EXISTING_REPORT")
+            rg = ReportGenerator(output_dir=Path(tmp))
+            with self.assertRaises(Exception):
+                rg._write_ooxml_streamed_sheet3(
+                    io.BytesIO(b"not-a-zip"),
+                    [],
+                    existing,
+                    auto_named=False,
+                )
+            self.assertEqual(existing.read_bytes(), b"KEEP_EXISTING_REPORT")
+            leftovers = list(Path(tmp).glob("*.tmp"))
+            self.assertEqual(leftovers, [])
+
 
 if __name__ == "__main__":
     unittest.main()
