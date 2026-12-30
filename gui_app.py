@@ -85,6 +85,7 @@ def cleanup_stale_temp_artifacts(
     *,
     data_dir: Path = DATA_DIR,
     logs_dir: Path = LOGS_DIR,
+    reports_dir: Optional[Path] = None,
     runtime_dir: Path = RUNTIME_DIR,
     temp_root: Optional[Path] = None,
     max_age_seconds: float = 3600.0,
@@ -98,12 +99,20 @@ def cleanup_stale_temp_artifacts(
     removed_files = 0
     removed_dirs = 0
 
-    for folder, suffix in (
+    resolved_reports = (
+        reports_dir
+        if reports_dir is not None
+        else (REPORTS_DIR if (data_dir == DATA_DIR and logs_dir == LOGS_DIR) else None)
+    )
+    sweep_targets = [
         (data_dir, ".tmp"),
         (logs_dir, ".tmp"),
-        (REPORTS_DIR, ".tmp"),
         (Path(data_dir) / "updates", ".part"),
-    ):
+    ]
+    if resolved_reports is not None:
+        sweep_targets.append((resolved_reports, ".tmp"))
+
+    for folder, suffix in sweep_targets:
         try:
             p = Path(folder)
             if not p.exists() or not p.is_dir():
@@ -121,7 +130,7 @@ def cleanup_stale_temp_artifacts(
             continue
 
     protected_paths = set()
-    for base in (data_dir, logs_dir, USER_DATA_DIR):
+    for base in (data_dir, logs_dir, resolved_reports, USER_DATA_DIR):
         if base is None:
             continue
         try:

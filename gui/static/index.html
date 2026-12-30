@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark light">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
   <title>微信群聊 AI 总结助手</title>
   <link rel="icon" type="image/png" href="favicon.png">
   <link rel="stylesheet" href="style.css">
@@ -336,7 +336,7 @@
           <div class="panel-header">
             <div class="section-heading"><h2>全员发言统计排行榜</h2><span id="statsPeriodBadge" class="badge badge-cyan hidden"></span></div>
             <div class="inline-controls compact">
-              <select id="statsGroup" class="form-control"></select>
+              <select id="statsGroup" class="form-control" aria-label="统计群聊"></select>
               <select id="statsScope" class="form-control stats-scope-select" aria-label="统计周期">
                 <option value="day" selected>单日统计</option>
                 <option value="7">近 7 天周榜</option>
@@ -344,7 +344,7 @@
               </select>
               <div id="statsDateStepper" class="date-stepper">
                 <button id="btnStatsPrevDay" type="button" class="btn btn-secondary btn-step" title="前一天" aria-label="查看前一天">‹</button>
-                <input id="statsDate" type="date" list="statsDateOptions" class="form-control">
+                <input id="statsDate" type="date" list="statsDateOptions" class="form-control" aria-label="统计日期">
                 <button id="btnStatsNextDay" type="button" class="btn btn-secondary btn-step" title="后一天" aria-label="查看后一天">›</button>
               </div>
               <datalist id="statsDateOptions"></datalist>
