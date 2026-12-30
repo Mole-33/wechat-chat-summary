@@ -38,10 +38,11 @@ REDIRECT_HTTP_CODES = {301, 302, 303, 307, 308}
 MAX_RETRY_AFTER_SECONDS = 30.0
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 DEFAULT_CLIENT_MAX_INFLIGHT = 6
-_REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5", "deepseek-reasoner", "deepseek-r1", "qwq", "glm-z1", "gemini-2.5")
+_REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5", "deepseek-reasoner", "deepseek-r1", "qwq", "glm-z1", "gemini-2.5", "kimi-k2.5")
 _REASONING_MODEL_SUFFIXES = ("-thinking", "-reasoner", "-r1")
 _REJECTED_PARAMS_LOCK = threading.Lock()
 _REJECTED_PARAMS_CACHE: Dict[tuple[str, str], set] = {}
+_REQUIRED_PARAMS_CACHE: Dict[tuple[str, str], Dict[str, Any]] = {}
 _TRANSIENT_STREAM_ERRORS = (
     http.client.RemoteDisconnected,
     http.client.IncompleteRead,
@@ -548,6 +549,7 @@ class CompatibleAIClient:
         self._https_pool = _get_shared_https_pool()
         shared_ssl = _get_shared_ssl_context()
         handlers: List[urllib.request.BaseHandler] = [_NoRedirectHandler()]
+        is_loopback_base = _is_local_host(str(self.profile.get("base_url") or ""), allow_private_lan=False)
         if self.profile.get("bypass_system_proxy"):
             handlers.append(urllib.request.ProxyHandler({}))
             handlers.append(_PooledHTTPSHandler(shared_ssl, self._https_pool))
@@ -559,6 +561,10 @@ class CompatibleAIClient:
                 })
             )
             handlers.append(urllib.request.HTTPSHandler(context=shared_ssl))
+        elif is_loopback_base:
+            # Never route localhost Ollama/LM Studio through Windows system proxy (e.g. Clash/V2Ray).
+            handlers.append(urllib.request.ProxyHandler({}))
+            handlers.append(_PooledHTTPSHandler(shared_ssl, self._https_pool))
         else:
             handlers.append(_PooledHTTPSHandler(shared_ssl, self._https_pool))
         self.opener = urllib.request.build_opener(*handlers)
@@ -786,20 +792,32 @@ class CompatibleAIClient:
             body["response_format"] = {"type": "json_object"}
         if max_tokens is not None and int(max_tokens) > 0 and not _is_reasoning_model(model):
             body["max_tokens"] = int(max_tokens)
-        if self.profile.get("kind") == "openai":
+        kind_low = str(self.profile.get("kind") or "").strip().lower()
+        model_low = model.lower()
+        model_tail = model_low.rsplit("/", 1)[-1]
+        if kind_low == "openai":
             body["store"] = False
-        if self.profile.get("kind") == "minimax" and model.lower().startswith("minimax-m3"):
-            # M3 enables reasoning by default. A chat-summary task benefits from
-            # direct JSON output and lower latency rather than a visible chain of thought.
+        if (
+            (kind_low == "minimax" and model_tail.startswith("minimax-m3"))
+            or (kind_low == "zhipu" and model_tail.startswith(("glm-4.5", "glm-4.6", "glm-4.7")))
+            or (kind_low == "doubao" and model_tail.startswith(("doubao-seed-1-6", "doubao-seed-1-8", "doubao-seed-1.6", "doubao-seed-1.8")))
+            or (kind_low == "kimi" and model_tail.startswith("kimi-k2.5"))
+        ):
+            # Disable default chain-of-thought reasoning on structured JSON summaries (saves 2x-5x output tokens & latency).
             body["thinking"] = {"type": "disabled"}
-        if self.profile.get("kind") == "qwen" and "qwen3" in model.lower():
-            # DashScope rejects non-streaming qwen3-* calls unless enable_thinking=False is explicit.
+        if kind_low in {"qwen", "siliconflow"} and "qwen3" in model_low:
+            # DashScope/SiliconFlow qwen3-* models save tokens and avoid non-streaming 400 when enable_thinking=False.
             body["enable_thinking"] = False
-        param_cache_key = (url.lower(), model.lower())
+        param_cache_key = (url.lower(), model_low)
         with _REJECTED_PARAMS_LOCK:
             previously_rejected = set(_REJECTED_PARAMS_CACHE.get(param_cache_key, ()))
+            previously_required = dict(_REQUIRED_PARAMS_CACHE.get(param_cache_key, {}))
+        for req_k, req_v in previously_required.items():
+            if req_k not in body:
+                body[req_k] = req_v
         request_body = {k: v for k, v in body.items() if k not in previously_rejected}
         newly_rejected: set = set()
+        newly_required: Dict[str, Any] = {}
         for _fallback_step in range(7):
             try:
                 payload = self._request(
@@ -840,6 +858,7 @@ class CompatibleAIClient:
                 if "enable_thinking" in msg:
                     if "enable_thinking" not in request_body and "false" in msg:
                         request_body["enable_thinking"] = False
+                        newly_required["enable_thinking"] = False
                         stripped = True
                     elif "enable_thinking" in request_body:
                         request_body.pop("enable_thinking", None)
@@ -849,11 +868,16 @@ class CompatibleAIClient:
                     raise
         else:
             raise APIClientError("平台拒绝了当前模型参数组合")
-        if newly_rejected:
+        if newly_rejected or newly_required:
             with _REJECTED_PARAMS_LOCK:
-                if len(_REJECTED_PARAMS_CACHE) > 64:
-                    _REJECTED_PARAMS_CACHE.clear()
-                _REJECTED_PARAMS_CACHE.setdefault(param_cache_key, set()).update(newly_rejected)
+                if newly_rejected:
+                    if len(_REJECTED_PARAMS_CACHE) > 64:
+                        _REJECTED_PARAMS_CACHE.clear()
+                    _REJECTED_PARAMS_CACHE.setdefault(param_cache_key, set()).update(newly_rejected)
+                if newly_required:
+                    if len(_REQUIRED_PARAMS_CACHE) > 64:
+                        _REQUIRED_PARAMS_CACHE.clear()
+                    _REQUIRED_PARAMS_CACHE.setdefault(param_cache_key, {}).update(newly_required)
         if not isinstance(payload, dict):
             raise APIClientError("平台返回了格式异常的 JSON 响应")
         error = _error_message(payload)
@@ -861,12 +885,22 @@ class CompatibleAIClient:
             raise APIClientError(f"平台返回错误：{error}")
         try:
             choice = payload["choices"][0]
-            content = _extract_message_text(choice["message"]["content"])
-        except (KeyError, IndexError, TypeError):
+            msg_obj = choice["message"]
+            content = _extract_message_text(msg_obj.get("content"))
+        except (KeyError, IndexError, TypeError, AttributeError):
             raise APIClientError("平台响应中缺少模型输出文本") from None
         finish_reason = str(choice.get("finish_reason") or "").lower()
-        if not content.strip() and finish_reason == "length":
-            raise APIClientError("模型输出被长度上限截断，请调小“单段 Token 上限”后重试")
+        if not content.strip():
+            # Some reasoning models place final JSON inside reasoning_content when content is empty.
+            rc = msg_obj.get("reasoning_content")
+            if isinstance(rc, str) and "{" in rc and "}" in rc:
+                content = rc
+            elif finish_reason == "length":
+                raise APIClientError("模型输出被长度上限截断，请调小“单段 Token 上限”后重试")
+            elif finish_reason in {"content_filter", "safety", "sensitive"}:
+                raise APIClientError(f"模型因安全策略过滤了本段输出（content_filter: {finish_reason}）")
+            else:
+                raise APIClientError("模型返回了空文本响应，请重试或切换模型")
         return {"content": content, "usage": payload.get("usage", {}), "finish_reason": finish_reason}
 
     def _resolve_temperature(self, model: str, override: float | None) -> float | None:

@@ -905,6 +905,56 @@ class TestCompatibleAIClient(unittest.TestCase):
         with _REJECTED_PARAMS_LOCK:
             _REJECTED_PARAMS_CACHE.pop(cache_key, None)
 
+    def test_v116_wave35_thinking_disable_required_param_cache_content_filter_and_loopback_proxy(self):
+        from core.ai_client import (
+            CompatibleAIClient,
+            _REJECTED_PARAMS_CACHE,
+            _REJECTED_PARAMS_LOCK,
+            _REQUIRED_PARAMS_CACHE,
+        )
+
+        # 1. Zhipu glm-4.5 / Doubao doubao-seed-1-6 / Kimi kimi-k2.5 auto-inject thinking=disabled.
+        for kind, model in (("zhipu", "glm-4.5"), ("doubao", "doubao-seed-1-6-250615"), ("kimi", "kimi-k2.5")):
+            cli = CompatibleAIClient({"kind": kind, "base_url": "https://api.example/v1", "api_key": "sk-test", "model": model})
+            sent = []
+            cli._request = lambda m, u, p=None, **_kw: (
+                sent.append(dict(p or {})),
+                {"choices": [{"message": {"content": '{"ok":1}'}, "finish_reason": "stop"}]},
+            )[1]
+            cli.chat("sys", "hi")
+            self.assertEqual(sent[0].get("thinking"), {"type": "disabled"}, msg=f"{kind}/{model}")
+
+        # 2. Required enable_thinking=False is cached across calls after first 400.
+        base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        model = "qwen-plus-latest-w35"
+        ck = (_endpoint(base_url, "chat/completions").lower(), model.lower())
+        with _REJECTED_PARAMS_LOCK:
+            _REJECTED_PARAMS_CACHE.pop(ck, None)
+            _REQUIRED_PARAMS_CACHE.pop(ck, None)
+        q_cli = CompatibleAIClient({"kind": "qwen", "base_url": base_url, "api_key": "sk-test", "model": model})
+        q_seen = []
+
+        def fake_q(method, url, payload=None, **_kw):
+            q_seen.append(dict(payload or {}))
+            if payload.get("enable_thinking") is not False:
+                raise APIClientError("HTTP 400: parameter enable_thinking must be set to false for non-streaming calls")
+            return {"choices": [{"message": {"content": '{"ok":1}'}, "finish_reason": "stop"}]}
+
+        q_cli._request = fake_q
+        q_cli.chat("sys", "hi1")
+        q_cli.chat("sys", "hi2")
+        self.assertEqual(len(q_seen), 3)  # 2 on first call + 1 cached on second call
+        self.assertIs(q_seen[2].get("enable_thinking"), False)
+        with _REJECTED_PARAMS_LOCK:
+            _REJECTED_PARAMS_CACHE.pop(ck, None)
+            _REQUIRED_PARAMS_CACHE.pop(ck, None)
+
+        # 3. Empty content with finish_reason="content_filter" raises distinct APIClientError instead of silent blank.
+        cf_cli = CompatibleAIClient({"kind": "openai", "base_url": "https://api.example/v1", "api_key": "sk-test", "model": "gpt-4o"})
+        cf_cli._request = lambda *a, **k: {"choices": [{"message": {"content": ""}, "finish_reason": "content_filter"}]}
+        with self.assertRaisesRegex(APIClientError, "content_filter"):
+            cf_cli.chat("sys", "hi")
+
 
 if __name__ == "__main__":
     unittest.main()

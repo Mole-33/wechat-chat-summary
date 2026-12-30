@@ -270,13 +270,20 @@ def _is_platform_rate_limited(kind: str, raw_body: str) -> bool:
 
 
 def _check_platform_response(kind: str, raw_body: str) -> None:
-    if not raw_body.strip():
+    stripped = raw_body.strip()
+    if not stripped:
+        if kind in {"wecom", "dingtalk", "feishu"}:
+            raise WebhookError(f"{WEBHOOK_KINDS.get(kind, kind)}返回了空响应，请检查地址或代理/网关拦截")
         return
     try:
-        parsed = json.loads(raw_body)
+        parsed = json.loads(stripped)
     except json.JSONDecodeError:
+        if kind in {"wecom", "dingtalk", "feishu"}:
+            raise WebhookError(f"{WEBHOOK_KINDS.get(kind, kind)}返回了非 JSON 响应，请检查 Webhook 地址或代理/网关拦截") from None
         return
     if not isinstance(parsed, dict):
+        if kind in {"wecom", "dingtalk", "feishu"}:
+            raise WebhookError(f"{WEBHOOK_KINDS.get(kind, kind)}返回了格式异常的响应")
         return
     if kind in {"wecom", "dingtalk"}:
         errcode = parsed.get("errcode")
@@ -338,7 +345,10 @@ def send_webhook(
         try:
             with opener.open(req, timeout=req_timeout) as resp:
                 status_code = getattr(resp, "status", 200)
-                resp_text = resp.read(65_536).decode("utf-8", errors="replace")
+                raw_bytes = _decompress_http_body(
+                    resp.read(65_536), getattr(resp, "headers", None) or {}, 131_072,
+                )
+                resp_text = raw_bytes.decode("utf-8", errors="replace")
             if attempt + 1 < attempts and _is_platform_rate_limited(norm_kind, resp_text):
                 time.sleep(1.5 * (attempt + 1))
                 continue
@@ -369,20 +379,24 @@ def send_webhook(
                     pass
         except urllib.error.URLError as exc:
             reason = getattr(exc, "reason", None)
-            # Never retry permanent TLS failures, DNS resolution failures, or timeouts on non-idempotent POST.
-            if isinstance(reason, ssl.SSLCertVerificationError):
-                raise WebhookError(f"Webhook TLS 证书校验失败：{reason}") from None
-            if isinstance(reason, (TimeoutError, socket.timeout, socket.gaierror)):
+            # Never retry permanent TLS failures, connection refused, DNS, proxy 403/407, or POST timeouts.
+            if isinstance(reason, ssl.SSLError):
+                raise WebhookError(f"Webhook TLS 连接或证书校验失败：{reason}") from None
+            if isinstance(reason, (TimeoutError, socket.timeout, socket.gaierror, ConnectionRefusedError)):
                 raise WebhookError(f"无法连接 Webhook 地址：{reason}") from None
+            if "tunnel connection failed" in str(reason or "").lower():
+                raise WebhookError(f"代理隧道连接失败：{reason}") from None
             if attempt + 1 < attempts:
                 time.sleep(0.6 * (2 ** attempt))
                 continue
             raise WebhookError(f"无法连接 Webhook 地址：{reason}") from None
         except (http.client.HTTPException, OSError) as exc:
-            if isinstance(exc, ssl.SSLCertVerificationError):
-                raise WebhookError(f"Webhook TLS 证书校验失败：{exc}") from None
-            if isinstance(exc, (TimeoutError, socket.timeout, socket.gaierror)):
-                raise WebhookError(f"Webhook 网络请求超时或域名解析失败：{exc}") from None
+            if isinstance(exc, ssl.SSLError):
+                raise WebhookError(f"Webhook TLS 连接或证书校验失败：{exc}") from None
+            if isinstance(exc, (TimeoutError, socket.timeout, socket.gaierror, ConnectionRefusedError)):
+                raise WebhookError(f"Webhook 网络请求超时或连接被拒绝：{exc}") from None
+            if "tunnel connection failed" in str(exc or "").lower():
+                raise WebhookError(f"代理隧道连接失败：{exc}") from None
             if attempt + 1 < attempts:
                 time.sleep(0.6 * (2 ** attempt))
                 continue
