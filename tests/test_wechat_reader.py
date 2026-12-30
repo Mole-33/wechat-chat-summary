@@ -1803,7 +1803,7 @@ class RangeQueryTests(unittest.TestCase):
 
         # 1. Embedded username:\n prefix overrides real_sender_id in (2, 3) so shard-local IDs never misattribute to self.
         db_stub = WeChatDB.__new__(WeChatDB)
-        db_stub.wxid = "wxid_me"
+        db_stub.account = "wxid_me"
         row_other = {
             "local_id": 10, "server_id": 10, "local_type": 1, "real_sender_id": 3,
             "create_time": 1700000000, "message_content": "wxid_bob:\n你好大家",

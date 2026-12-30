@@ -3159,7 +3159,8 @@ async function importSettingsFile(file) {
   }
 }
 
-async function exportFilteredMessages(fmt, btn = null) {
+async function exportFilteredMessages(fmt, btnOverride = null) {
+  const btn = btnOverride || $({ md: "btnExportMsgsMd", txt: "btnExportMsgsTxt", csv: "btnExportMsgsCsv" }[fmt]);
   if (btn?.disabled) return;
   const groups = selectedGroups();
   if (!groups.length) return toast("请先连接微信并选择群聊", "error");
@@ -4232,9 +4233,9 @@ function bind() {
       }).catch(() => {});
     };
   }
-  if ($("btnExportMsgsMd")) $("btnExportMsgsMd").onclick = (e) => exportFilteredMessages("md", e.currentTarget);
-  if ($("btnExportMsgsTxt")) $("btnExportMsgsTxt").onclick = (e) => exportFilteredMessages("txt", e.currentTarget);
-  if ($("btnExportMsgsCsv")) $("btnExportMsgsCsv").onclick = (e) => exportFilteredMessages("csv", e.currentTarget);
+  if ($("btnExportMsgsMd")) $("btnExportMsgsMd").onclick = () => exportFilteredMessages("md");
+  if ($("btnExportMsgsTxt")) $("btnExportMsgsTxt").onclick = () => exportFilteredMessages("txt");
+  if ($("btnExportMsgsCsv")) $("btnExportMsgsCsv").onclick = () => exportFilteredMessages("csv");
   if ($("btnAskChat")) $("btnAskChat").onclick = askGroupChat;
   if ($("btnResetAskHistory")) $("btnResetAskHistory").onclick = resetAskHistory;
   if ($("askInput")) {

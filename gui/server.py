@@ -868,7 +868,7 @@ class GUIStateManager:
             new_watermarks: Dict[str, int] = {}
             if new_ids:
                 with self._db_read_guard():
-                    if getattr(self.reader, "connected", False):
+                    if getattr(self.reader, "connected", True):
                         for gid in new_ids:
                             new_watermarks[gid] = self.reader.latest_sequence(gid)
             with self._lock:

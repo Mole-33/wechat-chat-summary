@@ -218,12 +218,12 @@ class TestWebhookClient(unittest.TestCase):
         self.assertEqual(fake_opener2.open.call_count, 1)
         m_sleep.assert_not_called()
 
-        # 3. _dingtalk_signed_url preserves fragment & replaces duplicate timestamp/sign; DingTalk uses "  \n"; Feishu strips ** inside ##.
+        # 3. _dingtalk_signed_url strips fragment & replaces duplicate timestamp/sign; DingTalk uses "  \n"; Feishu strips ** inside ##.
         signed = _dingtalk_signed_url(
             "https://oapi.dingtalk.com/robot/send?access_token=abc&timestamp=1&sign=old#frag",
             "SEC_test",
         )
-        self.assertTrue(signed.endswith("#frag"))
+        self.assertNotIn("#frag", signed)
         self.assertEqual(signed.count("timestamp="), 1)
         self.assertEqual(signed.count("sign="), 1)
 

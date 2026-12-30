@@ -3014,7 +3014,11 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         finally:
             conn.close()
 
-        st_rej, hdrs_rej, _ = self._raw_request("POST", "/api/groups/select", body={"groups": []})
+        st_rej, hdrs_rej, _ = self._raw_request(
+            "POST", "/api/groups/select",
+            body=json.dumps({"groups": []}),
+            headers={"Content-Type": "application/json"},
+        )
         self.assertEqual(st_rej, 403)
         self.assertEqual(str(hdrs_rej.get("Connection") or "").lower(), "close")
 

@@ -307,6 +307,8 @@ class StorageManager:
                     ON daily_hour_stats(date_str);
                 CREATE INDEX IF NOT EXISTS idx_daily_topic_term_date
                     ON daily_topic_index(term, date_str DESC);
+                CREATE INDEX IF NOT EXISTS idx_daily_topic_group_date
+                    ON daily_topic_index(group_id, date_str DESC);
                 CREATE INDEX IF NOT EXISTS idx_daily_topic_date_hits
                     ON daily_topic_index(date_str DESC, hit_count DESC);
                 CREATE INDEX IF NOT EXISTS idx_daily_topic_date

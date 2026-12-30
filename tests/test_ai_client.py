@@ -863,7 +863,7 @@ class TestCompatibleAIClient(unittest.TestCase):
 
         # 3. _error_message unwraps Gemini list-wrapped error envelopes.
         gem_err = json.dumps([{"error": {"message": "API key expired", "status": "UNAUTHENTICATED"}}])
-        self.assertIn("API key expired", _error_message(gem_err, 400))
+        self.assertIn("API key expired", _error_message(gem_err))
 
         # 4. Per-(base_url, model) rejected-param cache avoids repeating 400 on 2nd call + Qwen3 enable_thinking=False.
         base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
