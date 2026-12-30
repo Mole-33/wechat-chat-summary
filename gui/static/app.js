@@ -1568,6 +1568,7 @@ async function fetchModels() {
     sel.innerHTML = '<option value="">请选择模型</option>';
     data.models.forEach((m) => sel.add(new Option(m, m)));
     const curModel = ($("providerModel")?.value || "").trim();
+    let autoPicked = "";
     if (curModel && data.models.includes(curModel)) {
       sel.value = curModel;
     } else if (!curModel && data.models.length) {
@@ -1578,8 +1579,15 @@ async function fetchModels() {
       const picked = preferredOrder.find((m) => data.models.includes(m)) || data.models[0];
       sel.value = picked;
       if ($("providerModel")) $("providerModel").value = picked;
+      autoPicked = picked;
+      await saveProvider(true);
     }
-    toast(`获取到 ${data.models.length} 个模型`, "success");
+    toast(
+      autoPicked
+        ? `获取到 ${data.models.length} 个模型，已自动选用并保存 ${autoPicked}`
+        : `获取到 ${data.models.length} 个模型`,
+      "success"
+    );
   } catch (e) {
     toast(`${e.message}；仍可手动输入模型名`, "error");
   } finally {
@@ -4367,6 +4375,8 @@ function bind() {
       } catch (_) {}
       state.liveMessages = [];
       state.liveVersion = -1;
+      state.livePendingRender = false;
+      state.livePageLimit = LIST_PAGE_SIZE;
       $("liveCount").textContent = "0";
       renderLiveFeed();
       toast("已清空实时消息列表", "success");

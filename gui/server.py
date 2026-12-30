@@ -1931,6 +1931,7 @@ class GUIStateManager:
         if not self.reader.connected:
             raise RuntimeError("请先连接微信账号")
         engine = getattr(self, "engine", None)
+        clean_keyword = str(keyword or "").replace("\x00", "").strip()
         clean_sender = str(sender or "").replace("\x00", "").strip()
         sender_needle = clean_sender.casefold()
         is_sys = engine.is_system_message if engine is not None else None
@@ -1956,8 +1957,8 @@ class GUIStateManager:
                 elif sender_needle:
                     msgs = [m for m in msgs if sender_needle in str(m.sender_nickname or "").casefold()]
                 msgs = self._apply_noise_filters(msgs)
-                if keyword:
-                    msgs = filter_messages_by_keyword(msgs, keyword)
+                if clean_keyword:
+                    msgs = filter_messages_by_keyword(msgs, clean_keyword)
                 rows.extend(msgs)
                 msgs.clear()
             if not rows:
@@ -2024,7 +2025,7 @@ class GUIStateManager:
                     "groups": names,
                     "start": fmt_dt(start),
                     "end": fmt_dt(end),
-                    "keyword": keyword,
+                    "keyword": clean_keyword,
                     "sender": clean_sender,
                     "count": len(rows),
                     "messages": [
@@ -2048,8 +2049,8 @@ class GUIStateManager:
                     f"【{title} 聊天记录】",
                     f"时间：{fmt_dt(start)} ~ {fmt_dt(end)}（共 {len(rows)} 条）",
                 ]
-                if keyword:
-                    lines.append(f"筛选关键词：{keyword}")
+                if clean_keyword:
+                    lines.append(f"筛选关键词：{clean_keyword}")
                 if clean_sender:
                     lines.append(f"筛选发言人：{clean_sender}")
                 lines.append("")
@@ -2068,7 +2069,7 @@ class GUIStateManager:
                 f"# {title} 聊天记录",
                 "",
                 f"> 时间：{fmt_dt(start)} 至 {fmt_dt(end)} · 共 {len(rows)} 条"
-                + (f" · 关键词：{keyword}" if keyword else "")
+                + (f" · 关键词：{clean_keyword}" if clean_keyword else "")
                 + (f" · 发言人：{clean_sender}" if clean_sender else ""),
                 "",
             ]
@@ -2107,6 +2108,7 @@ class GUIStateManager:
         if not self.reader.connected:
             raise RuntimeError("请先连接微信账号")
         engine = getattr(self, "engine", None)
+        clean_keyword = str(keyword or "").replace("\x00", "").strip()
         clean_sender = str(sender or "").replace("\x00", "").strip()
         sender_needle = clean_sender.casefold()
         is_sys = engine.is_system_message if engine is not None else None
@@ -2131,8 +2133,8 @@ class GUIStateManager:
                 elif sender_needle:
                     msgs = [m for m in msgs if sender_needle in str(m.sender_nickname or "").casefold()]
                 msgs = self._apply_noise_filters(msgs)
-                if keyword:
-                    msgs = filter_messages_by_keyword(msgs, keyword)
+                if clean_keyword:
+                    msgs = filter_messages_by_keyword(msgs, clean_keyword)
                 rows.extend(msgs)
                 msgs.clear()
             if not rows:
@@ -2209,7 +2211,7 @@ class GUIStateManager:
                             ("groups", names),
                             ("start", fmt_dt(start)),
                             ("end", fmt_dt(end)),
-                            ("keyword", keyword),
+                            ("keyword", clean_keyword),
                             ("sender", clean_sender),
                             ("count", len(rows)),
                         )
@@ -2254,8 +2256,8 @@ class GUIStateManager:
                         ext, mime, safe = "json", "application/json; charset=utf-8", f"{safe_part}_{date_tag}_记录.json"
                     elif fmt_clean == "txt":
                         tw.write(f"【{title} 聊天记录】\n时间：{fmt_dt(start)} ~ {fmt_dt(end)}（共 {len(rows)} 条）\n")
-                        if keyword:
-                            tw.write(f"筛选关键词：{keyword}\n")
+                        if clean_keyword:
+                            tw.write(f"筛选关键词：{clean_keyword}\n")
                         if clean_sender:
                             tw.write(f"筛选发言人：{clean_sender}\n")
                         tw.write("\n")
@@ -2270,7 +2272,7 @@ class GUIStateManager:
                         tw.write(f"# {title} 聊天记录\n\n")
                         tw.write(
                             f"> 时间：{fmt_dt(start)} 至 {fmt_dt(end)} · 共 {len(rows)} 条"
-                            + (f" · 关键词：{keyword}" if keyword else "")
+                            + (f" · 关键词：{clean_keyword}" if clean_keyword else "")
                             + (f" · 发言人：{clean_sender}" if clean_sender else "")
                             + "\n\n"
                         )
@@ -2668,6 +2670,7 @@ class GUIStateManager:
                 error_count = len(job["errors"])
                 job["stage"] = "exporting" if (automatic and has_results) else ("completed" if has_results else "failed")
                 job["status"] = "completed" if has_results else "failed"
+                job["progress"] = 100
                 job["message"] = "总结完成" if has_results else "总结失败"
                 job["finished_at"] = datetime.now().isoformat(timespec="seconds")
             notify(
@@ -2708,7 +2711,7 @@ class GUIStateManager:
                     try:
                         self.save_summary_to_vault(job_id, done_gid)
                     except Exception as exc:
-                        LOGGER.warning("定时总结自动归档笔记库失败（已忽略）：%s", exc)
+                        LOGGER.warning("定时总结自动归档笔记库失败（已忽略）：%s", _scrub_sensitive_text(exc))
             if automatic and has_results:
                 with self._summary_job_lock:
                     job["stage"] = "completed"
@@ -2838,12 +2841,12 @@ class GUIStateManager:
                             if wait_tick():
                                 return
                             continue
-                        last_error_text = str(exc)
-                        LOGGER.warning("定时总结跳过（%s）：%s", group_id, exc)
+                        last_error_text = _scrub_sensitive_text(exc)
+                        LOGGER.warning("定时总结跳过（%s）：%s", group_id, last_error_text)
                         break
                     except Exception as exc:
-                        last_error_text = str(exc)
-                        LOGGER.exception("定时总结启动失败：%s", exc)
+                        last_error_text = _scrub_sensitive_text(exc)
+                        LOGGER.exception("定时总结启动失败：%s", last_error_text)
                         break
                 if not job_id:
                     continue
@@ -2866,7 +2869,7 @@ class GUIStateManager:
                 if succeeded_any:
                     storage.set_meta("schedule_last_error", "")
                 elif last_error_text:
-                    storage.set_meta("schedule_last_error", f"{today_key}: {last_error_text}")
+                    storage.set_meta("schedule_last_error", f"{today_key}: {_scrub_sensitive_text(last_error_text)}")
                     # Allow one bounded automatic retry within the catch-up window if every group failed.
                     if storage.get_meta("schedule_retry_day", "") != today_key:
                         storage.set_meta("schedule_retry_day", today_key)
@@ -3498,6 +3501,8 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                                 if anonymize
                                 else (item.get("wechat_text") or summary_to_wechat_text(meta))
                             )
+                        elif fmt == "obsidian":
+                            chunk_txt = summary_to_obsidian_markdown(meta)
                         else:
                             chunk_txt = summary_to_markdown(meta) if anonymize else (item.get("markdown") or summary_to_markdown(meta))
                         if chunk_txt and chunk_txt.strip():
