@@ -348,3 +348,20 @@ v1.16 鲸鱼娘双语精简 README、打包 zstandard 修复、三阶深度性�
   - `gui/server.py` 引入 `_get_lifecycle_lock()` 严格串行化 `connect()`/`disconnect()` 与监控线程收敛；`POST /mcp` 在解析 JSON 前前置鉴权并对非法 JSON 返回规范 `-32700` 错误；扩展敏感密钥脱敏规则并清洗 `startup_message` 与更新路径；`core/mcp_server.py` 规范化 `template_id` 并支持 `"auto"` 按分群绑定模板解析。
   - 开机自启自动附加 `--tray` 实现静默驻留托盘且升级后自动刷新旧版 EXE 路径；协调 `WM_ENDSESSION` 关机/注销清理事件确保解密临时目录彻底擦除后再退出；修复 UAC 提权互斥锁 `ERROR_ACCESS_DENIED` 误判双实例。
   - 前端保存设置/模板时不再意外清空群聊选择器中未保存的勾选状态；设置导出与总结下载全部改走安全 `fetch` + Blob 下载（防会话失效跳离看板）；实时消息流在用户向上翻阅或划选复制时自动暂停 DOM 重排并弹出「↑ 有新实时消息」提示条；CSS 背景改为 GPU 合成 `body::before` 固定层并移除长滚动面板重型 `backdrop-filter` 提升滚动帧率。
+
+v1.17 群聊总结提示词全面升级、国内 Webhook 免关 VPN 直连与四阶工程加固
+
+- **全链路群聊总结提示词质量升级**（`core/summarizer.py`）：
+  - 升级 `SYSTEM_PROMPT`、`_SYSTEM_PROMPT_CONCISE` 与固定 JSON Schema 语义：强化“直给结论与数字/版本/时间/人名（禁空洞套话）”、方案反转“以最新共识为准”、严格区分 `decisions` / `action_items` / `open_questions`、显式规范 `〔M1〕` 成员简称使用，以及冷清时段如实留空不凑数。
+  - 精修 7 大内置场景模板（通用标准、工作协作、技术研发、资讯情报、学习研讨、轻松日常、极简省流），保持极简省流模式与静态 `system_prompt` Prompt Cache 友好结构。
+  - 升级长群 Map/Reduce 合并、跨群联合总览、群聊追问与 JSON 修复提示词：Map 阶段明确 `[前段衔接上下文]` 仅作指代承接；Reduce 合并自动将后段已解决的旧 `open_questions` 移出并归入结论/话题；跨群联合总览新增跨群共性议题关联对比与高紧迫待办置前；群聊追问首句直给结论再补细节。
+- **微信 4.x 底层、SQLite 与统计引擎四阶加固**（`vendor/wechat4_db.py`、`listeners/wechat4_reader.py`、`core/storage.py`、`core/stats_engine.py`）：
+  - `get_self_info()` 全程纳入 `try/finally` 关闭句柄防异常泄漏 `_ShardRWLock`；`_account_last_activity()` 纳入 `.db-wal` 时间戳确保 WCDB 未 checkpoint 时的活跃账号排序准确；`_parse_appmsg_xml()` 引用回复复用 `_split_group_sender_prefix()` 避免误剥 `TODO:`/`日期:` 正文前缀。
+  - `get_latest_messages_fast()` 种子水位对齐 `read_new_many()` 的 `watermark - 1` 重叠查询，首轮实时轮询即跳过未变动历史分片；`WeChat4Reader._members()` 与昵称回退写入增加 `self.db is db` 哨兵防并发关闭/切号污染缓存。
+  - `StorageManager.get_storage_stats()` 仅在真实损坏错误时标红 `integrity_ok`；`prune_old_stats()` 删旧后自动执行 `checkpoint_wal("TRUNCATE")` 回收磁盘空间；`stats_engine.py` 支持混合大小写 `Https://` 过滤、清除未闭合截断 `[引用 ...` 并将 `heapq` 移至顶层导入。
+- **国内 Webhook VPN 智能直连、OOXML 原子导出与更新器/日志收口**（`core/webhook.py`、`core/ai_client.py`、`core/reporter.py`、`core/updater.py`、`gui_app.py`）：
+  - 企业微信 / 钉钉 / 飞书等国内 Webhook 默认绕过 Windows 系统代理/VPN 直连，且在已配全局代理遭遇 `SSL: UNEXPECTED_EOF_WHILE_READING` 等代理断连时自动直连回退；扩展国内直连 AI 平台白名单（腾讯混元、百度千帆、百川、阶跃星辰、讯飞星火）。
+  - OOXML 流式导出 Sheet 3 升级为同目录 `.tmp` 原子替换（中断绝不破坏已有报表）并预编译样式索引正则；`UpdateManager.stage()` 明确区分文件占用 `PermissionError` 与网络中断；`gui_app.py` 日志脱敏补齐中文紧邻密钥与 `github_pat_` 规则，启动自洁纳入报表目录残留 `.tmp`。
+- **运行时 `zstandard` 诊断门禁与前端交互打磨**（`gui/server.py`、`gui/static/app.js`、`.github/workflows/release.yml`）：
+  - `/api/diagnostics` 与设置页诊断条新增运行时 `zstandard_available` 状态，且 Release 流程的单文件 EXE 与便携 ZIP 双冒烟测试同步校验运行时 Zstd 解压模块可用性与便携包 `README.en.md`；`_watch_last_notified` 增加过期条目清理防长驻内存缓慢增长。
+  - 海报长图修复超长群名静默裁切（补省略号）并完整渲染 `atmosphere.note` 氛围速评；设置页点击「获取模型」后若尚未填写模型自动智能预选推荐默认模型。
