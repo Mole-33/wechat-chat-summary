@@ -383,9 +383,23 @@ class ReportGenerator:
             wb.close()
 
     def _save_workbook(self, wb, output_path: Path, *, auto_named: bool) -> Path:
+        def _atomic_save(target: Path) -> Path:
+            tmp_path = target.with_name(
+                f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            try:
+                wb.save(tmp_path)
+                os.replace(tmp_path, target)
+                return target
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+
         try:
-            wb.save(output_path)
-            return output_path
+            return _atomic_save(output_path)
         except PermissionError:
             if not auto_named:
                 raise
@@ -394,8 +408,7 @@ class ReportGenerator:
             fallback = output_path.with_stem(f"{output_path.stem}_{now:%H%M%S}")
             if fallback.exists():
                 fallback = output_path.with_stem(f"{output_path.stem}_{now:%H%M%S_%f}")
-            wb.save(fallback)
-            return fallback
+            return _atomic_save(fallback)
 
     def _export_excel_streaming(
         self,

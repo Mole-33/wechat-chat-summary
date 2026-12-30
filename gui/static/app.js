@@ -92,13 +92,16 @@ function clearBackgroundTimers() {
 }
 
 function applyTheme(theme) {
-  if (theme === "light") {
+  const isLight = theme === "light";
+  if (isLight) {
     document.documentElement.dataset.theme = "light";
   } else {
     delete document.documentElement.dataset.theme;
   }
+  const btn = $("btnTheme");
+  if (btn) btn.setAttribute("aria-pressed", String(!isLight));
   try {
-    localStorage.setItem("ds_theme", theme === "light" ? "light" : "dark");
+    localStorage.setItem("ds_theme", isLight ? "light" : "dark");
   } catch (_) {}
 }
 
@@ -2121,6 +2124,8 @@ function renderSummaryResults(job) {
       job.id
     )}&format=md" title="一键合并打包下载本次全部群聊总结">📦 打包 MD</a><a class="btn btn-secondary btn-xs" href="/api/summary/download-all?id=${encodeURIComponent(
       job.id
+    )}&format=obsidian" title="导出带 YAML 属性与待办复选框的 Obsidian 合并笔记">🗒 打包 Obsidian</a><a class="btn btn-secondary btn-xs" href="/api/summary/download-all?id=${encodeURIComponent(
+      job.id
     )}&format=html" title="导出带目录导航与打印 PDF 排版的汇总 HTML 报告">📄 打包 HTML</a><button type="button" class="btn btn-secondary btn-xs toggle-all-cards" data-collapsed="false">全部收起</button></div>`;
     bar.querySelector(".combine-summary-btn").onclick = (ev) => combineSummaryJob(job.id, ev.currentTarget, hasCombined);
     const toggleAllBtn = bar.querySelector(".toggle-all-cards");
@@ -4115,7 +4120,9 @@ function bind() {
       ev.preventDefault();
       const url = link.getAttribute("href") || "";
       const fmt = new URLSearchParams(url.split("?")[1] || "").get("format") || "md";
-      downloadApiFile(url, `chat-summary.${fmt}`);
+      const extMap = { obsidian: "md", wechat: "txt", html: "html", json: "json", txt: "txt", md: "md" };
+      const ext = extMap[fmt] || "md";
+      downloadApiFile(url, `chat-summary.${ext}`);
     });
   }
   $("groupToggle").onclick = () => toggleGroupDropdown();
@@ -4445,11 +4452,14 @@ function bind() {
   window.addEventListener("scroll", positionGroupDropdown, { passive: true });
   window.addEventListener("storage", (event) => {
     if (event.key === "ds_theme") {
-      if (event.newValue === "light") {
+      const isLight = event.newValue === "light";
+      if (isLight) {
         document.documentElement.dataset.theme = "light";
       } else {
         delete document.documentElement.dataset.theme;
       }
+      const btn = $("btnTheme");
+      if (btn) btn.setAttribute("aria-pressed", String(!isLight));
     }
   });
   $("btnSettings").onclick = () => {

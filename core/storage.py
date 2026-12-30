@@ -614,8 +614,8 @@ class StorageManager:
                            ) AS nickname,
                            SUM(message_count) AS total_count,
                            SUM(total_words) AS total_words,
-                           MIN(first_time) AS first_time,
-                           MAX(last_time) AS last_time
+                           MIN(NULLIF(first_time, '')) AS first_time,
+                           MAX(NULLIF(last_time, '')) AS last_time
                 FROM daily_member_stats
                 WHERE group_id=? AND date_str IN ({placeholders})
                 GROUP BY member_key
@@ -725,9 +725,14 @@ class StorageManager:
         clauses = []
         params: List[str] = []
         for pref in clean_prefixes:
-            upper = pref[:-1] + chr(ord(pref[-1]) + 1)
-            clauses.append("(meta_key >= ? AND meta_key < ?)")
-            params.extend((pref, upper))
+            if ord(pref[-1]) < 0x10FFFF:
+                upper = pref[:-1] + chr(ord(pref[-1]) + 1)
+                clauses.append("(meta_key >= ? AND meta_key < ?)")
+                params.extend((pref, upper))
+            else:
+                esc = pref.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                clauses.append("meta_key LIKE ? ESCAPE '\\'")
+                params.append(f"{esc}%")
         sql = f"SELECT meta_key, meta_value FROM app_meta WHERE {' OR '.join(clauses)}"
         with self._read_snapshot() as conn:
             rows = conn.execute(sql, tuple(params)).fetchall()

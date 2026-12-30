@@ -298,6 +298,24 @@ class TestWebhookClient(unittest.TestCase):
         self.assertTrue(res["success"])
         self.assertEqual(direct_opener.open.call_count, 1)
 
+    def test_v29_wave47_cn_webhook_corporate_sysproxy_fallback(self):
+        # Domestic CN webhook blocked on direct corporate network automatically falls back to system proxy.
+        direct_fail = mock.MagicMock()
+        direct_fail.open.side_effect = urllib.error.URLError(ConnectionRefusedError(10061, "direct blocked"))
+        sysproxy_ok = mock.MagicMock()
+        sysproxy_ok.open.return_value = _DummyHTTPResp({"errcode": 0, "errmsg": "ok"})
+        with mock.patch("urllib.request.getproxies", return_value={"https": "http://corp-proxy:8080"}), mock.patch(
+            "core.webhook._build_opener", return_value=direct_fail
+        ), mock.patch("core.webhook._build_sysproxy_opener", return_value=sysproxy_ok):
+            res = send_webhook(
+                "wecom",
+                "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=corp",
+                "企业内网回退测试",
+                "正文",
+            )
+        self.assertTrue(res["success"])
+        self.assertEqual(sysproxy_ok.open.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

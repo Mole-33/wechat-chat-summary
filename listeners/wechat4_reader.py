@@ -705,16 +705,19 @@ class EphemeralWeChatDB(WeChatDB):
         rels = self._message_dbs()
         if not rels:
             return []
-        ordered = sorted(rels, key=self._shard_last_mtime, reverse=True)
+        # Stat each shard ONCE for ordering, mtime pruning, and watermark seeding (cuts startup I/O by 67%).
+        shard_meta: List[Tuple[str, float, tuple]] = []
+        for rel in rels:
+            try:
+                g = self._source_generation(rel)
+                shard_meta.append((rel, max(float(g[5]), float(g[6])), g[:5]))
+            except OSError:
+                shard_meta.append((rel, 0.0, ()))
+        shard_meta.sort(key=lambda item: item[1], reverse=True)
         rows = []
         best_create_time = 0
         shard_gens: Dict[str, tuple] = {}
-        for rel in ordered:
-            try:
-                pre_gen = self._source_generation(rel)[:5]
-            except OSError:
-                pre_gen = ()
-            shard_mtime = self._shard_last_mtime(rel)
+        for rel, shard_mtime, pre_gen in shard_meta:
             if rows and best_create_time > 0 and shard_mtime > 0 and (shard_mtime + 300.0) < best_create_time:
                 if pre_gen:
                     shard_gens[rel] = pre_gen
@@ -1156,11 +1159,15 @@ class WeChat4Reader:
                     self.db._keys.clear()
                     self.db.master_key = None
                     polled_lock = getattr(self.db, "_polled_gen_lock", None)
+                    sender_cache_lock = getattr(self.db, "_group_sender_cache_lock", None)
                     for attr in ("_page_tags", "_dirty_wal_pages", "_polled_shard_gen", "_stamp_cache", "_shard_tables_cache", "_group_sender_id_cache"):
                         mapping = getattr(self.db, attr, None)
                         if isinstance(mapping, dict):
                             if attr == "_polled_shard_gen" and polled_lock is not None:
                                 with polled_lock:
+                                    mapping.clear()
+                            elif attr == "_group_sender_id_cache" and sender_cache_lock is not None:
+                                with sender_cache_lock:
                                     mapping.clear()
                             else:
                                 mapping.clear()
@@ -1293,12 +1300,20 @@ class WeChat4Reader:
                 self._member_cache_time[group_id] = time.monotonic()
             return dict(members)
 
+    def _is_private_chat_id(self, group_id: str) -> bool:
+        gid = str(group_id or "").strip()
+        if not gid:
+            return False
+        if gid in getattr(self, "_private_chat_ids", ()):
+            return True
+        return gid.startswith("wxid_") and not gid.endswith("@chatroom")
+
     def _members_for_rows(self, group_id: str, rows: List[dict]) -> Dict[str, str]:
         """Refresh once for unknown senders, then bulk-resolve WeChat nicknames."""
         if not rows:
             return {}
         # 1-on-1 private chats have no chat_room membership rows; skip 2x wasted contact.db opens.
-        if group_id in getattr(self, "_private_chat_ids", ()):
+        if self._is_private_chat_id(group_id):
             return {}
         members = self._members(group_id)
         unknown = {
@@ -1344,7 +1359,7 @@ class WeChat4Reader:
             return names
         try:
             self_id, self_nick = self._self_identity(self.db)
-            if group_id and self_id:
+            if group_id and self_id and not self._is_private_chat_id(group_id):
                 members = self._members(group_id)
                 group_nick = str(members.get(self_id) or "").strip()
                 if group_nick and group_nick != self_id:
@@ -1378,7 +1393,7 @@ class WeChat4Reader:
         ):
             sender_id, self_nickname = self_identity if self_identity is not None else self._self_identity(db)
             sender = members.get(sender_id) or self_nickname or "我"
-        elif (is_private if is_private is not None else (group_id in getattr(self, "_private_chat_ids", ()))) :
+        elif (is_private if is_private is not None else self._is_private_chat_id(group_id)):
             # 1-on-1 private chat incoming message belongs to the peer contact.
             sender_id = str(row.get("sender_username") or group_id or "")
             sender = group_name or self._clean_name(db.get_nickname(sender_id)) or sender_id
@@ -1454,7 +1469,7 @@ class WeChat4Reader:
         if progress:
             progress(70, f"已定位 {len(rows)} 条文字消息，正在解析群成员")
         members = self._members_for_rows(group_id, rows)
-        is_private = group_id in getattr(self, "_private_chat_ids", ())
+        is_private = self._is_private_chat_id(group_id)
         self_ident = self._self_identity(db)
         total = max(len(rows), 1)
         row_count = len(rows)
@@ -1546,9 +1561,10 @@ class WeChat4Reader:
             latest_keys = set(list(latest_keys)[-4096:])
 
         members = self._members_for_rows(group_id, unique_rows)
+        db = self.db
         if unique_rows:
             db = self._require_db()
-            is_private = group_id in getattr(self, "_private_chat_ids", ())
+            is_private = self._is_private_chat_id(group_id)
             self_ident = self._self_identity(db)
             convert = self._convert
             converted = [
@@ -1562,9 +1578,10 @@ class WeChat4Reader:
             converted = []
         converted.sort(key=lambda item: (item.timestamp, item.id or 0))
         # Advance the in-memory dedupe cursor only after name resolution and
-        # conversion succeed. A transient contact DB error must be retryable.
+        # conversion succeed and the reader has not been closed/reconnected concurrently.
         with self._lock:
-            self._live_seen[group_id] = (latest, latest_keys)
+            if db is not None and self.db is db:
+                self._live_seen[group_id] = (latest, latest_keys)
         return {"messages": converted, "latest_seq": latest}
 
     def read_new(self, group_id: str, group_name: str, since_seq: int) -> dict:

@@ -301,7 +301,10 @@ def handle_mcp_request(
     if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
         return _rpc_error(payload.get("id") if isinstance(payload, dict) else None, -32600, "Invalid JSON-RPC 2.0 request")
     req_id = payload.get("id")
-    method = str(payload.get("method") or "").strip()
+    raw_method = payload.get("method")
+    if not isinstance(raw_method, str) or not raw_method.strip():
+        return None if "id" not in payload else _rpc_error(req_id, -32600, "Invalid JSON-RPC 2.0 request: missing method")
+    method = raw_method.strip()
     params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
 
     if method == "notifications/initialized" or "id" not in payload:
@@ -399,6 +402,18 @@ def handle_mcp_payload(
                 responses.append(resp)
         return responses if responses else None
     return handle_mcp_request(manager, payload, redact_pii=redact_pii)
+
+
+def _resolve_active_provider_id(manager: Any) -> str:
+    pid = str(manager.settings.get("active_provider_id", "") or "").strip()
+    if pid:
+        return pid
+    list_fn = getattr(manager.settings, "list_providers", None)
+    if callable(list_fn):
+        providers = list_fn() or []
+        if len(providers) == 1 and isinstance(providers[0], dict):
+            return str(providers[0].get("id") or "").strip()
+    return ""
 
 
 def _resolve_group_ids(manager: Any, raw_ids: Any) -> List[str]:
@@ -502,7 +517,12 @@ def _dispatch_tool(
         gid = str(args.get("group_id") or "").strip()
         if not gid:
             raise ValueError("缺少必填参数 group_id")
-        day = str(args.get("date") or date.today().isoformat()).strip()
+        raw_day = str(args.get("date") or "").strip()
+        day = (
+            _parse_iso_or_default(raw_day, now, field_name="date").strftime("%Y-%m-%d")
+            if raw_day
+            else date.today().isoformat()
+        )
         return manager.refresh_stats(gid, day)
 
     if tool_name == "get_period_stats":
@@ -515,7 +535,7 @@ def _dispatch_tool(
     if tool_name == "ask_group":
         question = str(args.get("question") or "").strip()
         group_ids = _resolve_group_ids(manager, args.get("group_ids"))
-        provider_id = str(manager.settings.get("active_provider_id", "") or "").strip()
+        provider_id = _resolve_active_provider_id(manager)
         end = _parse_iso_or_default(args.get("end"), now, field_name="end", is_end=True)
         start = _parse_iso_or_default(args.get("start"), datetime.combine(end.date(), datetime.min.time()), field_name="start")
         if end <= start:
@@ -529,7 +549,7 @@ def _dispatch_tool(
         if not gid:
             raise ValueError("缺少必填参数 group_id")
         group = manager._group(gid)
-        provider_id = str(manager.settings.get("active_provider_id", "") or "").strip()
+        provider_id = _resolve_active_provider_id(manager)
         client = manager._client(provider_id, require_model=True)
         end = _parse_iso_or_default(args.get("end"), now, field_name="end", is_end=True)
         start = _parse_iso_or_default(args.get("start"), datetime.combine(end.date(), datetime.min.time()), field_name="start")

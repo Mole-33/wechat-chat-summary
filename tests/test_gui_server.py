@@ -3236,6 +3236,48 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertIn("已自动选用并保存", js_t)
         self.assertEqual(js_t.count('document.addEventListener("click"'), 1)
 
+    def test_v29_wave50_reports_dir_cleanup_and_obsidian_batch_ui_ext_map(self):
+        import tempfile
+        from pathlib import Path
+        import gui_app
+
+        # 1. cleanup_stale_temp_artifacts accepts isolated reports_dir & sweeps stale .tmp files there.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            d_dir = root / "data"
+            l_dir = root / "logs"
+            r_dir = root / "reports"
+            for p in (d_dir, l_dir, r_dir):
+                p.mkdir(parents=True, exist_ok=True)
+            stale_rep_tmp = r_dir / "report.xlsx.123.tmp"
+            stale_rep_tmp.write_bytes(b"tmp")
+            keep_rep = r_dir / "report.xlsx"
+            keep_rep.write_bytes(b"xlsx")
+            res = gui_app.cleanup_stale_temp_artifacts(
+                data_dir=d_dir,
+                logs_dir=l_dir,
+                reports_dir=r_dir,
+                runtime_dir=root / "rt",
+                temp_root=root / "tmp_scan",
+                max_age_seconds=0.0,
+            )
+            self.assertEqual(res["removed_files"], 1)
+            self.assertFalse(stale_rep_tmp.exists())
+            self.assertTrue(keep_rep.exists())
+
+        # 2. Frontend maps obsidian/wechat download fallback extensions cleanly and exposes batch Obsidian export.
+        _, _, js_b = self._raw_request("GET", "/app.js")
+        js_t = js_b.decode("utf-8")
+        self.assertIn("format=obsidian", js_t)
+        self.assertIn('obsidian: "md", wechat: "txt"', js_t)
+        self.assertIn('aria-pressed', js_t)
+        self.assertEqual(js_t.count('document.addEventListener("click"'), 1)
+
+        _, _, html_b = self._raw_request("GET", "/")
+        html_t = html_b.decode("utf-8")
+        self.assertIn("connect-src 'self'", html_t)
+        self.assertIn('aria-label="统计群聊"', html_t)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -251,6 +251,13 @@ def _build_direct_opener() -> urllib.request.OpenerDirector:
     )
 
 
+def _build_sysproxy_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(
+        _WebhookNoRedirectHandler(),
+        urllib.request.HTTPSHandler(context=_get_shared_ssl_context()),
+    )
+
+
 def _build_opener(proxy_config: Optional[Dict[str, str]], target_url: str) -> urllib.request.OpenerDirector:
     handlers: list = [_WebhookNoRedirectHandler()]
     host = (urllib.parse.urlsplit(target_url).hostname or "").strip().lower()
@@ -372,16 +379,37 @@ def send_webhook(
     status_code = 200
     resp_text = ""
 
-    def _try_cn_direct_fallback(exc: Exception) -> Optional[tuple[int, str]]:
-        if not (has_explicit_proxy and target_host in _CN_DIRECT_WEBHOOK_HOSTS and _is_ssl_or_proxy_transport_error(exc)):
+    def _try_transport_fallback(exc: Exception) -> Optional[tuple[int, str]]:
+        fb_opener: Optional[urllib.request.OpenerDirector] = None
+        if has_explicit_proxy:
+            if target_host in _CN_DIRECT_WEBHOOK_HOSTS and _is_ssl_or_proxy_transport_error(exc):
+                fb_opener = _build_direct_opener()
+        elif not _is_loopback_host(target_host):
+            try:
+                has_sys_proxy = bool(urllib.request.getproxies())
+            except Exception:
+                has_sys_proxy = False
+            if has_sys_proxy:
+                if target_host in _CN_DIRECT_WEBHOOK_HOSTS:
+                    fb_opener = _build_sysproxy_opener()
+                elif _is_ssl_or_proxy_transport_error(exc):
+                    fb_opener = _build_direct_opener()
+        if fb_opener is None:
             return None
         try:
-            with _build_direct_opener().open(req, timeout=req_timeout) as fb_resp:
+            with fb_opener.open(req, timeout=req_timeout) as fb_resp:
                 fb_status = getattr(fb_resp, "status", 200)
                 fb_bytes = _decompress_http_body(
                     fb_resp.read(65_536), getattr(fb_resp, "headers", None) or {}, 131_072,
                 )
                 return fb_status, fb_bytes.decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as http_exc:
+            code = http_exc.code
+            try:
+                http_exc.close()
+            except Exception:
+                pass
+            raise WebhookError(f"Webhook 推送失败（HTTP {code}）") from None
         except Exception:
             return None
 
@@ -422,7 +450,7 @@ def send_webhook(
                 except Exception:
                     pass
         except urllib.error.URLError as exc:
-            fb = _try_cn_direct_fallback(exc)
+            fb = _try_transport_fallback(exc)
             if fb is not None:
                 status_code, resp_text = fb
                 break
@@ -439,7 +467,7 @@ def send_webhook(
                 continue
             raise WebhookError(f"无法连接 Webhook 地址：{reason}") from None
         except (http.client.HTTPException, OSError) as exc:
-            fb = _try_cn_direct_fallback(exc)
+            fb = _try_transport_fallback(exc)
             if fb is not None:
                 status_code, resp_text = fb
                 break

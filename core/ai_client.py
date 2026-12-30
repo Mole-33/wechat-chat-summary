@@ -19,7 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from config import APP_VERSION
 
@@ -663,8 +663,11 @@ class CompatibleAIClient:
         exc: Exception,
         request: urllib.request.Request,
         timeout: int,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Optional[str]:
         """Attempt one automatic proxy/direct fallback on SSL EOF or proxy transport failure."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise APIClientCancelledError("请求已取消")
         fallback = getattr(self, "_fallback_opener", None)
         mode = getattr(self, "_fallback_mode", "")
         if fallback is None or not mode:
@@ -681,6 +684,21 @@ class CompatibleAIClient:
             reason = getattr(exc, "reason", exc)
             if not isinstance(reason, (ConnectionRefusedError, TimeoutError, socket.timeout)):
                 return None
+
+        def _promote_fallback() -> None:
+            host = (urllib.parse.urlparse(request.full_url).hostname or self._base_host or "").strip().lower()
+            if host:
+                with _PROXY_FALLBACK_LOCK:
+                    if mode == "sysproxy_from_direct":
+                        _AUTO_SYSPROXY_HOSTS.add(host)
+                        _AUTO_DIRECT_HOSTS.discard(host)
+                    else:
+                        _AUTO_DIRECT_HOSTS.add(host)
+                        _AUTO_SYSPROXY_HOSTS.discard(host)
+            self.opener = fallback
+            self._fallback_opener = None
+            self._fallback_mode = ""
+
         try:
             with fallback.open(request, timeout=timeout) as response:
                 try:
@@ -694,21 +712,14 @@ class CompatibleAIClient:
                 raw = raw_bytes.decode("utf-8", errors="replace")
         except APIClientError:
             raise
+        except urllib.error.HTTPError as http_exc:
+            # The fallback path reached the API server; promote it and surface the real HTTP error (e.g. 401/402/429).
+            _promote_fallback()
+            self._raise_http_error(http_exc)
+            return None
         except Exception:
             return None
-        host = (urllib.parse.urlparse(request.full_url).hostname or self._base_host or "").strip().lower()
-        if host:
-            with _PROXY_FALLBACK_LOCK:
-                if mode == "sysproxy_from_direct":
-                    _AUTO_SYSPROXY_HOSTS.add(host)
-                    _AUTO_DIRECT_HOSTS.discard(host)
-                else:
-                    _AUTO_DIRECT_HOSTS.add(host)
-                    _AUTO_SYSPROXY_HOSTS.discard(host)
-        # Promote working fallback opener on this client so subsequent chunks skip the broken path.
-        self.opener = fallback
-        self._fallback_opener = None
-        self._fallback_mode = ""
+        _promote_fallback()
         return raw
 
     def _parse_fallback_response(
@@ -818,7 +829,7 @@ class CompatibleAIClient:
                     self._raise_http_error(exc)
             except _TRANSIENT_STREAM_ERRORS as exc:
                 fb_parsed = self._parse_fallback_response(
-                    self._try_proxy_fallback(exc, request, request_timeout), gate, cancel_event
+                    self._try_proxy_fallback(exc, request, request_timeout, cancel_event=cancel_event), gate, cancel_event
                 )
                 if fb_parsed is not None:
                     return fb_parsed
@@ -828,7 +839,7 @@ class CompatibleAIClient:
                     self._raise_network_error(exc, request_timeout)
             except (urllib.error.URLError, socket.timeout, TimeoutError) as exc:
                 fb_parsed = self._parse_fallback_response(
-                    self._try_proxy_fallback(exc, request, request_timeout), gate, cancel_event
+                    self._try_proxy_fallback(exc, request, request_timeout, cancel_event=cancel_event), gate, cancel_event
                 )
                 if fb_parsed is not None:
                     return fb_parsed
@@ -842,7 +853,7 @@ class CompatibleAIClient:
                     self._raise_network_error(exc, request_timeout)
             except (http.client.HTTPException, OSError) as exc:
                 fb_parsed = self._parse_fallback_response(
-                    self._try_proxy_fallback(exc, request, request_timeout), gate, cancel_event
+                    self._try_proxy_fallback(exc, request, request_timeout, cancel_event=cancel_event), gate, cancel_event
                 )
                 if fb_parsed is not None:
                     return fb_parsed
