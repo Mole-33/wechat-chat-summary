@@ -7,11 +7,12 @@
 **简体中文** | [English](README.en.md)
 
 [![Latest Release](https://img.shields.io/github/v/release/Mole-33/wechat-chat-summary?color=4d6bfe&label=最新版本)](https://github.com/Mole-33/wechat-chat-summary/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/Mole-33/wechat-chat-summary/ci.yml?branch=main&label=CI%20测试)](https://github.com/Mole-33/wechat-chat-summary/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/平台-Windows%2010%2F11%20x64-0078d4)](https://github.com/Mole-33/wechat-chat-summary/releases/latest)
 [![WeChat](https://img.shields.io/badge/微信-4.x%20本地只读-07c160)](https://github.com/Mole-33/wechat-chat-summary/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-> 面向 **Windows 10/11 + 微信 4.x** 的轻量级本地只读群聊统计与 AI 总结工具。<br />双击单文件 EXE 即开即用，让**鲸鱼娘**帮你把几千条水群消息浓缩成一页清晰日报 ✨
+> 面向 **Windows 10/11 + 微信 4.x** 的轻量级本地只读群聊统计与 AI 总结桌面工具。<br />单文件绿色 EXE（约 15.2 MB）双击即用，让**鲸鱼娘**把几千条水群消息浓缩成一页直给结论的清晰日报 ✨
 
 <p>
   <img src="gui/static/whale-girl-banner.jpg" alt="DeepSeek 鲸鱼娘主题看板横幅" width="760" />
@@ -23,22 +24,24 @@
 
 ---
 
-## ✨ 核心功能
+## ✨ 核心亮点
 
-- **🤖 一键 AI 群聊总结**：自由选择群聊与时间段（支持「接上次总结」增量续读），自动提炼**核心摘要、与我相关（@我/回复我）、主要话题、关键结论、待办清单、群聊金句与氛围评分**；长记录并发分段 + 断点续跑 + 智能降噪省 Token。
-- **💬 跨群搜索 · 问问群聊 · 粘贴即总结**：纯内存按关键词/发言人秒搜历史消息与共享资源（链接/文件/小程序/群公告），支持自然语言多轮追问并附原文依据；无需连接微信也可直接粘贴聊天或会议记录生成总结。
-- **📊 群聊排行榜与极速导出**：支持单日 / 周榜 / 月榜发言统计、24 小时活跃分布、热词云与互动关系榜；一键导出 **4 套鲸鱼娘高清海报长图 PNG**、微信纯文本日报、Markdown、Obsidian 笔记、HTML、CSV 与超快流式 **Excel**，支持**一键脱敏分享**。
-- **🔌 全平台大模型 + 本地免费模型**：内置 DeepSeek、OpenAI、通义千问、Kimi、Gemini、智谱、豆包、硅基流动、MiniMax、OpenRouter 及自定义接口，支持**一键发现本机 Ollama / LM Studio / vLLM** 零费用离线总结。
-- **⏰ 自动定时、关键词提醒与推送**：支持实时读取、关键词命中桌面/Webhook 提醒、每日/每周定时总结并自动推送至**企业微信 / 钉钉 / 飞书**，亦可选开启只读 **MCP Server** 供 Cursor / Claude Desktop 等 AI 客户端直接调用。
-- **🐳 DeepSeek 鲸鱼娘轻量看板**：深浅双主题随心切换，单文件绿色 EXE（约 14.6 MB）免安装，内置系统托盘驻留。
+| 模块 | 核心能力 |
+| :--- | :--- |
+| **🤖 AI 群聊总结** | 7 大内置模板（含极简省流）+ 自定义模板；自动提炼**核心摘要、与我相关（@我/回复我）、话题演进、关键结论、待办清单、金句与氛围评分**；支持「接上次总结」、跨群联合总览、智能降噪省 Token、并发分段与失败分片一键断点补全。 |
+| **💬 搜索 · 问答 · 粘贴** | 纯内存按关键词/发言人秒搜历史消息与共享资源（链接/文件/小程序/群公告），支持自然语言多轮追问并附原文依据；无需连接微信也可直接粘贴聊天记录或会议纪要生成总结。 |
+| **📊 排行榜与极速导出** | 单日 / 7 天周榜 / 30 天月榜发言统计、24 小时活跃分布、周期聚合热词（点击即搜）与互动关系榜；一键导出 **4 套鲸鱼娘 2x 高清长图 PNG**、微信纯文本、Markdown、**Obsidian 批量笔记**、HTML、CSV 与原子流式 **Excel**，支持**一键脱敏分享**。 |
+| **🔌 全平台与本地离线模型** | 内置 DeepSeek、OpenAI、通义千问、Kimi、Gemini、智谱、豆包、硅基流动、MiniMax、OpenRouter 等；国内 API 与国内 Webhook **默认智能直连（开着 VPN 也稳定不报 SSL EOF）**，并支持**一键发现本机 Ollama / LM Studio / vLLM** 零费用离线总结。 |
+| **⏰ 定时、提醒与 MCP** | 连接后自动实时读取、关键词命中桌面/Webhook 提醒、每日/每周定时总结并自动推送至**企业微信 / 钉钉 / 飞书**；可选开启本机只读 **MCP Server** 供 Cursor / Claude / Antigravity 等 AI 客户端调用。 |
+| **🐳 鲸鱼娘轻量体验** | 深浅双主题无缝切换，免安装单文件 EXE 与便携目录 ZIP 双形态发布，支持 Windows 无管理员开机自启与静默驻留系统托盘。 |
 
 ---
 
 ## 🚀 3 步快速上手
 
-1. **下载打开**：前往 [Releases 页面](https://github.com/Mole-33/wechat-chat-summary/releases/latest) 下载单文件版 `WeChatAISummary-v*-windows-x64.exe`（或解压便携版 `.zip`），双击运行后自动打开默认浏览器看板。
-2. **连接并选群**：保持微信 4.x 已登录，点击「授权并连接本地数据库」，勾选需要统计或总结的群聊（连接后自动开启后台实时读取）。
-3. **填 Key 开总结**：点右上角「设置」选择 AI 平台填入 API Key（或点击自动发现本机 Ollama），回到主页选好时间范围，点击「开始总结」即可！
+1. **下载运行**：前往 [Releases 页面](https://github.com/Mole-33/wechat-chat-summary/releases/latest) 下载单文件版 `WeChatAISummary-v*-windows-x64.exe`（或解压便携版 `.zip`），双击后自动在默认浏览器打开看板。
+2. **连接微信并选群**：保持微信 4.x 处于登录状态，点击「授权并连接本地数据库」，勾选要统计或总结的群聊/私聊并保存（连接后自动开启实时增量读取）。
+3. **配置模型一键总结**：点右上角「AI 与代理设置」填入 API Key 后点「获取模型」（自动预选并保存推荐模型），或点击「自动发现本机 Ollama」，回到主页点击「立即开始总结」即可。
 
 ---
 
@@ -51,29 +54,54 @@
     </td>
     <td>
       <ul>
-        <li><strong>纯本地只读</strong>：不注入、不修改微信进程；数据库密钥仅驻留内存，临时解密副本在断开或退出时自动清除。</li>
-        <li><strong>零正文落盘</strong>：聊天原文与 AI 总结永不写入本地 SQLite，仅保存聚合统计数据。</li>
-        <li><strong>系统级加密</strong>：API Key、代理密码、Webhook 与 MCP 令牌均由 Windows DPAPI 绑定当前用户加密保存。</li>
-        <li><strong>脱敏与防越权</strong>：仅监听 <code>127.0.0.1</code> 并强制会话令牌校验；云端总结前支持一键遮蔽手机号、邮箱与密钥。</li>
+        <li><strong>纯本地只读</strong>：绝不注入或修改微信进程；数据库密钥仅驻留内存，临时解密副本在断开连接、安全退出或系统关机时自动彻底清除。</li>
+        <li><strong>零正文落盘</strong>：聊天原文与 AI 总结不自动写入本地 SQLite，仅保存脱敏后的聚合统计与热词索引。</li>
+        <li><strong>Windows DPAPI 加密</strong>：API Key、代理密码、Webhook 地址/密钥与 MCP 令牌均绑定当前 Windows 用户加密存储。</li>
+        <li><strong>本机隔离与一键脱敏</strong>：仅监听 <code>127.0.0.1</code> 并强制会话令牌 + CSRF 校验；发送云端前支持自动遮蔽手机号、邮箱与密钥，对外分享支持一键匿名化成员昵称。</li>
       </ul>
     </td>
   </tr>
 </table>
 
-> 提示：选择云端大模型时，所选时间范围内的文字消息会发送至您配置的模型服务商；如需完全不出本机，请使用 Ollama / LM Studio 本地模型。
+> 说明：使用云端大模型时，所选时间范围内的文字消息会发送至您自行配置的模型服务商；如需数据完全不出本机，请使用 Ollama / LM Studio 本地模型。
+
+---
+
+## ❓ 常见问题
+
+<details>
+<summary><b>1. 开着 VPN / 代理时能直接连接 DeepSeek 或国内 Webhook 吗？</b></summary>
+
+可以。国内主流 AI 平台（DeepSeek、通义千问、智谱、豆包、硅基流动、Kimi、MiniMax 等）与国内 Webhook（企业微信 / 钉钉 / 飞书）均已内置**智能直连与双向自动回退**：日常开着 VPN 无需手动关闭也不会触发 SSL EOF 断连；若处于必须走系统代理的企业内网环境则自动回退系统代理。
+</details>
+
+<details>
+<summary><b>2. 单文件 EXE 和便携目录 ZIP 应该选哪个？</b></summary>
+
+两者功能完全一致：
+- **单文件 EXE**（`WeChatAISummary-v*-windows-x64.exe`）：只有一个文件，拷贝随走随用，最省心。
+- **便携目录 ZIP**（`WeChatAISummary-v*-windows-x64.zip`）：解压后直接运行，免二次自解压，冷启动更快。
+</details>
+
+<details>
+<summary><b>3. 首次连接微信提示无法获取密钥或权限不足怎么办？</b></summary>
+
+请确认微信 4.x 已登录且未处于锁屏状态；如果微信是以管理员身份运行的，右键本程序选择「以管理员身份运行」（或在看板提示中一键提权重启）即可。
+</details>
 
 ---
 
 ## 🛠 源码运行与打包（开发者）
 
 ```powershell
-# 1. 创建环境并运行
+# 1. 创建虚拟环境并启动
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 .\.venv\Scripts\python.exe gui_app.py
 
-# 2. 运行单元测试
+# 2. 运行全量单元测试与前端语法检查
 .\.venv\Scripts\python.exe -m pytest -q
+node --check gui\static\app.js
 
 # 3. 一键打包单文件 EXE + 便携 ZIP（输出至 dist/）
 powershell -ExecutionPolicy Bypass -File .\tools\build_portable.ps1
