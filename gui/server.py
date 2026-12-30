@@ -1133,7 +1133,7 @@ class GUIStateManager:
                                 event=item["event"],
                             )
                         except Exception as exc:
-                            LOGGER.warning("后台 Webhook 推送失败（已忽略）：%s", exc)
+                            LOGGER.warning("后台 Webhook 推送失败（已忽略）：%s", _scrub_sensitive_text(exc))
                         finally:
                             wq.task_done()
                         if not wq.empty() and not getattr(self, "should_exit", False):
@@ -1331,6 +1331,7 @@ class GUIStateManager:
                     live_job["errors"].pop(gid, None)
                 live_job["status"] = "completed"
                 live_job["stage"] = "completed"
+                live_job["progress"] = 100
                 live_job["message"] = "断点补全完成" if prev_partial else "单群重试完成"
                 updated_snapshot = None
             else:
@@ -1470,6 +1471,7 @@ class GUIStateManager:
         job = {
             "id": job_id,
             "status": "completed",
+            "stage": "completed",
             "progress": 100,
             "message": "文本总结完成",
             "results": {"__paste__": entry},
@@ -1516,13 +1518,21 @@ class GUIStateManager:
         tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
             tmp.write_text(content, encoding="utf-8")
-            os.replace(tmp, target)
+            for attempt in range(4):
+                try:
+                    os.replace(tmp, target)
+                    break
+                except PermissionError:
+                    if attempt >= 3:
+                        raise
+                    time.sleep(0.03 * (2 ** attempt))
         except Exception:
             tmp.unlink(missing_ok=True)
             raise
         return {
             "success": True,
             "path": str(target),
+            "display_path": _scrub_sensitive_text(target),
             "filename": target.name,
             "message": f"已归档至笔记库：{target.name}",
         }
@@ -1682,7 +1692,12 @@ class GUIStateManager:
             self.account_info.get("wxid", ""),
         )
         payload["days_covered"] = covered
-        payload["hot_words"] = []
+        hot_words_loader = getattr(self.storage, "get_period_hot_words", None)
+        payload["hot_words"] = (
+            hot_words_loader(group_id, days=cap, top_n=12)
+            if callable(hot_words_loader)
+            else []
+        )
         payload["interactions"] = []
         reporter = getattr(self, "reporter", None)
         payload["text_brief"] = (
@@ -1739,9 +1754,10 @@ class GUIStateManager:
         if storage is None:
             return {}
         group_ids: List[str] = []
-        for gid in getattr(self, "groups", {}):
-            if gid:
-                group_ids.append(str(gid))
+        with self._lock:
+            for gid in getattr(self, "groups", {}):
+                if gid:
+                    group_ids.append(str(gid))
         settings = getattr(self, "settings", None)
         if settings is not None and callable(getattr(settings, "get", None)):
             for item in settings.get("selected_groups", []) or []:

@@ -395,3 +395,17 @@ v2.9 六阶深度工程优化：全链路代理回退显错、中小表原子 Ex
 - **微信 4.x 读取提速、启动自洁与前端细节完善**（`listeners/wechat4_reader.py`、`gui_app.py`、`gui/static/app.js`、`gui/static/index.html`）：
   - `EphemeralWeChatDB.get_latest_messages_fast()` 每分片仅执行 1 次 `_source_generation()`（消除启动阶段 3 倍冗余 stat/WAL 读取）；`WeChat4Reader` 自动识别已保存 `wxid_*` 私聊跳过无效 `chat_room` 查库，`close()` 加锁清理 `_group_sender_id_cache`，`_convert_live_rows()` 增加并发关闭哨兵防污染 `_live_seen`。
   - `cleanup_stale_temp_artifacts()` 支持独立 `reports_dir` 隔离清理；前端多群汇总栏新增「🗒 打包 Obsidian」一键批量导出，修复 `obsidian`/`wechat` 下载回退扩展名映射，补齐深浅色按钮 `aria-pressed` 与跨标签页同步，并对齐 `<meta>` CSP 与统计控件无障碍标签。
+
+v3.0 七阶深度工程优化：跨群并行合并崩溃修复、隐私别名严防泄漏与周月榜聚合热词
+
+- **总结引擎关键缺陷与隐私防线修复**（`core/summarizer.py`）：
+  - **关键崩溃修复**：修复 `combine_group_summaries()` 多批并发合并分支调用 `_run_parallel_indexed()` 时的参数顺序与关键字错误（此前多群大体积总结触发并行分层合并时会抛出 `TypeError`）。
+  - **隐私泄漏修复**：修复 `chunk_messages()` 开启 `redact_pii=True` 时，被回退的说话人别名与跨段衔接上下文直接写回未脱敏原始昵称（可能含手机号/邮箱）的边界漏洞，统一改经 `_display_sender(..., redact_pii)` 脱敏后再拼接。
+  - 修复 `ask_group_messages()` 截断抢救 `evidence` 越界扫过 `]` 误抓无关对象的问题并支持解包 `{"result"/"data"/"output": ...}` 外壳；`_salvage_truncated_json()` 启用 `strict=False` 兼容截断摘要内原生换行；`about_me` 确定性去重改为归一化比对避免转义字符导致的重复条目。
+- **微信 4.x 轮询防风暴与引用媒体识别**（`vendor/wechat4_db.py`）：
+  - 修复 `_refresh_db_files()` 在未就绪/无密钥新分片持续存在时绕过 5 秒冷却、每 2 秒轮询反复触发全进程内存扫描 `Weixin.exe` 的 CPU/IO 消耗问题；`_invalidate_cache()` 加锁保护 `_group_sender_id_cache` 清理。
+  - `_parse_appmsg_xml()` 对引用图片/语音/视频/动画表情精准还原为 `[图片]`/`[语音]`/`[视频]`/`[动画表情]`；`_decrypt_file()` 的 `os.replace()` 增加 Windows 杀软短暂锁文件退避重试。
+- **周月榜热词联动、服务端安全与前端打磨**（`core/storage.py`、`gui/server.py`、`gui/static/app.js`）：
+  - `StorageManager` 新增 `get_period_hot_words()` 离线聚合近 7 天 / 30 天高频热词，周榜/月榜看板同步展示可点击热词标签，且点击热词自动切换到对应 7 天 / 30 天检索时间窗。
+  - `save_summary_to_vault()` 返回路径严格脱敏并增加 Obsidian/杀软文件锁退避重试；后台 Webhook 异常日志脱敏；补全粘贴文本总结历史 `stage` 字段与 `get_summary_bookmarks()` 锁保护。
+  - 前端 `downloadApiFile()` 补齐 180 秒 `AbortController` 超时与 403 定时器清理；检索/追问/资源提取补充时间倒挂即时校验；保存非提示词设置时不再覆盖未提交的自定义补充指令草稿。

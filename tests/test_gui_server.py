@@ -3278,6 +3278,69 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertIn("connect-src 'self'", html_t)
         self.assertIn('aria-label="统计群聊"', html_t)
 
+    def test_v30_wave54_period_hot_words_vault_path_scrub_and_paste_stage(self):
+        import tempfile
+        from pathlib import Path
+        from core.models import GroupDailySummary, MemberDailyStat
+
+        # 1. period_stats aggregates cached daily_topic_index hot words across multi-day scope.
+        self.manager.groups["g_pw@chatroom"] = {"id": "g_pw@chatroom", "name": "周榜测试群", "member_count": 5}
+        for d_str, cnt in (("2026-09-16", 4), ("2026-09-17", 6)):
+            s = GroupDailySummary(
+                group_name="周榜测试群", date_str=d_str, total_messages=cnt, total_members_spoke=1,
+                total_words=cnt * 10, peak_hour=10, peak_hour_count=cnt,
+                member_stats=[MemberDailyStat(
+                    nickname="张三", member_key="u1", message_count=cnt, total_words=cnt * 10,
+                    ratio=1.0, first_msg_time="10:00:00", last_msg_time="10:30:00", rank=1,
+                )],
+                hourly_distribution={h: (cnt if h == 10 else 0) for h in range(24)},
+            )
+            self.manager.storage.replace_daily_summary(
+                "g_pw@chatroom", s, hot_words=[{"word": "发版", "count": cnt}, {"word": "性能", "count": 2}],
+            )
+        p_stats = self.manager.period_stats("g_pw@chatroom", days=7)
+        self.assertEqual(p_stats["days_covered"], 2)
+        hw = {item["word"]: item["count"] for item in p_stats["hot_words"]}
+        self.assertEqual(hw.get("发版"), 10)
+        self.assertEqual(hw.get("性能"), 4)
+
+        # 2. save_summary_to_vault scrubs Windows user profile path from response JSON.
+        self.manager._ensure_summary_job_state()
+        jid = "job-v30-vault"
+        self.manager.summary_jobs[jid] = {
+            "id": jid,
+            "status": "completed",
+            "results": {
+                "g_pw@chatroom": {
+                    "summary": {
+                        "group_name": "周榜测试群",
+                        "start": "2026-09-17 09:00:00",
+                        "end": "2026-09-17 18:00:00",
+                        "message_count": 5,
+                        "core_summary": "测试归档",
+                    },
+                    "markdown": "# 测试\n",
+                }
+            },
+            "errors": {},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            v_res = self.manager.save_summary_to_vault(jid, "g_pw@chatroom", vault_dir_override=tmp)
+            self.assertTrue(v_res["success"])
+            self.assertTrue(Path(v_res["path"]).is_file())
+            if "\\Users\\" in tmp or "/Users/" in tmp:
+                self.assertNotIn("\\Users\\", v_res["display_path"])
+
+        # 3. get_summary_bookmarks reads groups safely under _lock.
+        self.assertIsInstance(self.manager.get_summary_bookmarks(), dict)
+
+        # 4. Wave 55 frontend contracts: download timeout/abort, period hot-word range alignment & prompt draft guard.
+        _, _, js_b = self._raw_request("GET", "/app.js")
+        js_t = js_b.decode("utf-8")
+        self.assertIn("导出超时，请缩小时间范围后重试", js_t)
+        self.assertIn('setActivePreset(days === 7 ? "last7d" : "")', js_t)
+        self.assertEqual(js_t.count('document.addEventListener("click"'), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

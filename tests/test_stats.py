@@ -2991,6 +2991,94 @@ class TestStatsAndPrivacy(unittest.TestCase):
                     store.delete_provider("p1")
                 self.assertEqual(len(store._settings["providers"]), 1)
 
+    def test_v30_wave52_parallel_combine_crash_fix_pii_alias_redaction_and_ask_envelope_salvage(self):
+        import json
+        from core.summarizer import (
+            _build_speaker_alias_map,
+            _salvage_truncated_json,
+            ask_group_messages,
+            chunk_messages,
+            combine_group_summaries,
+        )
+
+        # 1. Multi-batch parallel combine_group_summaries no longer crashes on _run_parallel_indexed arg order/kwarg.
+        big_summaries = [
+            {
+                "group_name": f"项目群{i}",
+                "start": "2026-09-17 09:00:00",
+                "end": "2026-09-17 18:00:00",
+                "message_count": 100,
+                "core_summary": f"群{i}核心进展：" + ("确定本周五灰度发布并观察核心指标 " * 40),
+                "topics": [{"title": f"议题{i}", "summary": "详细推进细节 " * 30, "evidence": []}],
+                "decisions": [],
+                "action_items": [],
+                "open_questions": [],
+                "active_members": [{"name": f"成员{i}", "contribution": "主导推进"}],
+            }
+            for i in range(1, 7)
+        ]
+
+        class _ParallelCombineClient:
+            profile = {"kind": "custom", "model": "m1", "merge_token_limit": 1500, "max_concurrency": 3}
+
+            def chat(self, _sys, _usr, **_kw):
+                return {
+                    "content": json.dumps({
+                        "core_summary": "跨群联合总览已生成",
+                        "topics": [{"title": "联合发版", "summary": "按计划推进", "evidence": []}],
+                    }, ensure_ascii=False),
+                    "usage": {"total_tokens": 30},
+                }
+
+        combined = combine_group_summaries(_ParallelCombineClient(), big_summaries)
+        self.assertTrue(combined["is_combined"])
+        self.assertEqual(combined["message_count"], 600)
+        self.assertEqual(combined["core_summary"], "跨群联合总览已生成")
+
+        # 2. chunk_messages with redact_pii=True never leaks raw phone numbers from dropped aliases or overlap context.
+        pii_nick = "运营张三 13812345678"
+        pii_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, i), "业务群", pii_nick, f"第 {i} 条业务同步内容 " * 18, sender_id="u1")
+            for i in range(1, 7)
+        ]
+        fwd, _rev = _build_speaker_alias_map(pii_msgs)
+        chunks = chunk_messages(pii_msgs, limit=850, redact_pii=True, speaker_aliases=fwd)
+        self.assertGreaterEqual(len(chunks), 2)
+        for ch in chunks:
+            self.assertNotIn("13812345678", ch)
+
+        # 3. ask_group_messages unwraps {"result": {"answer": ...}} and stops truncated evidence scan at ']'.
+        class _WrappedAskClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat"}
+
+            def chat(self, _sys, _usr, **_kw):
+                return {
+                    "content": json.dumps({"result": {"answer": "周五晚八点上线", "found": True, "evidence": []}}, ensure_ascii=False),
+                    "usage": {"total_tokens": 12},
+                }
+
+        sample = [ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", "周五晚八点上线", sender_id="u1")]
+        ans1 = ask_group_messages(_WrappedAskClient(), "研发群", datetime(2026, 9, 17, 9, 0), datetime(2026, 9, 17, 11, 0), sample, "几点上线？")
+        self.assertEqual(ans1["answer"], "周五晚八点上线")
+
+        class _TruncatedEmptyEvClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat"}
+
+            def chat(self, _sys, _usr, **_kw):
+                # Empty evidence array followed by an unrelated trailing JSON object before truncation.
+                return {
+                    "content": '{"answer":"暂无定论","found":false,"evidence":[],"meta":{"quote":"不应被当成依据"}',
+                    "usage": {"total_tokens": 12},
+                }
+
+        ans2 = ask_group_messages(_TruncatedEmptyEvClient(), "研发群", datetime(2026, 9, 17, 9, 0), datetime(2026, 9, 17, 11, 0), sample, "定了吗？")
+        self.assertEqual(ans2["answer"], "暂无定论")
+        self.assertEqual(ans2["evidence"], [])
+
+        # 4. _salvage_truncated_json handles raw literal newline inside truncated core_summary cleanly.
+        salv = _salvage_truncated_json('{"core_summary":"第一行\n第二行","topics":[{"title":"A","summary":"B"')
+        self.assertEqual(salv["core_summary"], "第一行\n第二行")
+
 
 if __name__ == "__main__":
     unittest.main()

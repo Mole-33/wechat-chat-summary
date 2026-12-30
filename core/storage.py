@@ -553,6 +553,34 @@ class StorageManager:
             for r in rows
         ]
 
+    def get_period_hot_words(
+        self, group_id: str, *, days: int = 7, top_n: int = 12,
+    ) -> List[Dict[str, Any]]:
+        """Aggregate cached hot-word counts across the latest N cached days for one group."""
+        if not group_id:
+            return []
+        cap = max(2, min(int(days or 7), 90))
+        limit = max(1, min(int(top_n or 12), 30))
+        with self._read_snapshot() as conn:
+            day_rows = conn.execute(
+                "SELECT date_str FROM daily_group_stats WHERE group_id=? ORDER BY date_str DESC LIMIT ?",
+                (group_id, cap),
+            ).fetchall()
+            if not day_rows:
+                return []
+            dates = [str(r["date_str"]) for r in day_rows]
+            placeholders = ",".join("?" * len(dates))
+            rows = conn.execute(
+                f"""SELECT term, SUM(hit_count) AS total_hits
+                FROM daily_topic_index
+                WHERE group_id=? AND date_str IN ({placeholders})
+                GROUP BY term
+                ORDER BY total_hits DESC, LENGTH(term) DESC, term ASC
+                LIMIT ?""",
+                (group_id, *dates, limit),
+            ).fetchall()
+        return [{"word": str(r["term"]), "count": int(r["total_hits"] or 0)} for r in rows if r["term"]]
+
     def get_group_trend(self, group_id: str, days: int = 14) -> List[Dict]:
         """Return recent cached daily aggregate counts for multi-day trend display."""
         if not group_id:
