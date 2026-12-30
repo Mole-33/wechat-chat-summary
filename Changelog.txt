@@ -380,3 +380,18 @@ v2.8 五阶深度工程优化：零泄漏查询、平衡括号链接提取与 Ob
   - 定时总结异常写入 SQLite `schedule_last_error` 前先行脱敏（杜绝异常文本里的密钥/代理信息落盘），同步脱敏笔记库自动归档异常日志；总结任务结束统一封顶 `progress = 100` 消除偶发进度条停留未满。
   - 聊天记录导出（文本与流式字节路径）统一净化关键词参数中的 NUL 字节与多余空白；`/api/summary/download-all` 补齐 `format=obsidian` 批量导出支持（含 YAML Frontmatter 与待办复选框）。
   - 前端设置页「获取模型」自动预选推荐模型后立即静默持久化保存，首次配置关闭弹窗即可直接总结；清空实时消息列表同步复位延迟渲染状态与分页上限。
+
+v2.9 六阶深度工程优化：全链路代理回退显错、中小表原子 Excel、微信启动零冗余与 Obsidian 批量导出
+
+- **AI 网关、Webhook 与更新器容错加固**（`core/ai_client.py`、`core/webhook.py`、`core/updater.py`）：
+  - 修复 `CompatibleAIClient._try_proxy_fallback()` 吞掉真实 `HTTPError`（如 401 密钥错误 / 402 余额不足 / 429 限流）导致误报网络拒绝的问题：回退路径触达服务端后自动提升有效通道并抛出真实 HTTP 错误，同时补齐 `typing.Any` 导入与取消令牌检查。
+  - `send_webhook()` 补齐国内 Webhook（企业微信 / 钉钉 / 飞书）在企业内网直连受阻时的系统代理自动回退，以及海外/自定义 Webhook 遭遇代理 SSL EOF 时的直连回退。
+  - `UpdateManager` 支持 `gzip`/`deflate` 元数据响应解压，在未配应用代理且本机存在失活系统代理时自动直连回退，并严格校验更新包 `.zip` 文件名合法性。
+- **安全配置、MCP 协议、SQLite 存储与原子报表**（`core/secure_settings.py`、`core/mcp_server.py`、`core/storage.py`、`core/reporter.py`）：
+  - `SettingsStore` 禁止模型名、代理账号密码及 Webhook 密钥写入 `\r`/`\n`/`\x00` 控制字符，并为 `delete_provider()` 补充写盘失败时的内存快照回滚。
+  - `core/mcp_server.py` 缺失 `method` 按 JSON-RPC 2.0 规范返回 `-32600`、`get_daily_stats` 兼容单数字日期（如 `2026-9-5`），`ask_group` 与 `summarize_group` 在未显式指定默认平台但仅配置 1 个平台时自动兜底。
+  - `StorageManager.get_period_summary()` 改用 `MIN(NULLIF(first_time, ''))` / `MAX(NULLIF(last_time, ''))` 防止空字符串覆盖真实首末发言时间，`get_meta_by_prefixes()` 保护极端 Unicode 前缀边界。
+  - `ReportGenerator._save_workbook()` 全面升级为同目录 `.tmp` 原子替换（与大数据量 OOXML 流式导出一致），写入中断绝不损坏已有 Excel 报表。
+- **微信 4.x 读取提速、启动自洁与前端细节完善**（`listeners/wechat4_reader.py`、`gui_app.py`、`gui/static/app.js`、`gui/static/index.html`）：
+  - `EphemeralWeChatDB.get_latest_messages_fast()` 每分片仅执行 1 次 `_source_generation()`（消除启动阶段 3 倍冗余 stat/WAL 读取）；`WeChat4Reader` 自动识别已保存 `wxid_*` 私聊跳过无效 `chat_room` 查库，`close()` 加锁清理 `_group_sender_id_cache`，`_convert_live_rows()` 增加并发关闭哨兵防污染 `_live_seen`。
+  - `cleanup_stale_temp_artifacts()` 支持独立 `reports_dir` 隔离清理；前端多群汇总栏新增「🗒 打包 Obsidian」一键批量导出，修复 `obsidian`/`wechat` 下载回退扩展名映射，补齐深浅色按钮 `aria-pressed` 与跨标签页同步，并对齐 `<meta>` CSP 与统计控件无障碍标签。
