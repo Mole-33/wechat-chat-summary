@@ -127,6 +127,7 @@ jobs:
             }
             $diag = Invoke-RestMethod -Uri "$base/api/diagnostics" -Headers @{ "X-Session-Token" = $record.token } -TimeoutSec 5
             if (-not $diag.storage.integrity_ok) { throw "Diagnostics reported unhealthy SQLite storage" }
+            if (-not $diag.zstandard_available) { throw "Standalone EXE failed runtime zstandard import check" }
             Invoke-RestMethod -Uri "$base/api/shutdown" -Method Post -Body "{}" -ContentType "application/json" -Headers @{ "X-Session-Token" = $record.token } -TimeoutSec 5 | Out-Null
             if (-not $proc.WaitForExit(15000)) {
               $proc.Kill()
@@ -150,7 +151,7 @@ jobs:
             New-Item -ItemType Directory -Path $d -Force | Out-Null
           }
           Expand-Archive -LiteralPath (Resolve-Path $env:ZIP_PATH) -DestinationPath $zipExtract -Force
-          foreach ($doc in @("README.md", "Changelog.txt", "LICENSE", "THIRD_PARTY_NOTICES.md", "LICENSE.wechatauto-replica", "WeChatAISummary.exe")) {
+          foreach ($doc in @("README.md", "README.en.md", "Changelog.txt", "LICENSE", "THIRD_PARTY_NOTICES.md", "LICENSE.wechatauto-replica", "WeChatAISummary.exe")) {
             if (-not (Test-Path -LiteralPath (Join-Path $zipExtract $doc))) {
               throw "Portable ZIP missing required file: $doc"
             }
@@ -189,6 +190,7 @@ jobs:
             }
             $diag = Invoke-RestMethod -Uri "$base/api/diagnostics" -Headers @{ "X-Session-Token" = $record.token } -TimeoutSec 5
             if (-not $diag.storage.integrity_ok) { throw "Portable ZIP diagnostics reported unhealthy SQLite storage" }
+            if (-not $diag.zstandard_available) { throw "Portable ZIP failed runtime zstandard import check" }
             Invoke-RestMethod -Uri "$base/api/shutdown" -Method Post -Body "{}" -ContentType "application/json" -Headers @{ "X-Session-Token" = $record.token } -TimeoutSec 5 | Out-Null
             if (-not $proc.WaitForExit(15000)) {
               $proc.Kill()

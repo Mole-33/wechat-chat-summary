@@ -24,7 +24,7 @@ import webbrowser
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
-from config import APP_NAME, APP_VERSION, DATA_DIR, LOGS_DIR, RUNTIME_DIR, USER_DATA_DIR
+from config import APP_NAME, APP_VERSION, DATA_DIR, LOGS_DIR, REPORTS_DIR, RUNTIME_DIR, USER_DATA_DIR
 try:
     from config import ensure_app_dirs
 except ImportError:  # pragma: no cover
@@ -58,7 +58,13 @@ def ensure_standard_streams() -> None:
 
 
 _LOG_SECRET_PATTERNS = (
-    (re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{12,}|sk_[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{20,})\b"), "[REDACTED_KEY]"),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9_\-])(?:sk[-_][A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{16,}|"
+            r"github_pat_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{20,})(?![A-Za-z0-9_\-])"
+        ),
+        "[REDACTED_KEY]",
+    ),
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-~+/=]{8,}"), r"\1[REDACTED_TOKEN]"),
     (re.compile(r"(?i)(/hook/)[A-Za-z0-9._\-]{8,}"), r"\1[REDACTED_TOKEN]"),
     (re.compile(r"(?i)([?&](?:token|key|sign|access_token|secret)=)[^&\s\"']+"), r"\1[REDACTED]"),
@@ -92,7 +98,12 @@ def cleanup_stale_temp_artifacts(
     removed_files = 0
     removed_dirs = 0
 
-    for folder, suffix in ((data_dir, ".tmp"), (logs_dir, ".tmp"), (Path(data_dir) / "updates", ".part")):
+    for folder, suffix in (
+        (data_dir, ".tmp"),
+        (logs_dir, ".tmp"),
+        (REPORTS_DIR, ".tmp"),
+        (Path(data_dir) / "updates", ".part"),
+    ):
         try:
             p = Path(folder)
             if not p.exists() or not p.is_dir():

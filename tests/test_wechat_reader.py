@@ -1959,6 +1959,61 @@ class RangeQueryTests(unittest.TestCase):
             db_stub = WeChatDB.__new__(WeChatDB)
             self.assertEqual(db_stub._merge_wal(dst, wal, key, 1), -1)
 
+    def test_v117_wave39_wal_activity_refermsg_prefix_get_self_info_close_and_cache_guard(self):
+        from pathlib import Path
+        from listeners.wechat4_reader import WeChat4Reader
+        from vendor.wechat4_db import _account_last_activity, _parse_appmsg_xml
+
+        # 1. _account_last_activity considers .db-wal mtime (WCDB WAL writes before checkpoint).
+        with tempfile.TemporaryDirectory() as tmp:
+            stor = os.path.join(tmp, "db_storage", "message")
+            os.makedirs(stor, exist_ok=True)
+            db_f = os.path.join(stor, "message_0.db")
+            wal_f = os.path.join(stor, "message_0.db-wal")
+            Path(db_f).write_bytes(b"db")
+            Path(wal_f).write_bytes(b"wal")
+            os.utime(db_f, (1_700_000_000, 1_700_000_000))
+            os.utime(wal_f, (1_700_090_000, 1_700_090_000))
+            self.assertGreaterEqual(_account_last_activity(tmp), 1_700_089_999)
+
+        # 2. _parse_appmsg_xml preserves prose labels ("TODO:\n...") inside quoted <refermsg>.
+        xml_todo = (
+            "<msg><appmsg><type>57</type><title>收到</title>"
+            "<refermsg><displayname>张三</displayname><content>TODO:\n1. 发版检查</content></refermsg>"
+            "</appmsg></msg>"
+        )
+        t_lbl, parsed = _parse_appmsg_xml(xml_todo)
+        self.assertEqual(t_lbl, "引用回复")
+        self.assertIn("TODO:", parsed)
+
+        # 3. get_self_info closes conn even when _table_name raises.
+        closed = {"n": 0}
+
+        class _BoomConn:
+            def close(self):
+                closed["n"] += 1
+
+        db_s = WeChatDB.__new__(WeChatDB)
+        db_s._db_files = [("contact/contact.db", "contact.db", 100)]
+        db_s._open = lambda _rel: _BoomConn()
+        db_s._table_name = lambda *_a: (_ for _ in ()).throw(sqlite3.DatabaseError("malformed"))
+        with self.assertRaises(sqlite3.DatabaseError):
+            db_s.get_self_info()
+        self.assertEqual(closed["n"], 1)
+
+        # 4. WeChat4Reader._members does not pollute _member_cache if reader closed mid-query.
+        reader = WeChat4Reader()
+
+        class _RacingDB:
+            def get_group_members(self, _gid):
+                reader.db = None  # Simulate concurrent close() while contact.db query runs.
+                return [{"username": "wxid_a", "display_name": "张三", "nick_name": "张三"}]
+
+        reader.db = _RacingDB()
+        res = reader._members("g1@chatroom")
+        self.assertEqual(res.get("wxid_a"), "张三")
+        self.assertEqual(reader._member_cache, {})
+
 
 if __name__ == "__main__":
     unittest.main()

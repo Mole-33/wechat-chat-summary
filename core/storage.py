@@ -203,7 +203,7 @@ class StorageManager:
                         days_count = int(conn.execute("SELECT COUNT(*) FROM daily_group_stats").fetchone()[0] or 0)
                         topic_count = int(conn.execute("SELECT COUNT(*) FROM daily_topic_index").fetchone()[0] or 0)
             except sqlite3.DatabaseError as exc:
-                if not _is_busy_error(exc):
+                if _is_corruption_error(exc):
                     integrity_ok = False
         return {
             "db_size_bytes": db_bytes,
@@ -232,6 +232,8 @@ class StorageManager:
                     conn.execute("PRAGMA optimize")
                 except sqlite3.DatabaseError:
                     pass
+        if deleted:
+            self.checkpoint_wal("TRUNCATE")
         return int(deleted or 0)
 
     def init_db(self) -> None:

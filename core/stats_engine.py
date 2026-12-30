@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import re
 from collections import Counter, defaultdict
 from typing import Dict, List, Tuple
@@ -34,7 +35,7 @@ _SYSTEM_REGEXES = (
 
 _URL_RE = re.compile(r"https?://\S+", re.I)
 _PLACEHOLDER_RE = re.compile(r"\[(?:图片|语音|视频|视频号|动画表情|表情|链接|文件|位置|红包|音视频通话|通话|系统消息|小程序|群公告|转发聊天记录|聊天记录|笔记)[^\]]*\]")
-_QUOTE_BLOCK_RE = re.compile(r"\[引用\s+(?:(?:[^\[\]]|\[[^\[\]]*\])*\]|[^\n]*\]$)")
+_QUOTE_BLOCK_RE = re.compile(r"\[引用\s+(?:(?:[^\[\]]|\[[^\[\]]*\])*\]|[^\n]*$)")
 _MENTION_RE = re.compile(r"(?<![A-Za-z0-9._%+\-])@[^\s\u2005]{1,32}")
 _QUOTE_TARGET_RE = re.compile(r"\[引用\s+([^:\]]{1,40})(?::|\])")
 _AT_TARGET_RE = re.compile(r"(?<![A-Za-z0-9._%+\-])@([^\s\u2005@，,。!！?？:：;；]{1,24})")
@@ -75,7 +76,7 @@ def extract_interactions(messages: List[ChatMessage], top_n: int = 8) -> List[Di
                         reply_counts[(sender, target)] += 1
         if "@" in text:
             at_source = _QUOTE_BLOCK_RE.sub(" ", text) if "[引用 " in text else text
-            if "http" in at_source or "HTTP" in at_source:
+            if "http" in at_source.lower():
                 at_source = _URL_RE.sub(" ", at_source)
             for at_match in _AT_TARGET_RE.finditer(at_source):
                 raw_target = at_match.group(1).strip()
@@ -132,7 +133,7 @@ def extract_hot_words(messages: List[ChatMessage], top_n: int = 12) -> List[Dict
         cleaned = str(msg.content or "").strip()
         if not cleaned:
             continue
-        if "http" in cleaned or "HTTP" in cleaned:
+        if "http" in cleaned.lower():
             cleaned = _URL_RE.sub(" ", cleaned)
         if "[" in cleaned:
             if "[引用 " in cleaned:
@@ -210,8 +211,6 @@ def extract_hot_words(messages: List[ChatMessage], top_n: int = 12) -> List[Dict
         if len(w) == 2 and bigram_max_super.get(w, 0) >= c * 0.75:
             continue
         merged[w] = c
-
-    import heapq
 
     top_limit = max(1, int(top_n or 12))
     ranked = heapq.nsmallest(

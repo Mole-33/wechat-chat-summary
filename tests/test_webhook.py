@@ -270,6 +270,34 @@ class TestWebhookClient(unittest.TestCase):
         self.assertEqual(fake_opener2.open.call_count, 1)
         m_sleep.assert_not_called()
 
+    def test_v117_wave40_cn_webhook_direct_bypass_and_explicit_proxy_ssl_eof_fallback(self):
+        import ssl
+        from core.webhook import _build_opener
+
+        # 1. Domestic CN webhook bypasses Windows system proxy by default when no app proxy configured.
+        opener_cn = _build_opener(None, "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc")
+        cn_proxies = [h for h in opener_cn.handlers if isinstance(h, urllib.request.ProxyHandler)]
+        self.assertEqual(cn_proxies, [])
+
+        # 2. Explicit app proxy failing with SSL EOF on Feishu/WeCom/DingTalk falls back to direct & succeeds!
+        eof_err = urllib.error.URLError(ssl.SSLEOFError(8, "EOF occurred in violation of protocol (_ssl.c:1006)"))
+        proxied_opener = mock.MagicMock()
+        proxied_opener.open.side_effect = eof_err
+        direct_opener = mock.MagicMock()
+        direct_opener.open.return_value = _DummyHTTPResp({"code": 0, "msg": "ok"})
+        with mock.patch("core.webhook._build_opener", return_value=proxied_opener), mock.patch(
+            "core.webhook._build_direct_opener", return_value=direct_opener
+        ):
+            res = send_webhook(
+                "feishu",
+                "https://open.feishu.cn/open-apis/bot/v2/hook/abc",
+                "VPN 回退测试",
+                "正文",
+                proxy_provider=lambda: {"proxy_url": "http://127.0.0.1:7892", "proxy_username": "", "proxy_password": ""},
+            )
+        self.assertTrue(res["success"])
+        self.assertEqual(direct_opener.open.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from datetime import datetime
 import io
+import os
 from pathlib import Path
+import re
+import threading
 from typing import List, Optional
 import zipfile
 
@@ -22,6 +25,7 @@ _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 _ILLEGAL_XML_TRANS = str.maketrans(
     "", "", "".join(chr(c) for c in range(32) if c not in (9, 10, 13)) + "\ufffe\uffff"
 )
+_SENTINEL_CELL_STYLE_RE = re.compile(r'<c\s+r="([A-F])2"[^>]*\bs="(\d+)"')
 
 
 def _xml_escape_cell(text: str) -> tuple[str, str]:
@@ -572,25 +576,15 @@ class ReportGenerator:
         *,
         auto_named: bool,
     ) -> Path:
-        """Stream Sheet 3 message rows directly as ECMA-376 OOXML into the workbook zip."""
-        import re
-
+        """Stream Sheet 3 message rows directly as ECMA-376 OOXML via atomic temp-file swap."""
         sanitize = _sanitize_excel_text
         esc_cell = _xml_escape_cell
         first_date = messages[0].date_str if messages else ""
         multi_day = any(m.date_str != first_date for m in messages[1:]) if first_date else False
 
         target = output_path
-        try:
-            zout = zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED)
-        except PermissionError:
-            if not auto_named:
-                raise
-            now = datetime.now()
-            target = output_path.with_stem(f"{output_path.stem}_{now:%H%M%S}")
-            if target.exists():
-                target = output_path.with_stem(f"{output_path.stem}_{now:%H%M%S_%f}")
-            zout = zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED)
+        tmp_target = output_path.with_name(f".{output_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        zout = zipfile.ZipFile(tmp_target, "w", compression=zipfile.ZIP_DEFLATED)
 
         nick_cache: dict[str, tuple[str, str]] = {}
         type_cache: dict[str, tuple[str, str]] = {
@@ -618,7 +612,7 @@ class ReportGenerator:
                     row2_start = head_bytes.rfind(b'<row r="2"')
                     if row2_start >= 0:
                         row2_txt = head_bytes[row2_start:].decode("utf-8", errors="ignore")
-                        for col_let, s_idx in re.findall(r'<c\s+r="([A-F])2"[^>]*\bs="(\d+)"', row2_txt):
+                        for col_let, s_idx in _SENTINEL_CELL_STYLE_RE.findall(row2_txt):
                             col_styles[col_let] = f' s="{s_idx}"'
                         head_bytes = head_bytes[:row2_start]
                     sA, sB, sC, sD, sE, sF = (col_styles[k] for k in ("A", "B", "C", "D", "E", "F"))
@@ -659,10 +653,20 @@ class ReportGenerator:
                             s3.write("".join(batch).encode("utf-8", "ignore"))
                             batch.clear()
                         s3.write(tail_bytes)
+            try:
+                os.replace(tmp_target, target)
+            except PermissionError:
+                if not auto_named:
+                    raise
+                now = datetime.now()
+                target = output_path.with_stem(f"{output_path.stem}_{now:%H%M%S}")
+                if target.exists():
+                    target = output_path.with_stem(f"{output_path.stem}_{now:%H%M%S_%f}")
+                os.replace(tmp_target, target)
             return target
         except Exception:
             try:
-                target.unlink(missing_ok=True)
+                tmp_target.unlink(missing_ok=True)
             except OSError:
                 pass
             raise

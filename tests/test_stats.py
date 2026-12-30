@@ -2734,6 +2734,116 @@ class TestStatsAndPrivacy(unittest.TestCase):
             self.assertEqual(ws3["A2"].alignment.horizontal, "center")
             wb.close()
 
+    def test_prompt_quality_rules_consensus_reversal_resolved_questions_and_concise_invariants(self):
+        import json
+        from core.summarizer import (
+            _ASK_SYSTEM_PROMPT_WITH_SCHEMA,
+            _COMBINE_SYSTEM_PROMPT,
+            SUMMARY_TEMPLATES,
+            build_system_prompt,
+            summarize_messages,
+        )
+
+        # 1. Standard system prompt enforces latest-consensus, concrete facts, 〔M1〕 aliases & omits about_me when disabled.
+        gen_sys = build_system_prompt("general", include_schema=True, include_about_me=False)
+        for token in ("以最新共识为准", "直给结论", "〔M1〕", "安全边界", "固定JSON结构"):
+            self.assertIn(token, gen_sys)
+        self.assertNotIn('"about_me"', gen_sys)
+
+        # 2. Concise system prompt keeps quality rules without contradicting minimal schema.
+        concise_sys = build_system_prompt("concise", include_schema=True, include_about_me=False)
+        self.assertIn("极简省流", concise_sys)
+        self.assertIn("安全边界", concise_sys)
+        self.assertIn("以最新共识为准", concise_sys)
+        self.assertNotIn("不超过40字的原文依据", concise_sys)
+        self.assertNotIn('"highlights"', concise_sys)
+        self.assertNotIn('"atmosphere"', concise_sys)
+
+        # 3. All 7 built-in templates have rich, non-empty scenario instructions.
+        self.assertEqual(set(SUMMARY_TEMPLATES.keys()), {"general", "work", "tech", "info", "study", "casual", "concise"})
+        for tpl in SUMMARY_TEMPLATES.values():
+            self.assertGreaterEqual(len(tpl["instruction"]), 30)
+
+        # 4. Multi-chunk map & reduce prompts carry overlap-context & resolved-open-questions merge rules.
+        seen_prompts = []
+
+        class CaptureMultiClient:
+            profile = {"kind": "deepseek", "model": "deepseek-chat"}
+
+            def chat(self, _sys, user, **_kw):
+                seen_prompts.append(user)
+                return {
+                    "content": json.dumps({
+                        "core_summary": "完成发布方案讨论。",
+                        "topics": [{"title": "发布方案", "summary": "确认 20:00 发版", "evidence": []}],
+                    }, ensure_ascii=False),
+                    "usage": {"total_tokens": 40},
+                }
+
+        big_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, i % 60), "研发群", f"成员{i}", f"第 {i} 轮讨论排期细节与测试验证 " * 30, sender_id=f"u{i}")
+            for i in range(1, 10)
+        ]
+        summarize_messages(
+            CaptureMultiClient(), "研发群", datetime(2026, 9, 17, 9, 0), datetime(2026, 9, 17, 12, 0),
+            big_msgs, chunk_token_limit=1000, max_workers=1,
+        )
+        map_prompts = [p for p in seen_prompts if "这是第 " in p]
+        merge_prompts = [p for p in seen_prompts if "分段总结" in p]
+        self.assertGreaterEqual(len(map_prompts), 2)
+        self.assertGreaterEqual(len(merge_prompts), 1)
+        self.assertIn("[前段衔接上下文]", map_prompts[0])
+        self.assertIn("移出 open_questions", merge_prompts[0])
+
+        # 5. Ask & combine prompts include direct-answer-first and cross-group aggregation rules.
+        self.assertIn("先给结论", _ASK_SYSTEM_PROMPT_WITH_SCHEMA)
+        self.assertIn("跨群关联聚合", _COMBINE_SYSTEM_PROMPT)
+
+    def test_v117_wave39_stats_mixed_case_url_unclosed_quote_and_storage_transient_stats(self):
+        import sqlite3
+        from unittest.mock import patch
+        from core.stats_engine import extract_hot_words, extract_interactions
+        from core.storage import StorageManager
+
+        # 1. Mixed-case Https:// URLs and unclosed truncated "[引用 ..." blocks are stripped from hot words & interactions.
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", "部署方案 Https://example.com/PathToken/abc [引用 李四: 干扰词干扰词", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 1), "研发群", "李四", "部署方案 Http://example.com/PathToken/def [引用 张三: 干扰词干扰词", sender_id="u2"),
+        ]
+        words = [w["word"] for w in extract_hot_words(msgs, top_n=10)]
+        self.assertIn("部署方案", words)
+        self.assertFalse(any("PathToken" in w or "干扰" in w for w in words))
+        self.assertEqual(extract_interactions(msgs), [
+            {"from": "张三", "to": "李四", "count": 1, "replies": 1},
+            {"from": "李四", "to": "张三", "count": 1, "replies": 1},
+        ])
+
+        # 2. get_storage_stats keeps integrity_ok=True on transient non-corruption I/O error.
+        with tempfile.TemporaryDirectory() as tmp:
+            sm = StorageManager(Path(tmp) / "stats.db")
+            with patch.object(sm, "_read_snapshot", side_effect=sqlite3.OperationalError("disk I/O error")):
+                st = sm.get_storage_stats()
+            self.assertTrue(st["integrity_ok"])
+
+        # 3. Atomic OOXML Excel export never deletes an existing target file if streaming fails mid-write.
+        import io
+        from core.reporter import ReportGenerator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = Path(tmp) / "existing.xlsx"
+            existing.write_bytes(b"KEEP_EXISTING_REPORT")
+            rg = ReportGenerator(output_dir=Path(tmp))
+            with self.assertRaises(Exception):
+                rg._write_ooxml_streamed_sheet3(
+                    io.BytesIO(b"not-a-zip"),
+                    [],
+                    existing,
+                    auto_named=False,
+                )
+            self.assertEqual(existing.read_bytes(), b"KEEP_EXISTING_REPORT")
+            leftovers = list(Path(tmp).glob("*.tmp"))
+            self.assertEqual(leftovers, [])
+
 
 if __name__ == "__main__":
     unittest.main()
