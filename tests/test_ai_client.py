@@ -1019,6 +1019,91 @@ class TestCompatibleAIClient(unittest.TestCase):
                 _AUTO_DIRECT_HOSTS.clear()
                 _AUTO_SYSPROXY_HOSTS.clear()
 
+    def test_v29_wave47_fallback_surfaces_http_error_and_updater_gzip_and_name_validation(self):
+        import gzip
+        import io
+        import ssl
+        import urllib.error
+        import urllib.request
+        from unittest.mock import patch
+        import core.ai_client as ai_mod
+        from core.ai_client import (
+            _AUTO_DIRECT_HOSTS,
+            _AUTO_SYSPROXY_HOSTS,
+            _PROXY_FALLBACK_LOCK,
+            APIClientError,
+            CompatibleAIClient,
+        )
+        from core.updater import UpdateManager
+
+        # 1. typing.Any is imported cleanly in core.ai_client.
+        self.assertTrue(hasattr(ai_mod, "Any"))
+
+        # 2. When proxy fallback reaches the server and gets HTTP 401, surface real HTTP 401 (never swallow it).
+        with _PROXY_FALLBACK_LOCK:
+            _AUTO_DIRECT_HOSTS.clear()
+            _AUTO_SYSPROXY_HOSTS.clear()
+        try:
+            ds_proxied = CompatibleAIClient(
+                {"kind": "deepseek", "base_url": "https://api.deepseek.com/v1", "api_key": "sk-bad", "model": "deepseek-chat"},
+                proxy_url="http://127.0.0.1:7892",
+            )
+            eof_err = urllib.error.URLError(ssl.SSLEOFError(8, "EOF occurred in violation of protocol (_ssl.c:1006)"))
+            http_401 = urllib.error.HTTPError(
+                "https://api.deepseek.com/v1/models",
+                401,
+                "Unauthorized",
+                {},
+                io.BytesIO(b'{"error":{"message":"Invalid API key"}}'),
+            )
+            with patch.object(ds_proxied.opener, "open", side_effect=eof_err), patch.object(
+                ds_proxied._fallback_opener, "open", side_effect=http_401
+            ):
+                with self.assertRaisesRegex(APIClientError, "HTTP 401.*Invalid API key"):
+                    ds_proxied.list_models()
+            self.assertIn("api.deepseek.com", _AUTO_DIRECT_HOSTS)
+        finally:
+            with _PROXY_FALLBACK_LOCK:
+                _AUTO_DIRECT_HOSTS.clear()
+                _AUTO_SYSPROXY_HOSTS.clear()
+
+        # 3. UpdateManager._get_json transparently decompresses gzip & falls back direct on broken system proxy.
+        gz_payload = gzip.compress(b'{"tag_name":"v2.9","assets":[]}')
+
+        class _GzResp:
+            headers = {"Content-Encoding": "gzip"}
+            def read(self, _n=-1):
+                return gz_payload
+            def __enter__(self):
+                return self
+            def __exit__(self, *_a):
+                return False
+
+        class _FailOpener:
+            def open(self, *_a, **_k):
+                raise urllib.error.URLError(ConnectionRefusedError(10061, "stale proxy"))
+
+        class _DirectOpener:
+            def open(self, *_a, **_k):
+                return _GzResp()
+
+        um = UpdateManager()
+        with patch("urllib.request.getproxies", return_value={"https": "http://127.0.0.1:7890"}), patch.object(
+            um, "_build_opener", side_effect=lambda force_direct=False: _DirectOpener() if force_direct else _FailOpener()
+        ):
+            data = um._get_json("https://api.github.com/repos/Mole-33/wechat-chat-summary/releases/latest")
+        self.assertEqual(data["tag_name"], "v2.9")
+
+        # 4. UpdateManager.stage rejects unsafe .zip asset names like "..zip" or "bad:name.zip".
+        good_sha = "a" * 64
+        for bad_name in ("..zip", ".zip", "bad:name.zip", "weird name.zip"):
+            with self.assertRaises(ValueError):
+                um.stage({
+                    "url": "https://github.com/Mole-33/wechat-chat-summary/releases/download/v2.9/a.zip",
+                    "sha256": good_sha,
+                    "name": bad_name,
+                })
+
 
 if __name__ == "__main__":
     unittest.main()

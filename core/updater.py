@@ -23,12 +23,23 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from config import APP_VERSION, DATA_DIR, GITHUB_REPOSITORY
 
 try:
-    from core.ai_client import _build_proxy_url, _get_shared_ssl_context
+    from core.ai_client import (
+        _build_proxy_url,
+        _decompress_http_body,
+        _get_shared_ssl_context,
+        _is_ssl_or_proxy_transport_error,
+    )
 except ImportError:  # pragma: no cover - fallback if ai_client is older
     import ssl
 
     def _get_shared_ssl_context():
         return ssl.create_default_context()
+
+    def _decompress_http_body(raw_bytes: bytes, _headers: object, _max_bytes: int) -> bytes:
+        return raw_bytes
+
+    def _is_ssl_or_proxy_transport_error(_exc: Exception) -> bool:
+        return False
 
     def _build_proxy_url(proxy_url: str, username: str = "", password: str = "") -> str:
         raw = str(proxy_url or "").strip()
@@ -120,7 +131,7 @@ class UpdateManager:
         self._proxy_password = str(proxy_password or "")
         self._proxy_provider = proxy_provider
 
-    def _build_opener(self) -> urllib.request.OpenerDirector:
+    def _resolved_proxy(self) -> tuple[str, str, str]:
         proxy_url = self._proxy_url
         proxy_username = self._proxy_username
         proxy_password = self._proxy_password
@@ -135,14 +146,21 @@ class UpdateManager:
                     proxy_password = str(cfg.get("proxy_password") or "")
             except Exception:
                 pass
-        handlers = [_AllowedHostRedirectHandler()]
-        if proxy_url:
+        return proxy_url, proxy_username, proxy_password
+
+    def _build_opener(self, *, force_direct: bool = False) -> urllib.request.OpenerDirector:
+        proxy_url, proxy_username, proxy_password = self._resolved_proxy()
+        handlers: list = [_AllowedHostRedirectHandler()]
+        if force_direct:
+            handlers.append(urllib.request.ProxyHandler({}))
+        elif proxy_url:
             authed = _build_proxy_url(proxy_url, proxy_username, proxy_password)
             handlers.append(urllib.request.ProxyHandler({"http": authed, "https": authed}))
         handlers.append(urllib.request.HTTPSHandler(context=_get_shared_ssl_context()))
         return urllib.request.build_opener(*handlers)
 
     def _open_url(self, request: urllib.request.Request, *, timeout: int):
+        explicit_proxy, _, _ = self._resolved_proxy()
         opener = self._build_opener()
         try:
             return opener.open(request, timeout=timeout)
@@ -159,6 +177,27 @@ class UpdateManager:
             raise RuntimeError(f"更新服务器返回 HTTP {code}") from None
         except (http.client.HTTPException, urllib.error.URLError, socket.timeout, TimeoutError) as exc:
             reason = getattr(exc, "reason", exc)
+            can_direct_fallback = (
+                not explicit_proxy
+                and (_is_ssl_or_proxy_transport_error(exc) or isinstance(reason, ConnectionRefusedError))
+            )
+            if can_direct_fallback:
+                try:
+                    if urllib.request.getproxies():
+                        return self._build_opener(force_direct=True).open(request, timeout=timeout)
+                except urllib.error.HTTPError as fb_http:
+                    fb_code = fb_http.code
+                    try:
+                        fb_http.close()
+                    except Exception:
+                        pass
+                    if fb_code == 403:
+                        raise RuntimeError("GitHub API 请求频率受限（HTTP 403），请稍后再试或配置代理") from None
+                    if fb_code == 404:
+                        raise RuntimeError("未找到可用的更新发布信息（HTTP 404）") from None
+                    raise RuntimeError(f"更新服务器返回 HTTP {fb_code}") from None
+                except Exception:
+                    pass
             if isinstance(reason, ssl.SSLError) or "eof" in str(reason).lower():
                 raise RuntimeError(
                     f"无法连接 GitHub 更新服务器（TLS 握手被代理或 VPN 中断：{reason}）；请切换 VPN 节点或在设置中检查代理"
@@ -172,6 +211,7 @@ class UpdateManager:
             url,
             headers={
                 "Accept": "application/vnd.github+json",
+                "Accept-Encoding": "gzip, deflate",
                 "User-Agent": f"WeChat-AI-Summary/{APP_VERSION}",
             },
         )
@@ -182,6 +222,7 @@ class UpdateManager:
                 raw_bytes = response.read()
             if len(raw_bytes) > MAX_JSON_BYTES:
                 raise RuntimeError("更新元数据体积异常，已中止解析")
+            raw_bytes = _decompress_http_body(raw_bytes, getattr(response, "headers", None) or {}, MAX_JSON_BYTES)
             try:
                 parsed = json.loads(raw_bytes.decode("utf-8"))
             except (json.JSONDecodeError, UnicodeDecodeError):
@@ -250,8 +291,8 @@ class UpdateManager:
         name = Path(str(asset.get("name") or "update.zip")).name
         if not _is_allowed_update_url(url) or not _is_valid_sha256(expected):
             raise ValueError("更新资源信息无效或不在受信任域名内")
-        if not name.lower().endswith(".zip") or len(name) <= 4:
-            raise ValueError("更新包必须是 .zip 压缩文件")
+        if not name.lower().endswith(".zip") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.zip", name, re.I):
+            raise ValueError("更新包文件名不合法，必须是安全命名的 .zip 压缩文件")
 
         target_dir = DATA_DIR / "updates"
         target_dir.mkdir(parents=True, exist_ok=True)
