@@ -2014,6 +2014,82 @@ class RangeQueryTests(unittest.TestCase):
         self.assertEqual(res.get("wxid_a"), "张三")
         self.assertEqual(reader._member_cache, {})
 
+    def test_v118_wave43_range_index_case_cache_cleanup_live_media_skip_and_export_close(self):
+        # 1. get_messages_in_range matches case-insensitive _SORTSEQ index & cleans ephemeral id(conn) cache key.
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "CREATE TABLE Msg_abcd(local_id INT, local_type INT, real_sender_id INT, "
+            "create_time INT, message_content TEXT, source BLOB, packed_info_data BLOB, "
+            "compress_content BLOB, server_id INT, sort_seq INT)"
+        )
+        conn.execute("CREATE INDEX msg_abcd_sortseq ON Msg_abcd(sort_seq)")
+        conn.execute(
+            "INSERT INTO Msg_abcd VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (1, 1, 77, 1789689600, "wxid_alice:\n测试消息", None, None, None, 1, 1789689600000),
+        )
+        db = WeChatDB.__new__(WeChatDB)
+        db._run_msg_query = lambda _user, build: build([(conn, "Msg_abcd")])
+        try:
+            rows = db.get_messages_in_range("room@chatroom", 1789689500, 1789689700, text_only=True)
+        finally:
+            conn.close()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["sender_username"], "wxid_alice")
+        self.assertEqual(getattr(db, "_group_sender_id_cache", {}), {})
+
+        # 2. _group_sender_id_cache enforces upper bound (<=128) across many groups.
+        db2 = WeChatDB.__new__(WeChatDB)
+        for i in range(150):
+            db2._msg_rows_to_dicts([], f"g{i}@chatroom")
+        self.assertLessEqual(len(db2._group_sender_id_cache), 128)
+
+        # 3. get_new_messages & get_new_messages_batch skip heavy media BLOB cols (include_media_cols=False).
+        seen_flags = []
+        db3 = WeChatDB.__new__(WeChatDB)
+
+        def _fake_shard_rows(tables, sql_ext, params=(), order_ext="", per_shard_limit=None, strict=False, include_media_cols=True):
+            seen_flags.append(include_media_cols)
+            return []
+
+        db3._shard_rows = _fake_shard_rows
+        db3._run_msg_query = lambda _user, build: build([("c", "Msg_t")])
+        db3._run_multi_msg_query = lambda clean, build: build({u: [("c", "Msg_t")] for u in clean})
+        db3.get_new_messages("g1@chatroom", since_seq=0)
+        db3.get_new_messages_batch({"g1@chatroom": 0})
+        self.assertEqual(seen_flags, [False, False])
+
+        # 4. export_history closes earlier shard connections when opening a later shard fails.
+        closed = {"n": 0}
+
+        class _OkConn:
+            def execute(self, *_a):
+                class _Cur:
+                    def fetchall(self):
+                        return []
+                return _Cur()
+            def close(self):
+                closed["n"] += 1
+
+        db4 = WeChatDB.__new__(WeChatDB)
+        db4._user_index = lambda: ({}, {})
+        db4.get_self_info = lambda: {"nick_name": "我"}
+        db4._sender_id_index = lambda: {}
+        db4._message_dbs = lambda: ["message/message_0.db", "message/message_1.db"]
+        calls = {"n": 0}
+
+        def _open_second_fails(rel):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return _OkConn()
+            raise sqlite3.DatabaseError("shard 1 busy")
+
+        db4._open = _open_second_fails
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(sqlite3.DatabaseError):
+                db4.export_history(os.path.join(tmp, "out"))
+        self.assertEqual(closed["n"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
