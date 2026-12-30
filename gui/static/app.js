@@ -397,7 +397,7 @@ async function loadSettings(opts = {}) {
       $("summaryTemplate").value = state.settings.summary_template;
     }
   }
-  if ($("summaryCustomPrompt") && typeof state.settings.custom_prompt === "string") {
+  if ($("summaryCustomPrompt") && typeof state.settings.custom_prompt === "string" && (!state.initialized || opts.syncSelected)) {
     $("summaryCustomPrompt").value = state.settings.custom_prompt;
   }
   if ($("summaryRedactPii")) {
@@ -1332,11 +1332,22 @@ function renderHotWords(words) {
       switchExploreTab("search");
       if ($("msgSearchInput")) $("msgSearchInput").value = item.word;
       if ($("msgSearchSender")) $("msgSearchSender").value = "";
-      const day = $("statsDate")?.value || "";
-      if (day && $("summaryStart") && $("summaryEnd")) {
-        $("summaryStart").value = `${day}T00:00`;
-        $("summaryEnd").value = `${day}T23:59`;
-        setActivePreset("");
+      const scope = $("statsScope")?.value || "day";
+      if (scope !== "day" && $("summaryStart") && $("summaryEnd")) {
+        const days = Math.max(2, Number(scope) || 7);
+        const now = new Date();
+        const startDt = new Date(now.getTime() - days * 24 * 60 * 60 * 1000);
+        startDt.setHours(0, 0, 0, 0);
+        $("summaryStart").value = inputTime(startDt);
+        $("summaryEnd").value = inputTime(now);
+        setActivePreset(days === 7 ? "last7d" : "");
+      } else {
+        const day = $("statsDate")?.value || "";
+        if (day && $("summaryStart") && $("summaryEnd")) {
+          $("summaryStart").value = `${day}T00:00`;
+          $("summaryEnd").value = `${day}T23:59`;
+          setActivePreset("");
+        }
       }
       $("explorePanel")?.scrollIntoView({ behavior: "smooth", block: "start" });
       searchLocalMessages();
@@ -3015,6 +3026,7 @@ async function extractSharedResources() {
   const start = $("summaryStart").value;
   const end = $("summaryEnd").value;
   if (!start || !end) return toast("请先选择时间范围", "error");
+  if (new Date(end) <= new Date(start)) return toast("结束时间必须晚于开始时间", "error");
   const seq = ++state.resourceSeq;
   const btn = $("btnExtractResources");
   const original = btn ? btn.textContent : "";
@@ -3246,9 +3258,14 @@ async function importSettingsFile(file) {
   }
 }
 
-async function downloadApiFile(url, fallbackName = "download.bin") {
+async function downloadApiFile(url, fallbackName = "download.bin", timeoutMs = 180000) {
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller && timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
   try {
-    const resp = await fetch(url, { credentials: "same-origin" });
+    const resp = await fetch(url, {
+      credentials: "same-origin",
+      ...(controller ? { signal: controller.signal } : {}),
+    });
     if (!resp.ok) {
       let errMsg = `导出失败（HTTP ${resp.status}）`;
       try {
@@ -3257,6 +3274,7 @@ async function downloadApiFile(url, fallbackName = "download.bin") {
       } catch (_) {}
       if (resp.status === 403) {
         state.sessionExpired = true;
+        clearBackgroundTimers();
         errMsg = "本地会话已失效，请重新打开看板后再导出";
       }
       toast(errMsg, "error");
@@ -3276,8 +3294,14 @@ async function downloadApiFile(url, fallbackName = "download.bin") {
     toast(`已导出 ${fname}`, "success");
     return true;
   } catch (e) {
-    toast(e?.message || "导出请求失败，请检查本地服务状态", "error");
+    if (e && e.name === "AbortError") {
+      toast("导出超时，请缩小时间范围后重试", "error");
+    } else {
+      toast(e?.message || "导出请求失败，请检查本地服务状态", "error");
+    }
     return false;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -3433,6 +3457,7 @@ async function askGroupChat() {
   const start = $("summaryStart").value;
   const end = $("summaryEnd").value;
   if (!start || !end) return toast("请先选择时间范围", "error");
+  if (new Date(end) <= new Date(start)) return toast("结束时间必须晚于开始时间", "error");
 
   state.askInFlight = true;
   const btn = $("btnAskChat");
@@ -3555,6 +3580,7 @@ async function searchLocalMessages() {
   const start = $("summaryStart").value;
   const end = $("summaryEnd").value;
   if (!start || !end) return toast("请先选择时间范围", "error");
+  if (new Date(end) <= new Date(start)) return toast("结束时间必须晚于开始时间", "error");
   const seq = ++state.searchSeq;
   const btn = $("btnMsgSearch");
   const badge = $("msgSearchBadge");

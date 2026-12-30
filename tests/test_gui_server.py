@@ -3334,6 +3334,13 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         # 3. get_summary_bookmarks reads groups safely under _lock.
         self.assertIsInstance(self.manager.get_summary_bookmarks(), dict)
 
+        # 4. Wave 55 frontend contracts: download timeout/abort, period hot-word range alignment & prompt draft guard.
+        _, _, js_b = self._raw_request("GET", "/app.js")
+        js_t = js_b.decode("utf-8")
+        self.assertIn("导出超时，请缩小时间范围后重试", js_t)
+        self.assertIn('setActivePreset(days === 7 ? "last7d" : "")', js_t)
+        self.assertEqual(js_t.count('document.addEventListener("click"'), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
