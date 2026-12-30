@@ -2799,6 +2799,32 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertIn("先给结论", _ASK_SYSTEM_PROMPT_WITH_SCHEMA)
         self.assertIn("跨群关联聚合", _COMBINE_SYSTEM_PROMPT)
 
+    def test_v117_wave39_stats_mixed_case_url_unclosed_quote_and_storage_transient_stats(self):
+        import sqlite3
+        from unittest.mock import patch
+        from core.stats_engine import extract_hot_words, extract_interactions
+        from core.storage import StorageManager
+
+        # 1. Mixed-case Https:// URLs and unclosed truncated "[引用 ..." blocks are stripped from hot words & interactions.
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "张三", "部署方案 Https://example.com/PathToken/abc [引用 李四: 干扰词干扰词", sender_id="u1"),
+            ChatMessage(datetime(2026, 9, 17, 10, 1), "研发群", "李四", "部署方案 Http://example.com/PathToken/def [引用 张三: 干扰词干扰词", sender_id="u2"),
+        ]
+        words = [w["word"] for w in extract_hot_words(msgs, top_n=10)]
+        self.assertIn("部署方案", words)
+        self.assertFalse(any("PathToken" in w or "干扰" in w for w in words))
+        self.assertEqual(extract_interactions(msgs), [
+            {"from": "张三", "to": "李四", "count": 1, "replies": 1},
+            {"from": "李四", "to": "张三", "count": 1, "replies": 1},
+        ])
+
+        # 2. get_storage_stats keeps integrity_ok=True on transient non-corruption I/O error.
+        with tempfile.TemporaryDirectory() as tmp:
+            sm = StorageManager(Path(tmp) / "stats.db")
+            with patch.object(sm, "_read_snapshot", side_effect=sqlite3.OperationalError("disk I/O error")):
+                st = sm.get_storage_stats()
+            self.assertTrue(st["integrity_ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -150,9 +150,9 @@ def _parse_appmsg_xml(raw_xml: str) -> Tuple[str, str]:
         ref_sender = " ".join(_xml_tag_text(ref_block, "displayname").split())
         ref_content = _xml_tag_text(ref_block, "content")
         if ref_content:
-            ref_prefix = _GROUP_SENDER_PREFIX_RE.match(ref_content)
-            if ref_prefix:
-                ref_content = ref_content[ref_prefix.end():].strip()
+            _ref_u, ref_stripped = WeChatDB._split_group_sender_prefix(ref_content)
+            if _ref_u:
+                ref_content = ref_stripped.strip()
         if ref_content.startswith("<") or "<appmsg" in ref_content[:512].lower():
             nested_title = _xml_tag_text(ref_content, "title")
             ref_content = nested_title or "[引用消息]"
@@ -940,7 +940,7 @@ def _account_last_activity(account_dir: str) -> float:
         walker = os.walk(storage)
         for root, _dirs, files in walker:
             for name in files:
-                if not name.casefold().endswith(".db"):
+                if not name.casefold().endswith((".db", ".db-wal")):
                     continue
                 try:
                     recent = max(recent, os.path.getmtime(os.path.join(root, name)))
@@ -1022,30 +1022,29 @@ class WeChatDB:
             if os.path.basename(path).casefold() != "contact.db":
                 continue
             conn = self._open(rel)
-            table = self._table_name(conn, "contact")
-            columns = self._table_columns(conn, table) if table else set()
-            username_col = self._pick_column(columns, "username", "user_name")
-            if not table or not username_col:
-                conn.close()
-                continue
-            nick_col = self._pick_column(columns, "nick_name", "nickname")
-            remark_col = self._pick_column(columns, "remark")
-            alias_col = self._pick_column(columns, "alias")
-            nick_expr = (
-                f"{self._quote_identifier(nick_col)} AS nick_name"
-                if nick_col else "'' AS nick_name"
-            )
-            remark_expr = (
-                f"{self._quote_identifier(remark_col)} AS remark"
-                if remark_col else "'' AS remark"
-            )
-            username_q = self._quote_identifier(username_col)
-            where = f"{username_q}=?"
-            params = [self.wxid]
-            if alias_col:
-                where += f" OR {self._quote_identifier(alias_col)}=?"
-                params.append(self.wxid)
             try:
+                table = self._table_name(conn, "contact")
+                columns = self._table_columns(conn, table) if table else set()
+                username_col = self._pick_column(columns, "username", "user_name")
+                if not table or not username_col:
+                    continue
+                nick_col = self._pick_column(columns, "nick_name", "nickname")
+                remark_col = self._pick_column(columns, "remark")
+                alias_col = self._pick_column(columns, "alias")
+                nick_expr = (
+                    f"{self._quote_identifier(nick_col)} AS nick_name"
+                    if nick_col else "'' AS nick_name"
+                )
+                remark_expr = (
+                    f"{self._quote_identifier(remark_col)} AS remark"
+                    if remark_col else "'' AS remark"
+                )
+                username_q = self._quote_identifier(username_col)
+                where = f"{username_q}=?"
+                params = [self.wxid]
+                if alias_col:
+                    where += f" OR {self._quote_identifier(alias_col)}=?"
+                    params.append(self.wxid)
                 row = conn.execute(
                     f"SELECT {username_q} AS username, {nick_expr}, {remark_expr} "
                     f"FROM {self._quote_identifier(table)} WHERE {where} LIMIT 1",

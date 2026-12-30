@@ -761,9 +761,12 @@ class EphemeralWeChatDB(WeChatDB):
         rows.sort(key=lambda r: r["sort_seq"], reverse=True)
         max_seq = int(rows[0]["sort_seq"] or 0)
         if shard_gens and max_seq > 0:
+            # Seed watermark at max(0, max_seq - 1) so read_new_many()'s overlap query
+            # (watermark - 1) immediately skips untouched historical shards on the very first poll.
+            seed_seq = max(0, max_seq - 1)
             with self._polled_gen_lock:
                 for rel, g_key in shard_gens.items():
-                    self._polled_shard_gen[(rel, user)] = (g_key, max_seq)
+                    self._polled_shard_gen[(rel, user)] = (g_key, seed_seq)
         return self._msg_rows_to_dicts(rows[:limit], user)
 
     def get_new_messages_batch(self, cursors: Dict[str, int]) -> Dict[str, List[dict]]:
@@ -1285,8 +1288,9 @@ class WeChat4Reader:
             nickname = self._clean_name(item.get("nick_name"))
             members[username] = display_name or nickname or username
         with self._lock:
-            self._member_cache[group_id] = members
-            self._member_cache_time[group_id] = time.monotonic()
+            if self.db is db:
+                self._member_cache[group_id] = members
+                self._member_cache_time[group_id] = time.monotonic()
             return dict(members)
 
     def _members_for_rows(self, group_id: str, rows: List[dict]) -> Dict[str, str]:
@@ -1314,10 +1318,11 @@ class WeChat4Reader:
             db = self._require_db()
             fallback = db.get_nicknames(unknown)
             with self._lock:
-                cached = self._member_cache.setdefault(group_id, dict(members))
+                cached = self._member_cache.setdefault(group_id, dict(members)) if self.db is db else None
                 for username in unknown:
                     resolved = self._clean_name(fallback.get(username)) or username
-                    cached[username] = resolved
+                    if cached is not None:
+                        cached[username] = resolved
                     members[username] = resolved
         return members
 
@@ -1387,7 +1392,7 @@ class WeChat4Reader:
                     resolved = self._clean_name(db.get_nickname(sender_id)) or sender_id
                     members[sender_id] = resolved
                     with self._lock:
-                        cached = self._member_cache.get(group_id)
+                        cached = self._member_cache.get(group_id) if self.db is db else None
                         if cached is not None:
                             cached[sender_id] = resolved
                     sender = resolved
