@@ -2989,6 +2989,81 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertIn("lastResourcesData", js_t6)
         self.assertIn("_downloadBlobFile(blob, fname)", js_t6)
 
+    def test_v115_wave31_chunked_keepalive_rollback_handoff_and_frontend_contracts(self):
+        import http.client
+        import tempfile
+        import gui_app
+        from core.secure_settings import SettingsStore
+
+        # 1. HTTP/1.1 Transfer-Encoding: chunked POST decodes cleanly, and 403 reject sets Connection: close.
+        host, port = self.server.server_address
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        try:
+            body_bytes = json.dumps({"groups": []}).encode("utf-8")
+            chunked_payload = f"{len(body_bytes):x}\r\n".encode("ascii") + body_bytes + b"\r\n0\r\n\r\n"
+            conn.putrequest("POST", "/api/groups/select")
+            conn.putheader("Host", f"127.0.0.1:{port}")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Transfer-Encoding", "chunked")
+            conn.putheader("X-Session-Token", self.token)
+            conn.endheaders(chunked_payload)
+            r_chunk = conn.getresponse()
+            r_chunk_body = json.loads(r_chunk.read().decode("utf-8"))
+            self.assertEqual(r_chunk.status, 200)
+            self.assertTrue(r_chunk_body["success"])
+        finally:
+            conn.close()
+
+        st_rej, hdrs_rej, _ = self._raw_request("POST", "/api/groups/select", body={"groups": []})
+        self.assertEqual(st_rej, 403)
+        self.assertEqual(str(hdrs_rej.get("Connection") or "").lower(), "close")
+
+        # 2. SettingsStore.set_webhook & set_mcp roll back cleanly when _save_secrets fails.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SettingsStore(Path(tmp) / "settings.json", Path(tmp) / "secrets.bin")
+            orig_kind = store.get("webhook_kind", "wecom")
+            with patch.object(store, "_save_secrets", side_effect=RuntimeError("dpapi fail")):
+                with self.assertRaises(RuntimeError):
+                    store.set_webhook(kind="feishu", url="https://open.feishu.cn/open-apis/bot/v2/hook/abc")
+                with self.assertRaises(RuntimeError):
+                    store.set_mcp(enabled=True)
+            self.assertEqual(store.get("webhook_kind", "wecom"), orig_kind)
+            self.assertEqual(store.webhook_config()["url"], "")
+            self.assertFalse(store.mcp_config()["enabled"])
+
+        # 3. UAC relaunch --wait-pid argument parser.
+        self.assertEqual(gui_app._parse_wait_pid(["--wait-pid", "12345"]), 12345)
+        self.assertEqual(gui_app._parse_wait_pid(["--wait-pid=6789"]), 6789)
+        self.assertEqual(gui_app._parse_wait_pid(["--wait-pid", "bad"]), 0)
+
+        # 4. select_groups while monitoring preserves live watermarks of existing groups.
+        self.manager.is_monitoring = True
+        self.manager.reader.connected = True
+        self.manager.groups = {
+            "g1@chatroom": {"id": "g1@chatroom", "name": "研发群"},
+            "g2@chatroom": {"id": "g2@chatroom", "name": "测试群"},
+        }
+        self.manager.monitor_watermarks = {"g1@chatroom": 500}
+        self.manager.reader.latest_sequence = lambda gid: 999 if gid == "g2@chatroom" else 1
+        try:
+            self.manager.select_groups([{"id": "g1@chatroom"}, {"id": "g2@chatroom"}])
+            self.assertEqual(self.manager.monitor_watermarks["g1@chatroom"], 500)
+            self.assertEqual(self.manager.monitor_watermarks["g2@chatroom"], 999)
+        finally:
+            self.manager.is_monitoring = False
+
+        # 5. Frontend a11y, sticky modal header & template reload guard contracts.
+        _, _, html_b = self._raw_request("GET", "/")
+        html_t = html_b.decode("utf-8")
+        self.assertIn('for="accountSelect"', html_t)
+        self.assertIn('id="tabPanePaste" class="tab-pane hidden" role="tabpanel" aria-labelledby="tabBtnPaste"', html_t)
+        _, _, css_b = self._raw_request("GET", "/style.css")
+        self.assertIn("position:sticky;top:0;z-index:5;", css_b.decode("utf-8"))
+        _, _, js_b = self._raw_request("GET", "/app.js")
+        js_t = js_b.decode("utf-8")
+        self.assertIn("templatesLoaded", js_t)
+        self.assertEqual(js_t.count('document.addEventListener("click"'), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

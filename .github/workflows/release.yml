@@ -137,6 +137,68 @@ jobs:
             if (-not $proc.HasExited) { $proc.Kill() }
           }
 
+      - name: Smoke test portable ZIP
+        shell: pwsh
+        env:
+          ZIP_PATH: ${{ steps.build.outputs.ZIP_PATH }}
+          VERSION: ${{ steps.build.outputs.VERSION }}
+        run: |
+          $zipExtract = Join-Path $env:RUNNER_TEMP "wechat-ai-summary-zip-extract"
+          $zipHome = Join-Path $env:RUNNER_TEMP "wechat-ai-summary-zip-smoke"
+          foreach ($d in @($zipExtract, $zipHome)) {
+            if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force }
+            New-Item -ItemType Directory -Path $d -Force | Out-Null
+          }
+          Expand-Archive -LiteralPath (Resolve-Path $env:ZIP_PATH) -DestinationPath $zipExtract -Force
+          foreach ($doc in @("README.md", "Changelog.txt", "LICENSE", "THIRD_PARTY_NOTICES.md", "LICENSE.wechatauto-replica", "WeChatAISummary.exe")) {
+            if (-not (Test-Path -LiteralPath (Join-Path $zipExtract $doc))) {
+              throw "Portable ZIP missing required file: $doc"
+            }
+          }
+          $env:WECHAT_AI_SUMMARY_HOME = $zipHome
+          $env:WECHAT_AI_SUMMARY_NO_BROWSER = "1"
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          $proc = Start-Process -FilePath (Join-Path $zipExtract "WeChatAISummary.exe") -WorkingDirectory $zipExtract -PassThru
+          try {
+            $instPath = Join-Path $zipHome "logs\instance.json"
+            $record = $null
+            for ($i = 0; $i -lt 60; $i++) {
+              if (Test-Path -LiteralPath $instPath) {
+                try {
+                  $record = Get-Content -LiteralPath $instPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                  if ($record.port -and $record.token) { break }
+                } catch {}
+              }
+              if ($proc.HasExited) { throw "Portable ZIP EXE exited prematurely with code $($proc.ExitCode)" }
+              Start-Sleep -Milliseconds 500
+            }
+            if (-not $record -or -not $record.port) { throw "Timed out waiting for portable ZIP EXE to write instance.json" }
+            $base = "http://127.0.0.1:$($record.port)"
+            $hb = Invoke-RestMethod -Uri "$base/api/heartbeat" -TimeoutSec 5
+            $sw.Stop()
+            if ($hb.version -ne $env:VERSION) { throw "Portable ZIP heartbeat version mismatch: $($hb.version) != $env:VERSION" }
+            $html = Invoke-WebRequest -Uri "$base/" -UseBasicParsing -TimeoutSec 5
+            if ($html.StatusCode -ne 200 -or $html.Content -notmatch "微信群聊 AI 总结助手") {
+              throw "Portable ZIP EXE failed to serve bundled index.html"
+            }
+            foreach ($asset in @("/style.css", "/app.js")) {
+              $resp = Invoke-WebRequest -Uri "$base$asset" -UseBasicParsing -TimeoutSec 5
+              if ($resp.StatusCode -ne 200 -or $resp.RawContentLength -lt 500) {
+                throw "Portable ZIP asset check failed for $asset"
+              }
+            }
+            $diag = Invoke-RestMethod -Uri "$base/api/diagnostics" -Headers @{ "X-Session-Token" = $record.token } -TimeoutSec 5
+            if (-not $diag.storage.integrity_ok) { throw "Portable ZIP diagnostics reported unhealthy SQLite storage" }
+            Invoke-RestMethod -Uri "$base/api/shutdown" -Method Post -Body "{}" -ContentType "application/json" -Headers @{ "X-Session-Token" = $record.token } -TimeoutSec 5 | Out-Null
+            if (-not $proc.WaitForExit(15000)) {
+              $proc.Kill()
+              throw "Portable ZIP EXE did not shut down cleanly within 15s"
+            }
+            Write-Host "Portable ZIP smoke test PASSED (port=$($record.port), version=$($hb.version), cold_start_ms=$($sw.ElapsedMilliseconds))"
+          } finally {
+            if (-not $proc.HasExited) { $proc.Kill() }
+          }
+
       - name: Build signed update-manifest.json (when signing key secret is configured)
         id: manifest
         shell: pwsh

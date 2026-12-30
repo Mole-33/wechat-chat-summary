@@ -22,7 +22,13 @@ from core.summarizer import (
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 _MCP_SCRUB_PATTERNS = (
-    (re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b"), "[已脱敏密钥]"),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9_\-])(?:sk[-_][A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{16,}|"
+            r"github_pat_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{20,})(?![A-Za-z0-9_\-])"
+        ),
+        "[已脱敏密钥]",
+    ),
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-~+/=]{8,}"), r"\1[已脱敏令牌]"),
     (re.compile(r"(?i)(/hook/)[A-Za-z0-9._\-]{8,}"), r"\1[已脱敏令牌]"),
     (re.compile(r"(?i)([?&](?:token|key|sign|access_token|secret)=)[^&\s\"']+"), r"\1[已脱敏]"),
@@ -30,6 +36,24 @@ _MCP_SCRUB_PATTERNS = (
     (re.compile(r"(?i)[A-Za-z]:\\Users\\[^\\/\s\"']+"), "%USERPROFILE%"),
     (re.compile(r"(?i)(?:/Users|/home)/[^/\s\"']+"), "~"),
 )
+
+
+def _parse_bool_arg(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    low = str(value).strip().lower()
+    if low in {"1", "true", "yes", "on"}:
+        return True
+    if low in {"0", "false", "no", "off", ""}:
+        return False
+    return default
+
+
+_SHORT_DATE_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:([T\s])(\d{1,2})(:\d{2}(?::\d{2})?.*))?$")
 
 
 def _scrub_mcp_error(exc: Any) -> str:
@@ -231,14 +255,22 @@ def _parse_iso_or_default(
     raw = str(value or "").strip()
     if not raw:
         return fallback
+    norm = raw.replace("/", "-")
+    m = _SHORT_DATE_RE.match(norm)
+    if m:
+        yr, mo, dy, sep, hr, rest = m.groups()
+        if sep and hr is not None:
+            norm = f"{yr}-{int(mo):02d}-{int(dy):02d}{sep}{int(hr):02d}{rest or ''}"
+        else:
+            norm = f"{yr}-{int(mo):02d}-{int(dy):02d}"
     try:
-        parsed = datetime.fromisoformat(raw.replace("/", "-"))
+        parsed = datetime.fromisoformat(norm)
     except ValueError:
         raise ValueError(f"参数 {field_name} 格式无效，请使用 ISO 格式（如 2026-09-17T09:00:00）") from None
     if parsed.tzinfo is not None:
         parsed = parsed.astimezone().replace(tzinfo=None)
     # When agents pass date-only end="2026-09-17", expand to 23:59:59 so the whole end day is included.
-    if is_end and len(raw) <= 10 and ":" not in raw:
+    if is_end and len(norm) <= 10 and ":" not in norm:
         parsed = parsed.replace(hour=23, minute=59, second=59)
     return parsed
 
@@ -388,7 +420,7 @@ def _dispatch_tool(
 ) -> Any:
     now = datetime.now()
     if tool_name == "list_chats":
-        selected_only = bool(args.get("selected_only", False))
+        selected_only = _parse_bool_arg(args.get("selected_only"), False)
         query = str(args.get("query") or "").strip().casefold()
         with manager._lock:
             all_chats = list(manager.groups.values())
@@ -437,7 +469,7 @@ def _dispatch_tool(
                 "redacted_pii": redact_pii,
                 "messages": [
                     {
-                        "time": m.time_str,
+                        "time": getattr(m, "datetime_str", m.time_str),
                         "sender": m.sender_nickname,
                         "type": m.msg_type,
                         "content": redact_sensitive_text(m.content) if redact_pii else m.content,
@@ -553,6 +585,7 @@ def _dispatch_tool(
                     custom_templates=custom_tpls,
                     chunk_cache=getattr(manager, "_chunk_checkpoint_cache", None),
                     chunk_cache_lock=getattr(manager, "_chunk_checkpoint_lock", None),
+                    cancel_event=getattr(manager, "_exit_event", None),
                 )
                 if dedup_key and not result.get("partial_failures"):
                     fresh_entry = {
@@ -564,7 +597,7 @@ def _dispatch_tool(
                         dedup_cache[dedup_key] = fresh_entry
                         while len(dedup_cache) > 64:
                             dedup_cache.pop(next(iter(dedup_cache)), None)
-            if bool(args.get("anonymize", False)):
+            if _parse_bool_arg(args.get("anonymize"), False):
                 result = anonymize_summary(result)
             return summary_to_markdown(result)
         finally:
