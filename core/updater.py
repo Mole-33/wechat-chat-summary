@@ -292,7 +292,7 @@ class UpdateManager:
         if not _is_allowed_update_url(url) or not _is_valid_sha256(expected):
             raise ValueError("更新资源信息无效或不在受信任域名内")
         if not name.lower().endswith(".zip") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.zip", name, re.I):
-            raise ValueError("更新包文件名不合法，必须是安全命名的 .zip 压缩文件")
+            raise ValueError("更新包必须是 .zip 压缩文件且文件名合法")
 
         target_dir = DATA_DIR / "updates"
         target_dir.mkdir(parents=True, exist_ok=True)

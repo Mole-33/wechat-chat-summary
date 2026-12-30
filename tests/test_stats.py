@@ -2936,13 +2936,19 @@ class TestStatsAndPrivacy(unittest.TestCase):
             s1 = GroupDailySummary(
                 group_name="研发群", date_str="2026-09-16", total_messages=2, total_members_spoke=1,
                 total_words=10, peak_hour=9, peak_hour_count=2,
-                member_stats=[MemberDailyStat("张三", 2, 10, 1.0, "", "", 1, member_key="u1")],
+                member_stats=[MemberDailyStat(
+                    nickname="张三", member_key="u1", message_count=2, total_words=10,
+                    ratio=1.0, first_msg_time="", last_msg_time="", rank=1,
+                )],
                 hourly_distribution={h: (2 if h == 9 else 0) for h in range(24)},
             )
             s2 = GroupDailySummary(
                 group_name="研发群", date_str="2026-09-17", total_messages=3, total_members_spoke=1,
                 total_words=20, peak_hour=10, peak_hour_count=3,
-                member_stats=[MemberDailyStat("张三", 3, 20, 1.0, "09:15:00", "18:30:00", 1, member_key="u1")],
+                member_stats=[MemberDailyStat(
+                    nickname="张三", member_key="u1", message_count=3, total_words=20,
+                    ratio=1.0, first_msg_time="09:15:00", last_msg_time="18:30:00", rank=1,
+                )],
                 hourly_distribution={h: (3 if h == 10 else 0) for h in range(24)},
             )
             sm.replace_daily_summary("g1@chatroom", s1)
