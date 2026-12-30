@@ -1960,6 +1960,7 @@ class RangeQueryTests(unittest.TestCase):
             self.assertEqual(db_stub._merge_wal(dst, wal, key, 1), -1)
 
     def test_v117_wave39_wal_activity_refermsg_prefix_get_self_info_close_and_cache_guard(self):
+        from pathlib import Path
         from listeners.wechat4_reader import WeChat4Reader
         from vendor.wechat4_db import _account_last_activity, _parse_appmsg_xml
 
