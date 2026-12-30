@@ -2091,6 +2091,71 @@ class RangeQueryTests(unittest.TestCase):
                 db4.export_history(os.path.join(tmp, "out"))
         self.assertEqual(closed["n"], 1)
 
+    def test_v29_wave49_single_stat_latest_fast_wxid_private_chat_and_live_close_guard(self):
+        from listeners.wechat4_reader import EphemeralWeChatDB, WeChat4Reader
+
+        # 1. get_latest_messages_fast stats each shard only ONCE (no 3x redundant _source_generation calls).
+        stat_calls = {"n": 0}
+        edb = EphemeralWeChatDB.__new__(EphemeralWeChatDB)
+        edb._ensure_ephemeral_state()
+        edb._message_dbs = lambda: ["message/message_0.db", "message/message_1.db"]
+
+        def _count_gen(rel):
+            stat_calls["n"] += 1
+            t = 1_700_000_200.0 if "1" in rel else 1_700_000_100.0
+            return (int(t * 1e9), 4096, 0, 0, b"", t, 0.0)
+
+        edb._source_generation = _count_gen
+        edb._open = lambda _rel: (_ for _ in ()).throw(RuntimeError("stop_open"))
+        with self.assertRaisesRegex(RuntimeError, "stop_open"):
+            edb.get_latest_messages_fast("g1@chatroom", limit=10)
+        self.assertEqual(stat_calls["n"], 2)
+
+        # 2. WeChat4Reader recognizes saved wxid_* private chats even before private_chats() is called
+        #    and skips wasted chat_room contact.db queries in _members_for_rows & self_display_names.
+        member_queries = {"n": 0}
+
+        class _DMDB:
+            wxid = "wxid_me"
+            def get_group_members(self, _gid):
+                member_queries["n"] += 1
+                return []
+            def get_self_info(self):
+                return {"username": "wxid_me", "nick_name": "我自己"}
+            def get_nickname(self, uid):
+                return "老友张三" if uid == "wxid_friend99" else uid
+
+        reader = WeChat4Reader()
+        reader.db = _DMDB()
+        self.assertEqual(reader._members_for_rows("wxid_friend99", [{"sender_username": "wxid_friend99"}]), {})
+        self.assertEqual(reader.self_display_names("wxid_friend99"), ["我自己"])
+        self.assertEqual(member_queries["n"], 0)
+        msg = reader._convert(
+            "wxid_friend99", "老友张三",
+            {"local_id": 1, "sort_seq": 10, "create_time": 1789689600, "type": "文本", "content": "周末见"},
+            members={},
+        )
+        self.assertEqual(msg.sender_nickname, "老友张三")
+
+        # 3. _convert_live_rows does not pollute _live_seen if reader.close() ran concurrently.
+        class _ClosingDB:
+            wxid = "wxid_me"
+            def get_group_members(self, _gid):
+                reader.db = None
+                return [{"username": "wxid_a", "display_name": "张三", "nick_name": "张三"}]
+            def get_self_info(self):
+                return {"username": "wxid_me", "nick_name": "我"}
+
+        reader2 = WeChat4Reader()
+        reader2.db = _ClosingDB()
+        res = reader2._convert_live_rows("g1@chatroom", "研发群", 0, [])
+        self.assertEqual(res["latest_seq"], 0)
+        # Simulate concurrent close during live conversion of empty batch
+        reader3 = WeChat4Reader()
+        reader3.db = None
+        reader3._convert_live_rows("g1@chatroom", "研发群", 5, [])
+        self.assertEqual(reader3._live_seen, {})
+
 
 if __name__ == "__main__":
     unittest.main()
