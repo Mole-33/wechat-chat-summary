@@ -399,6 +399,37 @@ class TestMCPServer(unittest.TestCase):
             self.assertFalse(r_auto["result"].get("isError"))
         self.assertEqual(seen_tpls, ["work", "tech"])
 
+    def test_v29_wave48_mcp_missing_method_single_digit_daily_date_and_single_provider_fallback(self):
+        # 1. Missing/empty method returns JSON-RPC -32600 Invalid Request (not -32601).
+        r_bad = handle_mcp_request(SimpleNamespace(), {"jsonrpc": "2.0", "id": 701, "method": ""})
+        self.assertEqual(r_bad["error"]["code"], -32600)
+
+        # 2. get_daily_stats normalizes single-digit date ("2026-9-5" / "2026/9/5") to "2026-09-05".
+        seen_days = []
+        mgr = SimpleNamespace(
+            refresh_stats=lambda gid, day: (seen_days.append((gid, day)) or {"group_id": gid, "date": day}),
+            settings=SimpleNamespace(
+                get=lambda k, d=None: "" if k == "active_provider_id" else d,
+                list_providers=lambda: [{"id": "sole-provider", "name": "DeepSeek"}],
+            ),
+            ask_messages=lambda gids, s, e, pid, q, redact_pii=True: {"provider_id": pid, "question": q},
+        )
+        r_day = handle_mcp_request(mgr, {
+            "jsonrpc": "2.0", "id": 702, "method": "tools/call",
+            "params": {"name": "get_daily_stats", "arguments": {"group_id": "g1@chatroom", "date": "2026-9-5"}},
+        })
+        self.assertFalse(r_day["result"].get("isError"))
+        self.assertEqual(seen_days, [("g1@chatroom", "2026-09-05")])
+
+        # 3. ask_group falls back to the single configured provider when active_provider_id is empty.
+        r_ask = handle_mcp_request(mgr, {
+            "jsonrpc": "2.0", "id": 703, "method": "tools/call",
+            "params": {"name": "ask_group", "arguments": {"question": "今天结论", "group_ids": ["g1@chatroom"]}},
+        })
+        self.assertFalse(r_ask["result"].get("isError"))
+        parsed = json.loads(r_ask["result"]["content"][0]["text"])
+        self.assertEqual(parsed["provider_id"], "sole-provider")
+
 
 if __name__ == "__main__":
     unittest.main()

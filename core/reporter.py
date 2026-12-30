@@ -383,19 +383,30 @@ class ReportGenerator:
             wb.close()
 
     def _save_workbook(self, wb, output_path: Path, *, auto_named: bool) -> Path:
+        tmp_path = output_path.with_name(
+            f"{output_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
         try:
-            wb.save(output_path)
-            return output_path
-        except PermissionError:
-            if not auto_named:
-                raise
-            # Excel on Windows locks open workbooks; fall back to a timestamped copy.
-            now = datetime.now()
-            fallback = output_path.with_stem(f"{output_path.stem}_{now:%H%M%S}")
-            if fallback.exists():
-                fallback = output_path.with_stem(f"{output_path.stem}_{now:%H%M%S_%f}")
-            wb.save(fallback)
-            return fallback
+            wb.save(tmp_path)
+            try:
+                os.replace(tmp_path, output_path)
+                return output_path
+            except PermissionError:
+                if not auto_named:
+                    raise
+                # Excel on Windows locks open workbooks; fall back to a timestamped copy.
+                now = datetime.now()
+                fallback = output_path.with_stem(f"{output_path.stem}_{now:%H%M%S}")
+                if fallback.exists():
+                    fallback = output_path.with_stem(f"{output_path.stem}_{now:%H%M%S_%f}")
+                os.replace(tmp_path, fallback)
+                return fallback
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     def _export_excel_streaming(
         self,

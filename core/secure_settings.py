@@ -526,7 +526,10 @@ class SettingsStore:
                 if self._secrets.pop("webhook_secret", None) is not None:
                     secret_changed = True
             elif secret is not None and str(secret).strip():
-                self._secrets["webhook_secret"] = str(secret).strip()
+                clean_wh_secret = str(secret).strip()
+                if any(ch in clean_wh_secret for ch in ("\r", "\n", "\x00")):
+                    raise ValueError("Webhook 签名密钥不能包含换行符或控制字符")
+                self._secrets["webhook_secret"] = clean_wh_secret
                 secret_changed = True
 
             if secret_changed:
@@ -649,8 +652,11 @@ class SettingsStore:
                 raise ValueError("自定义兼容接口必须填写以 http:// 或 https:// 开头的 API 地址")
             if submitted_base_url and not _valid_api_url(submitted_base_url):
                 raise ValueError("API 地址必须以 http:// 或 https:// 开头，不能填写 API Key")
-            if submitted_api_key is not None and any(ch in str(submitted_api_key) for ch in ("\r", "\n")):
+            if submitted_api_key is not None and any(ch in str(submitted_api_key) for ch in ("\r", "\n", "\x00")):
                 raise ValueError("API Key 不能包含换行符，请检查粘贴内容")
+            submitted_model = str(payload.get("model") or "").strip()
+            if any(ch in submitted_model for ch in ("\r", "\n", "\x00")):
+                raise ValueError("模型名称不能包含换行符或控制字符")
             submitted_base_url = _normalize_provider_base_url(kind, submitted_base_url)
 
             providers = list(self._settings.get("providers", []))
@@ -663,9 +669,9 @@ class SettingsStore:
             profile: Dict[str, Any] = {
                 "id": profile_id,
                 "kind": kind,
-                "name": str(payload.get("name") or default["name"]).strip(),
+                "name": str(payload.get("name") or default["name"]).replace("\x00", "").strip(),
                 "base_url": str(submitted_base_url or default["base_url"]).strip().rstrip("/"),
-                "model": str(payload.get("model") or "").strip(),
+                "model": submitted_model,
                 "timeout_seconds": max(10, min(parsed_timeout, 600)),
             }
             for opt_key in _OPTIONAL_PROVIDER_KEYS:
@@ -720,15 +726,27 @@ class SettingsStore:
 
     def delete_provider(self, profile_id: str) -> None:
         with self._lock:
+            prev_providers = list(self._settings.get("providers", []))
+            prev_active = self._settings.get("active_provider_id", "")
+            prev_api_keys = dict(self._secrets.get("api_keys") or {})
             self._settings["providers"] = [
-                item for item in self._settings.get("providers", []) if item.get("id") != profile_id
+                item for item in prev_providers if item.get("id") != profile_id
             ]
-            had_secret = self._secrets.get("api_keys", {}).pop(profile_id, None) is not None
-            if self._settings.get("active_provider_id") == profile_id:
+            if prev_active == profile_id:
                 self._settings["active_provider_id"] = ""
-            self._save_settings()
+            try:
+                self._save_settings()
+            except Exception:
+                self._settings["providers"] = prev_providers
+                self._settings["active_provider_id"] = prev_active
+                raise
+            had_secret = self._secrets.get("api_keys", {}).pop(profile_id, None) is not None
             if had_secret:
-                self._save_secrets(force=False)
+                try:
+                    self._save_secrets(force=False)
+                except Exception:
+                    self._secrets["api_keys"] = prev_api_keys
+                    raise
 
     def set_proxy(
         self,
@@ -740,6 +758,13 @@ class SettingsStore:
     ) -> None:
         with self._lock:
             clean_url, embedded_user, embedded_pass = _extract_proxy_parts(url)
+            resolved_user = str(username or "").strip() or embedded_user
+            if any(ch in resolved_user for ch in ("\r", "\n", "\x00")):
+                raise ValueError("代理用户名不能包含换行符或控制字符")
+            if password is not None and any(ch in str(password) for ch in ("\r", "\n", "\x00")):
+                raise ValueError("代理密码不能包含换行符或控制字符")
+            if embedded_pass and any(ch in embedded_pass for ch in ("\r", "\n", "\x00")):
+                raise ValueError("代理密码不能包含换行符或控制字符")
             prev_secrets = dict(self._secrets)
             secret_changed = False
             if clear_password or password == "":
@@ -759,5 +784,5 @@ class SettingsStore:
                     self._secrets = prev_secrets
                     raise
             self._settings["proxy_url"] = clean_url
-            self._settings["proxy_username"] = str(username or "").strip() or embedded_user
+            self._settings["proxy_username"] = resolved_user
             self._save_settings()

@@ -2923,6 +2923,68 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertEqual(len(parsed), 1)
         self.assertIn("Https://example.com/report", parsed[0].content)
 
+    def test_v29_wave48_storage_nullif_first_time_reporter_atomic_save_and_settings_control_chars(self):
+        from unittest.mock import patch
+        from core.models import GroupDailySummary, MemberDailyStat
+        from core.reporter import ReportGenerator
+        from core.secure_settings import SettingsStore
+        from core.storage import StorageManager
+
+        # 1. get_period_summary ignores empty first_time/last_time strings via NULLIF.
+        with tempfile.TemporaryDirectory() as tmp:
+            sm = StorageManager(Path(tmp) / "stats.db")
+            s1 = GroupDailySummary(
+                group_name="研发群", date_str="2026-09-16", total_messages=2, total_members_spoke=1,
+                total_words=10, peak_hour=9, peak_hour_count=2,
+                member_stats=[MemberDailyStat("张三", 2, 10, 1.0, "", "", 1, member_key="u1")],
+                hourly_distribution={h: (2 if h == 9 else 0) for h in range(24)},
+            )
+            s2 = GroupDailySummary(
+                group_name="研发群", date_str="2026-09-17", total_messages=3, total_members_spoke=1,
+                total_words=20, peak_hour=10, peak_hour_count=3,
+                member_stats=[MemberDailyStat("张三", 3, 20, 1.0, "09:15:00", "18:30:00", 1, member_key="u1")],
+                hourly_distribution={h: (3 if h == 10 else 0) for h in range(24)},
+            )
+            sm.replace_daily_summary("g1@chatroom", s1)
+            sm.replace_daily_summary("g1@chatroom", s2)
+            period, days_cov = sm.get_period_summary("g1@chatroom", days=7)
+            self.assertEqual(days_cov, 2)
+            self.assertEqual(period.member_stats[0].first_msg_time, "09:15:00")
+            self.assertEqual(period.member_stats[0].last_msg_time, "18:30:00")
+
+        # 2. ReportGenerator._save_workbook writes atomically via .tmp and never corrupts existing workbook on failure.
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = Path(tmp) / "keep.xlsx"
+            existing.write_bytes(b"KEEP_EXISTING")
+
+            class _BoomWB:
+                def save(self, dst):
+                    Path(dst).write_bytes(b"PARTIAL")
+                    raise OSError("disk full")
+
+            rg = ReportGenerator(output_dir=Path(tmp))
+            with self.assertRaises(OSError):
+                rg._save_workbook(_BoomWB(), existing, auto_named=False)
+            self.assertEqual(existing.read_bytes(), b"KEEP_EXISTING")
+            self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
+
+        # 3. SettingsStore rejects CR/LF control characters in model, proxy credentials & webhook secret.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SettingsStore(Path(tmp) / "settings.json", Path(tmp) / "secrets.bin")
+            with self.assertRaises(ValueError):
+                store.upsert_provider({"kind": "deepseek", "model": "deepseek-chat\r\nX-Inject: 1"})
+            with self.assertRaises(ValueError):
+                store.set_proxy("http://127.0.0.1:7890", username="user\r\n", password="pw")
+            with self.assertRaises(ValueError):
+                store.set_proxy("http://127.0.0.1:7890", username="user", password="pw\n")
+            with self.assertRaises(ValueError):
+                store.set_webhook(kind="dingtalk", url="https://oapi.dingtalk.com/robot/send?access_token=abc", secret="SEC\r\n")
+            with patch.object(store, "_save_settings", side_effect=OSError("readonly")):
+                store._settings["providers"] = [{"id": "p1", "kind": "deepseek", "name": "DS"}]
+                with self.assertRaises(OSError):
+                    store.delete_provider("p1")
+                self.assertEqual(len(store._settings["providers"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
