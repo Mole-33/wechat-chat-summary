@@ -3158,6 +3158,22 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertIn("#summaryPanel.glass-card,#statsPanel.glass-card{backdrop-filter:none}", css_t2)
         self.assertNotIn("background-attachment:fixed", css_t2)
 
+    def test_v117_wave41_diagnostics_zstd_watch_prune_poster_mood_and_model_autopick(self):
+        auth = {"X-Session-Token": self.token}
+        st_d, _, body_d = self._raw_request("GET", "/api/diagnostics", headers=auth)
+        self.assertEqual(st_d, 200)
+        diag = json.loads(body_d)
+        self.assertIn("zstandard_available", diag)
+        self.assertIsInstance(diag["zstandard_available"], bool)
+
+        _, _, js_b = self._raw_request("GET", "/app.js")
+        js_t = js_b.decode("utf-8")
+        self.assertIn("moodNoteLines", js_t)
+        self.assertIn("displayTitle", js_t)
+        self.assertIn("preferredOrder", js_t)
+        self.assertIn("zstandard_available", js_t)
+        self.assertEqual(js_t.count('document.addEventListener("click"'), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

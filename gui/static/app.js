@@ -1567,6 +1567,18 @@ async function fetchModels() {
     const sel = $("providerModelList");
     sel.innerHTML = '<option value="">请选择模型</option>';
     data.models.forEach((m) => sel.add(new Option(m, m)));
+    const curModel = ($("providerModel")?.value || "").trim();
+    if (curModel && data.models.includes(curModel)) {
+      sel.value = curModel;
+    } else if (!curModel && data.models.length) {
+      const preferredOrder = [
+        "deepseek-chat", "qwen-plus", "qwen-turbo", "glm-4-flash", "glm-4-plus",
+        "gpt-4o-mini", "gpt-4o", "gemini-2.5-flash", "moonshot-v1-32k",
+      ];
+      const picked = preferredOrder.find((m) => data.models.includes(m)) || data.models[0];
+      sel.value = picked;
+      if ($("providerModel")) $("providerModel").value = picked;
+    }
     toast(`获取到 ${data.models.length} 个模型`, "success");
   } catch (e) {
     toast(`${e.message}；仍可手动输入模型名`, "error");
@@ -2675,7 +2687,10 @@ function renderSummaryPosterCanvas(summary) {
   // First pass: measure total height cleanly.
   mctx.font = `16px ${FONT}`;
   const heroLines = _wrapCanvasText(mctx, summary.core_summary || "暂无核心摘要", INNER - 64);
-  const heroH = 54 + heroLines.length * 26 + 22;
+  mctx.font = `13.5px ${FONT}`;
+  const moodNoteText = summary.atmosphere?.note ? `🌊 氛围速评：${summary.atmosphere.note}` : "";
+  const moodNoteLines = moodNoteText ? _wrapCanvasText(mctx, moodNoteText, INNER - 64) : [];
+  const heroH = 54 + heroLines.length * 26 + (moodNoteLines.length ? 10 + moodNoteLines.length * 21 : 0) + 22;
 
   let bodyH = 0;
   blocks.forEach((b) => {
@@ -2730,7 +2745,11 @@ function renderSummaryPosterCanvas(summary) {
       ? `> ${summary.group_name || "群聊"} :: SUMMARY`
       : `${summary.group_name || "群聊"} · AI 群聊总结`;
   const titleLines = _wrapCanvasText(ctx, titleText, INNER - 60);
-  ctx.fillText(titleLines[0], PAD + 26, y + 52);
+  const displayTitle =
+    titleLines.length > 1 && titleLines[0].length > 1
+      ? `${titleLines[0].slice(0, -1)}…`
+      : titleLines[0];
+  ctx.fillText(displayTitle, PAD + 26, y + 52);
 
   ctx.fillStyle = palette.headerSub;
   ctx.font = `14px ${FONT}`;
@@ -2768,6 +2787,15 @@ function renderSummaryPosterCanvas(summary) {
     ctx.fillText(line, PAD + 34, ty);
     ty += 26;
   });
+  if (moodNoteLines.length) {
+    ty += 6;
+    ctx.fillStyle = palette.muted;
+    ctx.font = `13.5px ${FONT}`;
+    moodNoteLines.forEach((line) => {
+      ctx.fillText(line, PAD + 34, ty);
+      ty += 21;
+    });
+  }
   y += heroH + 18;
 
   // Section cards (stop cleanly before footer region so long digests never collide with footer text)
@@ -4012,9 +4040,11 @@ async function loadDiagnosticsSummary() {
     const st = d.storage || {};
     const dbKb = Math.round(((Number(st.db_size_bytes) || 0) + (Number(st.wal_size_bytes) || 0)) / 1024);
     const dbOk = st.integrity_ok === false ? "⚠️ 需修复" : "✅ 正常";
+    const zstdTag = d.zstandard_available === false ? "Zstd ⚠️ 缺失" : "Zstd ✅";
     const parts = [
       `v${d.app_version || ""}`,
       `SQLite ${dbOk} (${dbKb} KB · ${fmt(st.cached_days_count || 0)} 天缓存 · ${fmt(st.cached_topic_terms_count || 0)} 热词)`,
+      zstdTag,
       `内存断点 ${fmt(d.chunk_checkpoint_entries || 0)} 段 · 去重 ${fmt(d.dedup_cache_entries || 0)} 份`,
     ];
     if (d.schedule_last_error) parts.push(`⚠️ 定时异常：${d.schedule_last_error}`);

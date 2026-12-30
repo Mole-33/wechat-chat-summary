@@ -1057,6 +1057,10 @@ class GUIStateManager:
                     if fresh:
                         for kw in fresh:
                             last_notified[(group_id, kw.casefold())] = now_mono
+                        if len(last_notified) > 256:
+                            expire_before = now_mono - max(watch_cooldown * 2.0, 120.0)
+                            for old_key in [k for k, ts in last_notified.items() if ts < expire_before]:
+                                last_notified.pop(old_key, None)
                         alerts_to_send.append({
                             "group": name,
                             "sender": message.sender_nickname,
@@ -3209,12 +3213,18 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                     https_reused = int(getattr(_pool, "reused_count", 0) or 0)
                 except Exception:
                     https_reused = 0
+                try:
+                    from vendor.wechat4_db import _get_zstd_module
+                    zstd_ok = _get_zstd_module() is not None
+                except Exception:
+                    zstd_ok = False
                 return self._json({
                     "app_name": APP_NAME,
                     "app_version": APP_VERSION,
                     "python_version": sys.version.split()[0],
                     "platform": sys.platform,
                     "frozen": bool(getattr(sys, "frozen", False)),
+                    "zstandard_available": zstd_ok,
                     "wechat_connected": bool(getattr(manager.reader, "connected", False)),
                     "is_monitoring": bool(getattr(manager, "is_monitoring", False)),
                     "monitor_error": _scrub_sensitive_text(getattr(manager, "monitor_error", "") or ""),
