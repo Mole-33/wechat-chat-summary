@@ -99,7 +99,7 @@ _PLACEHOLDER_VALUES = frozenset({
     "未提及", "没有", "待补充", "略", "n/a", "na", "none", "null", "nil", "-", "—", "--",
 })
 _HALLUCINATED_SPEAKER_RE = re.compile(
-    r"^(?:发送人|发送者|发言人|群成员\s*[A-Z0-9一二三四五]?|成员\s*[0-9一二三四五]|"
+    r"^(?:发送人|发送者|发言人|群成员\s*[A-Z0-9一二三四五]?|群友\s*[A-Z0-9一二三四五]|成员\s*[0-9一二三四五]|"
     r"用户\s*[A-Z0-9一二三四五]?|某成员|某某|未知成员|测试用户|"
     r"sender|speaker|user\s*\d*|member\s*\d*)$",
     re.I,
