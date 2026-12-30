@@ -78,7 +78,13 @@ except ImportError:  # pragma: no cover - backwards compatibility with older ai_
 LOGGER = logging.getLogger("wechat_ai_summary")
 SESSION_COOKIE_NAME = "wechat_ai_session"
 _SENSITIVE_SCRUB_PATTERNS = (
-    (re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b"), "[已脱敏密钥]"),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9_\-])(?:sk[-_][A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{16,}|"
+            r"github_pat_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{20,})(?![A-Za-z0-9_\-])"
+        ),
+        "[已脱敏密钥]",
+    ),
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-~+/=]{8,}"), r"\1[已脱敏令牌]"),
     (re.compile(r"(?i)(/hook/)[A-Za-z0-9._\-]{8,}"), r"\1[已脱敏令牌]"),
     (re.compile(r"(?i)([?&](?:token|key|sign|access_token|secret)=)[^&\s\"']+"), r"\1[已脱敏]"),
@@ -465,7 +471,7 @@ class GUIStateManager:
             "is_monitoring": is_monitoring,
             "monitor_error": _scrub_sensitive_text(monitor_error),
             "startup_state": self.startup_state,
-            "startup_message": self.startup_message,
+            "startup_message": _scrub_sensitive_text(self.startup_message),
             "selected_groups": selected,
             "live_message_count": live_count,
             "schedule_enabled": bool(self.settings.get("schedule_enabled", False)),
@@ -741,118 +747,141 @@ class GUIStateManager:
         threading.Thread(target=_worker, name="wx-auto-monitor", daemon=True).start()
         return True
 
+    def _get_lifecycle_lock(self) -> threading.RLock:
+        lck = getattr(self, "_lifecycle_lock", None)
+        if lck is None:
+            lck = threading.RLock()
+            self._lifecycle_lock = lck
+        return lck
+
     def connect(self, account: str, *, auto_start_monitor: bool = True) -> Dict[str, Any]:
         if not str(account or "").strip():
             raise ValueError("请选择微信账号")
-        self.stop_monitoring()
-        lock = getattr(self, "_lock", None)
-        if lock is not None:
-            with lock:
+        with self._get_lifecycle_lock():
+            self.stop_monitoring()
+            lock = getattr(self, "_lock", None)
+            if lock is not None:
+                with lock:
+                    conn_gen = getattr(self, "_conn_generation", 0) + 1
+                    self._conn_generation = conn_gen
+                    self._connecting = True
+                    monitor_thread = getattr(self, "_monitor_thread", None)
+            else:
                 conn_gen = getattr(self, "_conn_generation", 0) + 1
                 self._conn_generation = conn_gen
                 self._connecting = True
-        else:
-            conn_gen = getattr(self, "_conn_generation", 0) + 1
-            self._conn_generation = conn_gen
-            self._connecting = True
-        try:
-            settings_obj = getattr(self, "settings", None)
-            inc_priv = bool(
-                settings_obj.get("include_private_chats", False)
-                if settings_obj is not None and callable(getattr(settings_obj, "get", None))
-                else False
-            )
-            with self._db_write_guard():
-                info = self.reader.connect(account)
-                try:
-                    groups = self.reader.groups(include_private=inc_priv)
-                except TypeError:
-                    groups = self.reader.groups()
-            if not groups:
-                raise RuntimeError(
-                    "已读取账号数据库，但没有找到群聊。请确认微信中至少有一个群聊；"
-                    "若群聊确实存在，请发送日志目录中的 app.log 以便继续兼容。"
+                monitor_thread = getattr(self, "_monitor_thread", None)
+            if (
+                monitor_thread is not None
+                and monitor_thread is not threading.current_thread()
+                and monitor_thread.is_alive()
+            ):
+                monitor_thread.join(timeout=1.5)
+            try:
+                settings_obj = getattr(self, "settings", None)
+                inc_priv = bool(
+                    settings_obj.get("include_private_chats", False)
+                    if settings_obj is not None and callable(getattr(settings_obj, "get", None))
+                    else False
                 )
-        except Exception:
-            with self._db_write_guard():
-                self.reader.close()
+                with self._db_write_guard():
+                    info = self.reader.connect(account)
+                    try:
+                        groups = self.reader.groups(include_private=inc_priv)
+                    except TypeError:
+                        groups = self.reader.groups()
+                    if not groups:
+                        raise RuntimeError(
+                            "已读取账号数据库，但没有找到群聊。请确认微信中至少有一个群聊；"
+                            "若群聊确实存在，请发送日志目录中的 app.log 以便继续兼容。"
+                        )
+            except Exception:
+                if getattr(self, "_conn_generation", conn_gen) == conn_gen:
+                    with self._db_write_guard():
+                        self.reader.close()
+                    if lock is not None:
+                        with lock:
+                            self.account_info = {}
+                            self.groups = {}
+                            self._connecting = False
+                    else:
+                        self.account_info = {}
+                        self.groups = {}
+                        self._connecting = False
+                raise
+            if getattr(self, "_conn_generation", conn_gen) != conn_gen or self.should_exit:
+                with self._db_write_guard():
+                    self.reader.close()
+                raise RuntimeError("连接已被断开或新连接取代")
+            prev_account = str((getattr(self, "account_info", None) or {}).get("account") or "")
             if lock is not None:
                 with lock:
-                    self.account_info = {}
-                    self.groups = {}
+                    self.account_info = info
+                    self.groups = {item["id"]: item for item in groups}
                     self._connecting = False
+                    if prev_account and prev_account != str(info.get("account") or account):
+                        self.live_messages.clear()
+                        self.live_version = getattr(self, "live_version", 0) + 1
+                        self.monitor_error = ""
+                        for attr in ("monitor_watermarks", "monitor_failures", "monitor_retry_after", "_watch_last_notified"):
+                            mapping = getattr(self, attr, None)
+                            if isinstance(mapping, dict):
+                                mapping.clear()
             else:
-                self.account_info = {}
-                self.groups = {}
-                self._connecting = False
-            raise
-        prev_account = str((getattr(self, "account_info", None) or {}).get("account") or "")
-        if lock is not None:
-            with lock:
                 self.account_info = info
                 self.groups = {item["id"]: item for item in groups}
                 self._connecting = False
-                if prev_account and prev_account != str(info.get("account") or account):
-                    self.live_messages.clear()
-                    self.live_version = getattr(self, "live_version", 0) + 1
-                    self.monitor_error = ""
-                    for attr in ("monitor_watermarks", "monitor_failures", "monitor_retry_after", "_watch_last_notified"):
-                        mapping = getattr(self, attr, None)
-                        if isinstance(mapping, dict):
-                            mapping.clear()
-        else:
-            self.account_info = info
-            self.groups = {item["id"]: item for item in groups}
-            self._connecting = False
-        if prev_account and prev_account != str(info.get("account") or account):
+            if prev_account and prev_account != str(info.get("account") or account):
+                if hasattr(self, "_summary_job_lock") and hasattr(self, "_summary_dedup_cache"):
+                    with self._summary_job_lock:
+                        self._summary_dedup_cache.clear()
+                if hasattr(self, "_chunk_checkpoint_lock") and hasattr(self, "_chunk_checkpoint_cache"):
+                    with self._chunk_checkpoint_lock:
+                        self._chunk_checkpoint_cache.clear()
+            self.settings.set("selected_account", account)
+            auto_monitor_started = False
+            if auto_start_monitor:
+                auto_monitor_started = self._schedule_auto_monitor_after_connect(conn_gen)
+            return {
+                "success": True,
+                "account": info,
+                "groups": groups,
+                "auto_monitor_started": auto_monitor_started,
+            }
+
+    def disconnect(self) -> None:
+        with self._get_lifecycle_lock():
+            self.stop_monitoring()
+            with self._lock:
+                self._conn_generation = getattr(self, "_conn_generation", 0) + 1
+                self._connecting = False
+                monitor_thread = getattr(self, "_monitor_thread", None)
+            if (
+                monitor_thread is not None
+                and monitor_thread is not threading.current_thread()
+                and monitor_thread.is_alive()
+            ):
+                monitor_thread.join(timeout=1.5)
+            with self._db_write_guard():
+                close_fn = getattr(getattr(self, "reader", None), "close", None)
+                if callable(close_fn):
+                    close_fn()
+            with self._lock:
+                self.account_info = {}
+                self.groups = {}
+                self.live_messages.clear()
+                self.live_version = getattr(self, "live_version", 0) + 1
+                self.monitor_error = ""
+                for attr in ("monitor_watermarks", "monitor_failures", "monitor_retry_after", "_watch_last_notified"):
+                    mapping = getattr(self, attr, None)
+                    if isinstance(mapping, dict):
+                        mapping.clear()
             if hasattr(self, "_summary_job_lock") and hasattr(self, "_summary_dedup_cache"):
                 with self._summary_job_lock:
                     self._summary_dedup_cache.clear()
             if hasattr(self, "_chunk_checkpoint_lock") and hasattr(self, "_chunk_checkpoint_cache"):
                 with self._chunk_checkpoint_lock:
                     self._chunk_checkpoint_cache.clear()
-        self.settings.set("selected_account", account)
-        auto_monitor_started = False
-        if auto_start_monitor:
-            auto_monitor_started = self._schedule_auto_monitor_after_connect(conn_gen)
-        return {
-            "success": True,
-            "account": info,
-            "groups": groups,
-            "auto_monitor_started": auto_monitor_started,
-        }
-
-    def disconnect(self) -> None:
-        self.stop_monitoring()
-        with self._lock:
-            self._conn_generation = getattr(self, "_conn_generation", 0) + 1
-            monitor_thread = getattr(self, "_monitor_thread", None)
-        if (
-            monitor_thread is not None
-            and monitor_thread is not threading.current_thread()
-            and monitor_thread.is_alive()
-        ):
-            monitor_thread.join(timeout=1.5)
-        with self._db_write_guard():
-            close_fn = getattr(getattr(self, "reader", None), "close", None)
-            if callable(close_fn):
-                close_fn()
-        with self._lock:
-            self.account_info = {}
-            self.groups = {}
-            self.live_messages.clear()
-            self.live_version = getattr(self, "live_version", 0) + 1
-            self.monitor_error = ""
-            for attr in ("monitor_watermarks", "monitor_failures", "monitor_retry_after", "_watch_last_notified"):
-                mapping = getattr(self, attr, None)
-                if isinstance(mapping, dict):
-                    mapping.clear()
-        if hasattr(self, "_summary_job_lock") and hasattr(self, "_summary_dedup_cache"):
-            with self._summary_job_lock:
-                self._summary_dedup_cache.clear()
-        if hasattr(self, "_chunk_checkpoint_lock") and hasattr(self, "_chunk_checkpoint_cache"):
-            with self._chunk_checkpoint_lock:
-                self._chunk_checkpoint_cache.clear()
 
     def select_groups(self, groups: List[Dict[str, str]]) -> None:
         clean = []
@@ -2413,7 +2442,7 @@ class GUIStateManager:
                             job["progress"] = 100
                             job["message"] = "AI 平台连接检查失败，尚未读取微信消息"
                             job["finished_at"] = datetime.now().isoformat(timespec="seconds")
-                        notify("群聊总结失败", f"{provider_name} 连接检查失败：{exc}")
+                        notify("群聊总结失败", f"{provider_name} 连接检查失败：{safe_err}")
                         return
             completed_count = 0
             group_total = len(group_ids)
@@ -3054,6 +3083,9 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             raise ValueError("请求内容过大")
         raw = self.rfile.read(length) if length else b"{}"
+        if length and len(raw) != length:
+            self.close_connection = True
+            raise ValueError("请求体不完整")
         return json.loads(raw.decode("utf-8"))
 
     def _check_mcp_auth(self, manager: GUIStateManager, req_id: Any = None) -> Optional[Dict[str, Any]]:
@@ -3083,6 +3115,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
 
     def _error(self, exc: Exception):
         if isinstance(exc, (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, TimeoutError, socket.timeout)):
+            self.close_connection = True
             LOGGER.debug("客户端连接中断（%s）：%s", self.path, exc)
             return
         if getattr(self, "_headers_sent", False):
@@ -3552,11 +3585,18 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
         manager = self._state
         try:
             if path == "/mcp":
-                raw_payload = self._raw_json_payload()
-                req_id = raw_payload.get("id") if isinstance(raw_payload, dict) else None
-                mcp_cfg = self._check_mcp_auth(manager, req_id=req_id)
+                # Enforce MCP enablement & Bearer auth BEFORE reading/parsing up to 2 MB of untrusted JSON.
+                mcp_cfg = self._check_mcp_auth(manager)
                 if mcp_cfg is None:
                     return
+                try:
+                    raw_payload = self._raw_json_payload()
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    return self._json(
+                        {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+                        400,
+                        close=True,
+                    )
                 from core.mcp_server import handle_mcp_payload
                 rpc_resp = handle_mcp_payload(manager, raw_payload, redact_pii=bool(mcp_cfg.get("redact_pii", True)))
                 if rpc_resp is None:
@@ -4006,7 +4046,7 @@ class AppHTTPRequestHandler(BaseHTTPRequestHandler):
                 staged = manager.updater.stage(checked["asset"])
                 return self._json({
                     "success": True,
-                    "path": str(staged),
+                    "path": _scrub_sensitive_text(staged),
                     "message": "更新包已验证并下载；退出应用后解压覆盖即可，当前版本可作为回滚副本",
                 })
             if path == "/api/messages/search":

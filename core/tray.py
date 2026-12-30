@@ -98,14 +98,21 @@ class WindowsTrayIcon:
         on_open: Callable[[], None],
         on_logs: Optional[Callable[[], None]] = None,
         on_exit: Callable[[], None],
+        cleanup_done: Optional[threading.Event] = None,
     ):
         self.tooltip = str(tooltip or "微信群聊 AI 总结助手")[:120]
         self._on_open = on_open
         self._on_logs = on_logs
         self._on_exit = on_exit
+        self._cleanup_done = cleanup_done
+        self._ending_session = False
         self._hwnd: Optional[int] = None
         self._thread: Optional[threading.Thread] = None
         self._stopped = threading.Event()
+
+    @property
+    def ending_session(self) -> bool:
+        return bool(self._ending_session)
 
     def start(self) -> bool:
         if sys.platform != "win32":
@@ -232,12 +239,21 @@ class WindowsTrayIcon:
                     elif cmd == _ID_EXIT:
                         threading.Thread(target=self._on_exit, daemon=True).start()
                     return 0
-                if msg == 0x0016:  # WM_ENDSESSION: flush & clean decrypted temp copies on Windows shutdown/logoff
+                if msg == 0x0016:  # WM_ENDSESSION: wait for decrypted temp cleanup before returning to Windows
                     if wparam:
+                        self._ending_session = True
+                        if nid_holder[0] is not None:
+                            try:
+                                shell32.Shell_NotifyIconW(_NIM_DELETE, ctypes.byref(nid_holder[0]))
+                                nid_holder[0] = None
+                            except Exception:
+                                pass
                         try:
                             self._on_exit()
                         except Exception:
                             pass
+                        if self._cleanup_done is not None:
+                            self._cleanup_done.wait(timeout=3.5)
                         user32.PostQuitMessage(0)
                     return 0
                 if msg == _WM_CLOSE:

@@ -151,7 +151,7 @@ class StorageManager:
         return backup
 
     def check_integrity(self) -> bool:
-        """Run a lightweight SQLite quick_check; returns False only on corruption, never transient lock."""
+        """Run a lightweight SQLite quick_check; returns False only on corruption, never transient lock/IO errors."""
         if not self.db_path.exists() or self.db_path.stat().st_size == 0:
             return True
         for attempt in range(_WRITE_MAX_RETRIES):
@@ -160,14 +160,18 @@ class StorageManager:
                     row = conn.execute("PRAGMA quick_check(1)").fetchone()
                     return bool(row and str(row[0]).strip().lower() == "ok")
             except sqlite3.DatabaseError as exc:
-                if _is_busy_error(exc):
+                msg = str(exc).lower()
+                is_transient = _is_busy_error(exc) or any(
+                    tok in msg for tok in ("unable to open", "disk i/o", "readonly")
+                )
+                if is_transient:
                     if attempt + 1 < _WRITE_MAX_RETRIES:
                         time.sleep(0.04 * (2 ** attempt) + random.uniform(0.0, 0.02))
                         continue
                     raise
                 if _is_corruption_error(exc):
                     return False
-                return False
+                raise
         return True
 
     def checkpoint_wal(self, mode: str = "PASSIVE") -> bool:

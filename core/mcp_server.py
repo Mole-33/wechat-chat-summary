@@ -535,7 +535,21 @@ def _dispatch_tool(
         start = _parse_iso_or_default(args.get("start"), datetime.combine(end.date(), datetime.min.time()), field_name="start")
         if end <= start:
             raise ValueError("结束时间必须晚于开始时间")
-        tpl = str(args.get("template_id") or manager.settings.get("summary_template", "general") or "general")
+        tpl = str(args.get("template_id") or manager.settings.get("summary_template", "general") or "general").strip().lower()
+        valid_ids_fn = getattr(manager, "_valid_template_ids", None)
+        valid_ids = set(valid_ids_fn()) if callable(valid_ids_fn) else None
+        if tpl == "auto":
+            gt = manager.settings.get("group_templates", {}) or {}
+            bound = str(gt.get(gid) or "").strip().lower()
+            fallback_tpl = str(manager.settings.get("summary_template", "general") or "general").strip().lower()
+            if bound and (valid_ids is None or bound in valid_ids):
+                tpl = bound
+            elif fallback_tpl and fallback_tpl != "auto" and (valid_ids is None or fallback_tpl in valid_ids):
+                tpl = fallback_tpl
+            else:
+                tpl = "general"
+        elif valid_ids is not None and tpl not in valid_ids:
+            tpl = "general"
         with _db_read_ctx(manager):
             if not getattr(manager.reader, "connected", False):
                 raise RuntimeError("请先在看板中连接微信账号")

@@ -91,12 +91,19 @@ body{
   margin:0;
   min-width:320px;
   min-height:100vh;
-  background:var(--bg-grad);
-  background-attachment:fixed;
+  background:var(--bg);
   color:var(--text);
   font:14px/1.65 var(--font);
   -webkit-font-smoothing:antialiased;
   transition:color .22s ease;
+}
+body::before{
+  content:"";
+  position:fixed;
+  inset:0;
+  background:var(--bg-grad);
+  pointer-events:none;
+  z-index:-1;
 }
 .ocean-aura{
   position:fixed;
@@ -117,6 +124,8 @@ html[data-theme="light"] .ocean-aura{opacity:.09}
   backdrop-filter:blur(12px);
   transition:border-color .2s ease,background-color .2s ease,box-shadow .2s ease;
 }
+#summaryPanel.glass-card,#statsPanel.glass-card{backdrop-filter:none}
+.live-pending-btn{width:100%;margin:0 0 8px;justify-content:center}
 
 .app-header.whale-hero{
   position:relative;
@@ -1303,6 +1312,7 @@ select.form-control{cursor:pointer}
 }
 @media print{
   html,body{background:#fff!important;color:#111!important;font-size:12pt}
+  body::before{display:none!important}
   .ocean-aura,.whale-hero,.privacy-banner,.onboarding-bar,.setup-grid,.dashboard-side,.ds-prompt-box,.summary-tools,.summary-batch-bar,.summary-jump-bar,.progress-box,.action-row,.toast-container,#explorePanel,.btn{display:none!important}
   .app-shell{max-width:none;padding:0}
   .dashboard-grid{display:block}

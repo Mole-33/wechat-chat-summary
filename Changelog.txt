@@ -328,3 +328,23 @@ v1.15 二阶深度工程加固、OOXML 极速流式导出、SQLite 写提速与�
   - `core/mcp_server.py` 补齐中文紧邻新前缀密钥脱敏、严格解析字符串型布尔参数（`"false"`/`"0"` 不再误判为 `True`）、支持单数字日期（`2026-9-5`）、`get_recent_messages` 返回含日期的完整时间字符串、`summarize_group` 透传退出取消信号。
   - 前端修复首次加载自定义模板被覆盖重置、多处任务完成后同步 `seenLatestJobId`、热词/互动/离线话题点击检索自动清空残留发言人筛选、消息导出增加按钮防重入与时间倒挂校验及 403 会话失效提示、设置弹窗粘性标题栏顶部裁切修复与无障碍标签补全。
   - `tools/build_portable.ps1` 改为生成单一共享 `build\WeChatAISummary.spec` 复用一次 `Analysis` + `PYZ` 同时产出便携目录 ZIP 与单文件 EXE（打包提速 ~40% 且仓库根目录零 `.spec` 残留）；`.github/workflows/release.yml` 新增便携 ZIP 解压实机冒烟测试与单文件 EXE 双重门禁。
+
+v1.16 鲸鱼娘双语精简 README、打包 zstandard 修复、三阶深度性能与稳定性收口
+
+- **简洁双语 README 与鲸鱼娘视觉升级**（`README.md`、`README.en.md`）：
+  - 全新精简重写 `README.md` 并新增 `README.en.md`，顶部支持「简体中文 | English」一键互切，融入鲸鱼娘头像、看板视觉横幅与 Q 版隐私守卫插画，聚焦 6 大核心能力与 3 步上手流程，同时打包至便携 ZIP。
+- **微信 4.x 底层防自死锁、WAL 加速与流式读取**（`vendor/wechat4_db.py`、`listeners/wechat4_reader.py`、`core/storage.py`、`core/stats_engine.py`）：
+  - 修复数据库异常自愈重建时未先关闭已打开句柄导致的 `_ShardRWLock` 自死锁，以及 `get_latest_messages_fast()` / `get_new_messages_batch()` 相同重建死锁路径；`EphemeralWeChatDB.close()` 增加已关闭哨兵防止并发关闭后复开泄漏句柄。
+  - WAL 帧校验和改用预编译 `struct.Struct`（校验提速 ~10x）并补充上一帧 salt 一致性校验，WAL 截断/重置时安全回退全量合并；内存密钥扫描改用零分配 `uint64` 查找表与可写私有内存优先扫描（扫描峰值内存由 ~400 MB 降至 ~15 MB）。
+  - `get_messages_in_range()` 改用 `fetchmany(4096)` 分批流式读取并按批执行 `text_only` 过滤（消除 3x–5x 内存峰值与静默截断）；`get_groups(include_members=False)` 跳过冗余 `ext_buffer` 溢出页；修复 `_convert()` 优先尊重显式 `is_self=False` 与发信人前缀、收紧群发言人前缀匹配（排除 `TODO:`/`Note:`/`YYYY-MM-DD:` 正文误剥离）并按分片隔离内部发送人缓存。
+  - `StorageManager.check_integrity()` 对瞬时 I/O / 只读锁错误重试并上抛异常而不再误判损坏清库；热词引擎改用 `heapq.nsmallest` 与截断引用块清理。
+- **AI 多轮追问质量、5 项无损省 Token、Excel 样式保真与 Webhook 严谨校验**（`core/summarizer.py`、`core/ai_client.py`、`core/reporter.py`、`core/webhook.py`）：
+  - `ask_group_messages()` 多轮追问优先按当前问题 1.5x 权重检索并精确扣减历史上下文与发送人开销，补齐提问词 PII 脱敏与截断 `evidence` 抢救；`_try_parse_json()` 支持解包 `{"summary"/"result"/"data"/"output": ...}` 外壳；截断/异常分片禁止污染断点缓存；说话人别名还原仅展开精确匹配的 `〔M1〕`/`[M1]`（不误伤 `MacBook Pro (M1)`）。
+  - 新增 5 项无损省 Token 优化：跨发送人连续复读/刷屏折叠、长复读回指精简与阈值保护、连发气泡按时间戳间隔合并、URL 与不透明令牌并行脱敏、云存储签名链接查询参数精简；统一粘贴文本 4 种格式多行累加解析与跨群并行分层合并。
+  - `CompatibleAIClient` 对本机回环端点自动绕过 Windows 系统代理（免手动勾选），自动关闭智谱 GLM-4.5/4.6/4.7、豆包 Seed-1.6/1.8、Kimi-K2.5、硅基流动 Qwen3 思考模式，缓存通义千问必需参数并明确抛出内容安全空输出错误。
+  - OOXML 流式导出 Sheet 3（>800 行）完整保留单元格自动换行/字体/边框样式、安全封顶 Excel 104.8 万行并预先判定跨日时间戳；Webhook 自动解压 gzip/deflate 响应、拒绝伪 HTTP 200 空体/HTML 错页并对拒绝连接/TLS 错误快速失败。
+- **PyInstaller `zstandard` 打包修复、服务端并发安全、静音托盘与前端流畅体验**（`tools/build_portable.ps1`、`gui/server.py`、`gui_app.py`、`core/tray.py`、`core/autostart.py`、`core/mcp_server.py`、`gui/static/app.js`、`gui/static/style.css`）：
+  - **关键打包修复**：`tools/build_portable.ps1` 显式通过 `collect_all('zstandard')` 打包微信 4.x 压缩消息解压依赖并增加构建后自动校验，关闭 UPX 压缩以消除杀软误报与单文件 EXE 二次解压启动延迟。
+  - `gui/server.py` 引入 `_get_lifecycle_lock()` 严格串行化 `connect()`/`disconnect()` 与监控线程收敛；`POST /mcp` 在解析 JSON 前前置鉴权并对非法 JSON 返回规范 `-32700` 错误；扩展敏感密钥脱敏规则并清洗 `startup_message` 与更新路径；`core/mcp_server.py` 规范化 `template_id` 并支持 `"auto"` 按分群绑定模板解析。
+  - 开机自启自动附加 `--tray` 实现静默驻留托盘且升级后自动刷新旧版 EXE 路径；协调 `WM_ENDSESSION` 关机/注销清理事件确保解密临时目录彻底擦除后再退出；修复 UAC 提权互斥锁 `ERROR_ACCESS_DENIED` 误判双实例。
+  - 前端保存设置/模板时不再意外清空群聊选择器中未保存的勾选状态；设置导出与总结下载全部改走安全 `fetch` + Blob 下载（防会话失效跳离看板）；实时消息流在用户向上翻阅或划选复制时自动暂停 DOM 重排并弹出「↑ 有新实时消息」提示条；CSS 背景改为 GPU 合成 `body::before` 固定层并移除长滚动面板重型 `backdrop-filter` 提升滚动帧率。

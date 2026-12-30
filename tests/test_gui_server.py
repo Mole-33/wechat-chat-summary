@@ -3069,6 +3069,95 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         self.assertIn("templatesLoaded", js_t)
         self.assertEqual(js_t.count('document.addEventListener("click"'), 1)
 
+    def test_v116_wave36_mcp_preauth_connect_race_redaction_zstd_spec_and_ui_contracts(self):
+        from pathlib import Path
+        import gui_app
+        from core.autostart import _launch_command
+        from core.tray import WindowsTrayIcon
+        from gui.server import _scrub_sensitive_text
+
+        auth = {"X-Session-Token": self.token, "Content-Type": "application/json"}
+
+        # 1. POST /mcp rejects unauthenticated/disabled callers BEFORE parsing JSON;
+        #    authenticated invalid JSON returns JSON-RPC -32700 Parse error.
+        st_disabled, _, _ = self._raw_request(
+            "POST", "/mcp", body=b"{not-json", headers={"Content-Type": "application/json"}
+        )
+        self.assertEqual(st_disabled, 403)
+
+        st_en, _, body_en = self._raw_request(
+            "POST", "/api/mcp/save", body=json.dumps({"enabled": True, "redact_pii": True}).encode("utf-8"), headers=auth
+        )
+        self.assertEqual(st_en, 200)
+        st_cfg, _, body_cfg = self._raw_request("POST", "/api/mcp/config", body=b"{}", headers=auth)
+        self.assertEqual(st_cfg, 200)
+        bearer_header = json.loads(json.loads(body_cfg)["config_json"])["mcpServers"]["wechat-ai-summary"]["headers"]["Authorization"]
+
+        st_unauth, _, _ = self._raw_request(
+            "POST", "/mcp", body=b"{not-json",
+            headers={"Content-Type": "application/json", "Authorization": "Bearer wrong-token"},
+        )
+        self.assertEqual(st_unauth, 401)
+
+        st_bad_json, _, body_bad_json = self._raw_request(
+            "POST", "/mcp", body=b"{not-json",
+            headers={"Content-Type": "application/json", "Authorization": bearer_header},
+        )
+        self.assertEqual(st_bad_json, 400)
+        self.assertEqual(json.loads(body_bad_json)["error"]["code"], -32700)
+
+        # 2. Expanded sensitive redaction (sk_, AIza, github_pat_) & startup_message scrubbing.
+        scrubbed = _scrub_sensitive_text("err sk_live_1234567890abcdef AIzaSyA1234567890abcdefghijk github_pat_1234567890abcdef")
+        self.assertNotIn("sk_live_1234567890abcdef", scrubbed)
+        self.assertNotIn("AIzaSyA1234567890abcdefghijk", scrubbed)
+        self.assertNotIn("github_pat_1234567890abcdef", scrubbed)
+
+        old_startup_msg = self.manager.startup_message
+        try:
+            self.manager.startup_message = "连接失败 sk-secret1234567890abcd"
+            self.assertNotIn("sk-secret1234567890abcd", self.manager.status()["startup_message"])
+        finally:
+            self.manager.startup_message = old_startup_msg
+
+        # 3. Lifecycle lock serializes connect/disconnect cleanly.
+        self.assertIsNotNone(self.manager._get_lifecycle_lock())
+        self.manager.disconnect()
+        self.assertEqual(self.manager.account_info, {})
+        self.assertEqual(self.manager.groups, {})
+
+        # 4. Autostart --tray flag, CLI flag parser, and tray WM_ENDSESSION cleanup event wiring.
+        self.assertTrue(gui_app._has_cli_flag("--tray", ["--tray"]))
+        self.assertFalse(gui_app._has_cli_flag("--tray", ["--other"]))
+        self.assertTrue(_launch_command().endswith(" --tray"))
+        done_ev = threading.Event()
+        tray = WindowsTrayIcon("test", on_open=lambda: None, on_logs=None, on_exit=lambda: None, cleanup_done=done_ev)
+        self.assertFalse(tray.ending_session)
+
+        # 5. PyInstaller packaging script bundles zstandard & disables UPX while keeping optimize=2 & excludes.
+        ps1_text = (Path(__file__).resolve().parent.parent / "tools" / "build_portable.ps1").read_text(encoding="utf-8")
+        self.assertIn("collect_all('zstandard')", ps1_text)
+        self.assertIn("'zstandard'", ps1_text)
+        self.assertIn("upx=False", ps1_text)
+        self.assertNotIn("upx=True", ps1_text)
+        self.assertIn('"--optimize", "2"', ps1_text)
+
+        # 6. Frontend UX & GPU scroll contracts.
+        _, _, js_b2 = self._raw_request("GET", "/app.js")
+        js_t2 = js_b2.decode("utf-8")
+        self.assertIn("downloadApiFile", js_t2)
+        self.assertIn("syncSelected", js_t2)
+        self.assertIn("livePendingRender", js_t2)
+        self.assertIn("hasLiveFeedSelection", js_t2)
+        self.assertIn('exportFilteredMessages("csv")', js_t2)
+        self.assertIn("_downloadBlobFile(blob, fname)", js_t2)
+        self.assertEqual(js_t2.count('document.addEventListener("click"'), 1)
+
+        _, _, css_b2 = self._raw_request("GET", "/style.css")
+        css_t2 = css_b2.decode("utf-8")
+        self.assertIn("body::before", css_t2)
+        self.assertIn("#summaryPanel.glass-card,#statsPanel.glass-card{backdrop-filter:none}", css_t2)
+        self.assertNotIn("background-attachment:fixed", css_t2)
+
 
 if __name__ == "__main__":
     unittest.main()

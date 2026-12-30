@@ -17,6 +17,7 @@ const state = {
   liveMessages: [],
   liveVisibleItems: [],
   liveAlertsOnly: false,
+  livePendingRender: false,
   statusInFlight: false,
   liveInFlight: false,
   askInFlight: false,
@@ -361,10 +362,13 @@ async function quickTestActiveProvider() {
   }
 }
 
-async function loadSettings() {
+async function loadSettings(opts = {}) {
   state.settings = await api("/api/settings");
   state.providers = state.settings.providers || [];
-  state.selected = new Set((state.settings.selected_groups || []).map((g) => g.id));
+  if (opts.syncSelected || !state.initialized) {
+    state.selected = new Set((state.settings.selected_groups || []).map((g) => g.id));
+    updateGroupCount();
+  }
   $("scheduleEnabled").checked = !!state.settings.schedule_enabled;
   $("scheduleTime").value = state.settings.daily_summary_time || "23:30";
   if ($("scheduleMode")) $("scheduleMode").value = state.settings.schedule_mode || "daily";
@@ -895,7 +899,7 @@ async function saveGroups() {
   btn.disabled = true;
   try {
     await api("/api/groups/select", { method: "POST", body: JSON.stringify({ groups }) });
-    await loadSettings();
+    await loadSettings({ syncSelected: true });
     refreshGroupSelects();
     updateBookmarkButtonState();
     toggleGroupDropdown(false);
@@ -938,7 +942,41 @@ async function toggleMonitor() {
   }
 }
 
-function renderLiveFeed() {
+function hasLiveFeedSelection(box) {
+  try {
+    const sel = window.getSelection?.();
+    return !!(sel && !sel.isCollapsed && sel.rangeCount > 0 && box && box.contains(sel.anchorNode));
+  } catch (_) {
+    return false;
+  }
+}
+
+function updateLivePendingBanner(show) {
+  const box = $("liveFeed");
+  if (!box || !box.parentElement) return;
+  let banner = $("livePendingBtn");
+  if (!show) {
+    if (banner) banner.classList.add("hidden");
+    return;
+  }
+  if (!banner) {
+    banner = document.createElement("button");
+    banner.id = "livePendingBtn";
+    banner.type = "button";
+    banner.className = "btn btn-tonal btn-xs live-pending-btn";
+    banner.textContent = "↑ 有新实时消息 · 点击查看并回到顶部";
+    banner.onclick = () => {
+      state.livePendingRender = false;
+      renderLiveFeed();
+      const feed = $("liveFeed");
+      if (feed) feed.scrollTop = 0;
+    };
+    box.parentElement.insertBefore(banner, box);
+  }
+  banner.classList.remove("hidden");
+}
+
+function renderLiveFeed(opts = {}) {
   const list = state.liveMessages || [];
   const q = ($("liveFilter")?.value || "").trim().toLowerCase();
   const alertTotal = list.filter((m) => Array.isArray(m.matched_keywords) && m.matched_keywords.length > 0).length;
@@ -958,6 +996,14 @@ function renderLiveFeed() {
   }
   $("liveBadge").textContent = q || state.liveAlertsOnly ? `${filtered.length}/${list.length} 条` : `${list.length} 条`;
   const box = $("liveFeed");
+  if (!box) return;
+  if (opts.fromPoll && (box.scrollTop > 24 || hasLiveFeedSelection(box))) {
+    state.livePendingRender = true;
+    updateLivePendingBanner(true);
+    return;
+  }
+  state.livePendingRender = false;
+  updateLivePendingBanner(false);
   box.innerHTML = "";
   if (!filtered.length) {
     state.liveVisibleItems = [];
@@ -1017,7 +1063,7 @@ async function loadLive(force = false) {
     state.liveMessages = list;
     const totalCount = typeof data.count === "number" ? data.count : list.length;
     $("liveCount").textContent = fmt(totalCount);
-    renderLiveFeed();
+    renderLiveFeed({ fromPoll: !force });
   } catch (_) {} finally {
     state.liveInFlight = false;
   }
@@ -3150,12 +3196,47 @@ async function importSettingsFile(file) {
       method: "POST",
       body: JSON.stringify(parsed),
     });
-    await loadSettings();
+    await loadSettings({ syncSelected: true });
     toast(res.message || "配置已导入", "success");
   } catch (e) {
     toast(e.message || "配置文件解析失败", "error");
   } finally {
     if ($("importSettingsFile")) $("importSettingsFile").value = "";
+  }
+}
+
+async function downloadApiFile(url, fallbackName = "download.bin") {
+  try {
+    const resp = await fetch(url, { credentials: "same-origin" });
+    if (!resp.ok) {
+      let errMsg = `导出失败（HTTP ${resp.status}）`;
+      try {
+        const j = await resp.json();
+        if (j?.message) errMsg = j.message;
+      } catch (_) {}
+      if (resp.status === 403) {
+        state.sessionExpired = true;
+        errMsg = "本地会话已失效，请重新打开看板后再导出";
+      }
+      toast(errMsg, "error");
+      return false;
+    }
+    const cd = resp.headers.get("Content-Disposition") || "";
+    const utf8Match = cd.match(/filename\*=UTF-8''([^;\s]+)/i);
+    const plainMatch = cd.match(/filename="([^"]+)"/i);
+    let fname = fallbackName;
+    if (utf8Match) {
+      try { fname = decodeURIComponent(utf8Match[1]); } catch (_) {}
+    } else if (plainMatch) {
+      fname = plainMatch[1];
+    }
+    const blob = await resp.blob();
+    _downloadBlobFile(blob, fname);
+    toast(`已导出 ${fname}`, "success");
+    return true;
+  } catch (e) {
+    toast(e?.message || "导出请求失败，请检查本地服务状态", "error");
+    return false;
   }
 }
 
@@ -3184,33 +3265,7 @@ async function exportFilteredMessages(fmt, btnOverride = null) {
     btn.textContent = "导出中…";
   }
   try {
-    const resp = await fetch(`/api/messages/export?${params.toString()}`, { credentials: "same-origin" });
-    if (!resp.ok) {
-      let errMsg = `导出失败（HTTP ${resp.status}）`;
-      try {
-        const j = await resp.json();
-        if (j?.message) errMsg = j.message;
-      } catch (_) {}
-      if (resp.status === 403) {
-        state.sessionExpired = true;
-        errMsg = "本地会话已失效，请重新打开看板后再导出";
-      }
-      return toast(errMsg, "error");
-    }
-    const cd = resp.headers.get("Content-Disposition") || "";
-    const utf8Match = cd.match(/filename\*=UTF-8''([^;\s]+)/i);
-    const plainMatch = cd.match(/filename="([^"]+)"/i);
-    let fname = `chatlog.${fmt}`;
-    if (utf8Match) {
-      try { fname = decodeURIComponent(utf8Match[1]); } catch (_) {}
-    } else if (plainMatch) {
-      fname = plainMatch[1];
-    }
-    const blob = await resp.blob();
-    _downloadBlobFile(blob, fname);
-    toast(`已导出 ${fname}`, "success");
-  } catch (e) {
-    toast(e?.message || "导出请求失败，请检查本地服务状态", "error");
+    await downloadApiFile(`/api/messages/export?${params.toString()}`, `chatlog.${fmt}`);
   } finally {
     if (btn) {
       btn.disabled = false;
@@ -4009,6 +4064,21 @@ function bind() {
         }
       }
     });
+    $("liveFeed").addEventListener("scroll", () => {
+      if (state.livePendingRender && $("liveFeed").scrollTop <= 8 && !hasLiveFeedSelection($("liveFeed"))) {
+        renderLiveFeed();
+      }
+    }, { passive: true });
+  }
+  if ($("summaryResults")) {
+    $("summaryResults").addEventListener("click", (ev) => {
+      const link = ev.target.closest('a[href^="/api/summary/download"]');
+      if (!link || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+      ev.preventDefault();
+      const url = link.getAttribute("href") || "";
+      const fmt = new URLSearchParams(url.split("?")[1] || "").get("format") || "md";
+      downloadApiFile(url, `chat-summary.${fmt}`);
+    });
   }
   $("groupToggle").onclick = () => toggleGroupDropdown();
   $("groupSearch").oninput = debounce(() => renderGroups(false), 120);
@@ -4216,7 +4286,7 @@ function bind() {
   if ($("autostartEnabled")) $("autostartEnabled").onchange = (e) => toggleAutostart(e.target.checked);
   if ($("btnExportSettings")) {
     $("btnExportSettings").onclick = () => {
-      window.location.href = "/api/settings/export";
+      downloadApiFile("/api/settings/export", "wechat-ai-summary-settings.json");
     };
   }
   if ($("btnImportSettings") && $("importSettingsFile")) {
@@ -4541,7 +4611,7 @@ async function init() {
   updateStatsDayButtons();
   if ($("btnCopyBrief")) $("btnCopyBrief").disabled = true;
   await Promise.all([
-    loadSettings().then(() => loadSummaryBookmarks()),
+    loadSettings({ syncSelected: true }).then(() => loadSummaryBookmarks()),
     loadAccounts(),
     refreshStatus(),
     loadSummaryHistory(),

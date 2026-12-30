@@ -14,12 +14,12 @@ _VALUE_NAME = "WeChatAISummary"
 
 def _launch_command() -> str:
     if getattr(sys, "frozen", False):
-        return f'"{Path(sys.executable).resolve()}"'
+        return f'"{Path(sys.executable).resolve()}" --tray'
     script = Path(__file__).resolve().parent.parent / "gui_app.py"
     python_exe = Path(sys.executable).resolve()
     pythonw = python_exe.with_name("pythonw.exe")
     launcher = pythonw if pythonw.exists() else python_exe
-    return f'"{launcher}" "{script}"'
+    return f'"{launcher}" "{script}" --tray'
 
 
 def _extract_exe_path(command: str) -> str:

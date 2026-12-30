@@ -2568,6 +2568,172 @@ class TestStatsAndPrivacy(unittest.TestCase):
         self.assertIn("@成员A", anon["core_summary"])
         self.assertEqual(anon["action_items"][0]["owner"], "成员A、成员B")
 
+    def test_v116_wave34_storage_integrity_non_corrupt_raises_and_truncated_quote_strip(self):
+        import sqlite3
+        from unittest.mock import patch
+        from core.models import ChatMessage
+        from core.stats_engine import extract_hot_words, extract_interactions
+        from core.storage import StorageManager
+
+        # 1. check_integrity raises on non-corruption OperationalError instead of returning False and wiping healthy DB.
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "healthy.db"
+            sm = StorageManager(db_path=db_path)
+            with patch.object(sm, "_get_connection", side_effect=sqlite3.OperationalError("unable to open database file")):
+                with self.assertRaises(sqlite3.OperationalError):
+                    sm.check_integrity()
+            self.assertFalse(sm.recovered_from_corruption)
+
+        # 2. Truncated trailing quote with unclosed inner '[' is stripped from hotwords and @mentions.
+        msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, i), "研发群", "张三", "收到发版 [引用 李四: 请看 [未闭合标题 @王五…]", sender_id="u1")
+            for i in range(3)
+        ]
+        hw = {item["word"] for item in extract_hot_words(msgs, top_n=10)}
+        self.assertNotIn("未闭合", hw)
+        pairs = {(p["from"], p["to"]) for p in extract_interactions(msgs)}
+        self.assertIn(("张三", "李四"), pairs)
+        self.assertNotIn(("张三", "王五"), pairs)
+
+    def test_v116_wave35_ask_priority_wrapped_json_alias_safety_echo_paste_and_excel_styles(self):
+        import json
+        import openpyxl
+        from core.models import ChatMessage, GroupDailySummary, MemberDailyStat
+        from core.reporter import ReportGenerator, STREAM_EXCEL_THRESHOLD
+        from core.summarizer import (
+            _collapse_consecutive_spam,
+            _compress_noise_for_llm,
+            _expand_speaker_aliases,
+            _strip_url_tracking_for_llm,
+            _try_parse_json,
+            anonymize_summary,
+            ask_group_messages,
+            format_message_compact,
+            parse_pasted_chat_text,
+            summary_to_html,
+            summary_to_markdown,
+            summary_to_obsidian_markdown,
+        )
+
+        # 1. Multi-turn ask_group_messages prioritizes NEW question terms over long prior answer & redacts question PII.
+        filler = [
+            ChatMessage(datetime(2026, 9, 17, 9, i % 60), "研发群", "张三", f"常规讨论第{i}条：数据库迁移与索引压测方案评估记录内容", sender_id="u1")
+            for i in range(60)
+        ] + [
+            ChatMessage(datetime(2026, 9, 17, 11, 5), "研发群", "李四", "关于星辰项目的预算审批结果：财务已批准 50 万云主机预算", sender_id="u2"),
+        ]
+        captured_prompts = []
+
+        class _AskStub:
+            profile = {"kind": "openai", "model": "gpt-4o"}
+
+            def chat(self, _sys, user_prompt, **_kw):
+                captured_prompts.append(user_prompt)
+                return {
+                    "content": '```json\n{"answer": "财务已批准 50 万预算", "found": true, "evidence": [{"sender": "李四", "time": "11:05", "quote": "批准 50 万"}], "truncated":',
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 40, "total_tokens": 140},
+                }
+
+        long_prev_answer = "第一轮详细回顾：" + ("数据库迁移压测分片方案步骤明细检查表" * 10)
+        ans = ask_group_messages(
+            _AskStub(), "研发群", datetime(2026, 9, 17, 9, 0), datetime(2026, 9, 17, 12, 0),
+            filler, "星辰项目预算谁批准的？联系13812345678",
+            token_budget=1600, redact_pii=True,
+            history=[{"question": "数据库迁移怎么做的？", "answer": long_prev_answer}],
+        )
+        self.assertIn("星辰项目", captured_prompts[0])
+        self.assertNotIn("13812345678", captured_prompts[0])
+        self.assertIn("50 万", ans["answer"])
+        self.assertEqual(len(ans["evidence"]), 1)
+
+        # 2. _try_parse_json unwraps {"summary": {...}} envelope and rejects non-summary {"error": "..."} dicts.
+        unwrapped, ok1 = _try_parse_json(json.dumps({"summary": {"core_summary": "包裹测试", "topics": []}}, ensure_ascii=False))
+        self.assertTrue(ok1)
+        self.assertEqual(unwrapped["core_summary"], "包裹测试")
+        _err_d, ok2 = _try_parse_json(json.dumps({"error": "rate limit"}))
+        self.assertFalse(ok2)
+
+        # 3. _expand_speaker_aliases never corrupts hardware "(M1)" in prose while expanding 〔M1〕 & identity fields.
+        exp = _expand_speaker_aliases(
+            {
+                "core_summary": "〔M1〕使用 MacBook Pro (M1) 和 (M2) 芯片测试",
+                "action_items": [{"owner": "(M1)", "task": "在 (M1) 机器压测"}],
+            },
+            {"〔M1〕": "产品经理张三", "〔M2〕": "后端李四"},
+        )
+        self.assertIn("产品经理张三使用 MacBook Pro (M1) 和 (M2) 芯片测试", exp["core_summary"])
+        self.assertEqual(exp["action_items"][0]["owner"], "产品经理张三")
+        self.assertIn("(M1) 机器", exp["action_items"][0]["task"])
+
+        # 4. Lossless token compression: echo chain folding, URL+Base64 blob folding, signed S3/OSS URL strip, sender PII.
+        echo_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 10, 0, i), "研发群", f"群友{i}", "老板大气，感谢老板红包！", sender_id=f"u{i}")
+            for i in range(5)
+        ]
+        echo_res = _collapse_consecutive_spam(echo_msgs)
+        self.assertEqual(len(echo_res), 1)
+        self.assertIn("×5", echo_res[0][0].content)
+
+        url_plus_blob = "curl https://api.example.com/v1 -H 'Auth: " + ("AbCd1234EfGh5678" * 8) + "'"
+        folded_blob = _compress_noise_for_llm(url_plus_blob)
+        self.assertIn("https://api.example.com/v1", folded_blob)
+        self.assertIn("[长编码串已略", folded_blob)
+
+        signed_s3 = "看图 HTTPS://cdn.example.com/a.png?X-Amz-Signature=abcdef123456&Expires=999999&id=42"
+        stripped_s3 = _strip_url_tracking_for_llm(signed_s3)
+        self.assertNotIn("X-Amz-Signature", stripped_s3)
+        self.assertIn("id=42", stripped_s3)
+
+        nick_pii_msg = ChatMessage(datetime(2026, 9, 17, 10, 0), "研发群", "销售-13812345678", "发方案", sender_id="u1")
+        self.assertNotIn("13812345678", format_message_compact(nick_pii_msg, redact_pii=True))
+
+        # 5. parse_pasted_chat_text keeps multi-line content on same speaker and ignores "注意：" prose labels.
+        pasted = "[14:23] 张三: 会议纪要：\n1. 明天上线\n注意：周四晚间停服维护\n\n李四 12-30 14:25\n收到确认"
+        parsed_msgs = parse_pasted_chat_text(pasted)
+        self.assertEqual(len(parsed_msgs), 2)
+        self.assertEqual(parsed_msgs[0].sender_nickname, "张三")
+        self.assertIn("注意：周四晚间停服维护", parsed_msgs[0].content)
+        self.assertEqual(parsed_msgs[1].sender_nickname, "李四")
+
+        # 6. anonymize_summary splits '+' owners & 【group】 prefixed links_files senders; float score safe in HTML/Obsidian.
+        anon2 = anonymize_summary({
+            "group_name": "联合总览",
+            "core_summary": "张三和李四负责上线",
+            "action_items": [{"task": "发布", "owner": "张三+李四", "deadline": "周五"}],
+            "links_files": [{"type": "链接", "value": "https://a.com", "sender": "【研发群】张三", "time": "10:00"}],
+        })
+        self.assertNotIn("张三", anon2["core_summary"])
+        self.assertNotIn("李四", anon2["core_summary"])
+
+        float_score_summary = {
+            "group_name": "研发群", "core_summary": "正常",
+            "atmosphere": {"mood": "高效", "score": "7.5", "note": "第一行\n第二行"},
+            "action_items": [{"task": "任务一\n补充说明", "owner": "张三", "deadline": "今天"}],
+        }
+        self.assertIn("(8/10)", summary_to_html(float_score_summary))
+        self.assertIn("activity_score: 8", summary_to_obsidian_markdown(float_score_summary))
+        md_out = summary_to_markdown(float_score_summary)
+        self.assertIn("- 任务一 补充说明（负责人：张三", md_out)
+
+        # 7. OOXML streamed Excel (>800 rows) preserves Sheet 3 wrap_text cell style!
+        n_rows = STREAM_EXCEL_THRESHOLD + 5
+        xl_msgs = [
+            ChatMessage(datetime(2026, 9, 17, 9, i // 60, i % 60), "研发群", "张三", f"第一行\n第二行 #{i}", sender_id="u1")
+            for i in range(n_rows)
+        ]
+        xl_sum = GroupDailySummary(
+            group_name="研发群", date_str="2026-09-17", total_messages=n_rows, total_members_spoke=1,
+            total_words=n_rows * 6, peak_hour=9, peak_hour_count=n_rows,
+            member_stats=[MemberDailyStat("张三", "u1", n_rows, n_rows * 6, 1.0, "09:00:00", "09:15:00", 1)],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            xp = ReportGenerator(output_dir=Path(tmp)).export_to_excel(xl_sum, messages=xl_msgs)
+            wb = openpyxl.load_workbook(xp)
+            ws3 = wb.worksheets[2]
+            self.assertTrue(ws3["E2"].alignment.wrap_text)
+            self.assertEqual(ws3["A2"].alignment.horizontal, "center")
+            wb.close()
+
 
 if __name__ == "__main__":
     unittest.main()

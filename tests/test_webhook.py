@@ -235,6 +235,41 @@ class TestWebhookClient(unittest.TestCase):
         self.assertNotIn("****", fs_content)
         self.assertIn("**核心结论**", fs_content)
 
+    def test_v116_wave35_webhook_rejects_html_200_decompresses_gzip_200_and_no_refused_retry(self):
+        import gzip
+
+        # 1. HTML proxy/WAF page returning HTTP 200 raises WebhookError for Feishu/WeCom/DingTalk.
+        class _RawResp:
+            def __init__(self, raw: bytes, headers=None, status: int = 200):
+                self._raw = raw
+                self.headers = headers or {}
+                self.status = status
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self, n=-1): return self._raw
+
+        fake_opener = mock.MagicMock()
+        fake_opener.open.return_value = _RawResp(b"<html><body>Login Required</body></html>")
+        with mock.patch("core.webhook._build_opener", return_value=fake_opener):
+            with self.assertRaisesRegex(WebhookError, "非 JSON"):
+                send_webhook("feishu", "https://open.feishu.cn/hook", "标题", "正文")
+
+        # 2. Gzip-compressed HTTP 200 JSON response is decompressed and checked properly.
+        gz_body = gzip.compress(json.dumps({"errcode": 0, "errmsg": "ok"}).encode("utf-8"))
+        fake_opener.open.return_value = _RawResp(gz_body, headers={"Content-Encoding": "gzip"})
+        with mock.patch("core.webhook._build_opener", return_value=fake_opener):
+            res = send_webhook("wecom", "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc", "标题", "正文")
+        self.assertTrue(res["success"])
+
+        # 3. ConnectionRefusedError fails fast without retrying.
+        fake_opener2 = mock.MagicMock()
+        fake_opener2.open.side_effect = ConnectionRefusedError(10061, "refused")
+        with mock.patch("core.webhook._build_opener", return_value=fake_opener2), mock.patch("core.webhook.time.sleep") as m_sleep:
+            with self.assertRaises(WebhookError):
+                send_webhook("feishu", "https://open.feishu.cn/hook", "标题", "正文")
+        self.assertEqual(fake_opener2.open.call_count, 1)
+        m_sleep.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

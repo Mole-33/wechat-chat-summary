@@ -422,6 +422,7 @@ class ReportGenerator:
             )
             center_align = Alignment(horizontal="center", vertical="center")
             left_align = Alignment(horizontal="left", vertical="center")
+            left_wrap_align = Alignment(horizontal="left", vertical="top", wrap_text=True)
             right_align = Alignment(horizontal="right", vertical="center")
 
             def _cell(ws, val, *, font=None, fill=None, alignment=None, border=None, num_fmt=None):
@@ -541,7 +542,19 @@ class ReportGenerator:
                 _cell(ws3, h, font=header_font, fill=header_fill, alignment=center_align, border=thin_border)
                 for h in headers3
             ])
-            ws3.auto_filter.ref = f"A1:F{len(messages) + 1}"
+            # Append 1 styled sentinel row (stripped before streaming) so we capture exact openpyxl
+            # cell style indices (wrap_text, YaHei font, borders, alignments) at 0ms runtime cost.
+            ws3.append([
+                _cell(ws3, 1, font=regular_font, alignment=center_align, border=thin_border),
+                _cell(ws3, "00:00:00", font=regular_font, alignment=center_align, border=thin_border),
+                _cell(ws3, "x", font=regular_font, alignment=left_align, border=thin_border),
+                _cell(ws3, "text", font=regular_font, alignment=center_align, border=thin_border),
+                _cell(ws3, "x", font=regular_font, alignment=left_wrap_align, border=thin_border),
+                _cell(ws3, 1, font=regular_font, alignment=right_align, border=thin_border),
+            ])
+            # ECMA-376 Excel hard limit is 1,048,576 rows (1 header + 1,048,575 data rows).
+            capped_messages = messages[:1_048_575]
+            ws3.auto_filter.ref = f"A1:F{len(capped_messages) + 1}"
 
             template_buf = io.BytesIO()
             wb.save(template_buf)
@@ -549,7 +562,7 @@ class ReportGenerator:
             wb.close()
 
         template_buf.seek(0)
-        return self._write_ooxml_streamed_sheet3(template_buf, messages, output_path, auto_named=auto_named)
+        return self._write_ooxml_streamed_sheet3(template_buf, capped_messages, output_path, auto_named=auto_named)
 
     def _write_ooxml_streamed_sheet3(
         self,
@@ -560,6 +573,13 @@ class ReportGenerator:
         auto_named: bool,
     ) -> Path:
         """Stream Sheet 3 message rows directly as ECMA-376 OOXML into the workbook zip."""
+        import re
+
+        sanitize = _sanitize_excel_text
+        esc_cell = _xml_escape_cell
+        first_date = messages[0].date_str if messages else ""
+        multi_day = any(m.date_str != first_date for m in messages[1:]) if first_date else False
+
         target = output_path
         try:
             zout = zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED)
@@ -572,9 +592,6 @@ class ReportGenerator:
                 target = output_path.with_stem(f"{output_path.stem}_{now:%H%M%S_%f}")
             zout = zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED)
 
-        sanitize = _sanitize_excel_text
-        esc_cell = _xml_escape_cell
-        multi_day = bool(messages) and len({m.date_str for m in (messages[0], messages[-1])}) > 1
         nick_cache: dict[str, tuple[str, str]] = {}
         type_cache: dict[str, tuple[str, str]] = {
             "text": ("text", ""),
@@ -596,6 +613,15 @@ class ReportGenerator:
                         continue
                     head_bytes = raw[:split_idx]
                     tail_bytes = raw[split_idx:]
+                    # Extract style attributes from sentinel Row 2, then strip sentinel Row 2 cleanly.
+                    col_styles = {"A": "", "B": "", "C": "", "D": "", "E": "", "F": ""}
+                    row2_start = head_bytes.rfind(b'<row r="2"')
+                    if row2_start >= 0:
+                        row2_txt = head_bytes[row2_start:].decode("utf-8", errors="ignore")
+                        for col_let, s_idx in re.findall(r'<c\s+r="([A-F])2"[^>]*\bs="(\d+)"', row2_txt):
+                            col_styles[col_let] = f' s="{s_idx}"'
+                        head_bytes = head_bytes[:row2_start]
+                    sA, sB, sC, sD, sE, sF = (col_styles[k] for k in ("A", "B", "C", "D", "E", "F"))
                     out_info = zipfile.ZipInfo(info.filename, date_time=info.date_time)
                     out_info.compress_type = zipfile.ZIP_DEFLATED
                     with zout.open(out_info, "w") as s3:
@@ -618,12 +644,12 @@ class ReportGenerator:
                             ts_txt = msg.datetime_str if multi_day else msg.time_str
                             append_xml(
                                 f'<row r="{r}">'
-                                f'<c r="A{r}" t="n"><v>{idx}</v></c>'
-                                f'<c r="B{r}" t="inlineStr"><is><t>{ts_txt}</t></is></c>'
-                                f'<c r="C{r}" t="inlineStr"><is><t{nick_pair[1]}>{nick_pair[0]}</t></is></c>'
-                                f'<c r="D{r}" t="inlineStr"><is><t{type_pair[1]}>{type_pair[0]}</t></is></c>'
-                                f'<c r="E{r}" t="inlineStr"><is><t{c_sp}>{c_esc}</t></is></c>'
-                                f'<c r="F{r}" t="n"><v>{msg.word_count}</v></c>'
+                                f'<c r="A{r}"{sA} t="n"><v>{idx}</v></c>'
+                                f'<c r="B{r}"{sB} t="inlineStr"><is><t>{ts_txt}</t></is></c>'
+                                f'<c r="C{r}"{sC} t="inlineStr"><is><t{nick_pair[1]}>{nick_pair[0]}</t></is></c>'
+                                f'<c r="D{r}"{sD} t="inlineStr"><is><t{type_pair[1]}>{type_pair[0]}</t></is></c>'
+                                f'<c r="E{r}"{sE} t="inlineStr"><is><t{c_sp}>{c_esc}</t></is></c>'
+                                f'<c r="F{r}"{sF} t="n"><v>{msg.word_count}</v></c>'
                                 f"</row>"
                             )
                             if len(batch) >= 1000:

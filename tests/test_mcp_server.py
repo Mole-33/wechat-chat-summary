@@ -343,6 +343,62 @@ class TestMCPServer(unittest.TestCase):
         if parsed_msgs["messages"]:
             self.assertIn("-", parsed_msgs["messages"][0]["time"])
 
+    def test_v116_wave36_summarize_group_normalizes_and_resolves_auto_template(self):
+        from unittest.mock import patch
+
+        mgr = self._make_manager()
+        cfg = {
+            "selected_groups": [{"id": "g1@chatroom", "name": "研发群"}],
+            "active_provider_id": "p1",
+            "summary_template": "general",
+            "group_templates": {"g1@chatroom": "tech"},
+        }
+        mgr.settings = SimpleNamespace(get=lambda k, d=None: cfg.get(k, d))
+        mgr._valid_template_ids = lambda: {"general", "work", "tech"}
+        seen_tpls = []
+
+        def fake_summarize(*_args, **kwargs):
+            seen_tpls.append(kwargs.get("template_id"))
+            return {
+                "group_name": "研发群",
+                "overview": "正常完成",
+                "topics": [],
+                "decisions": [],
+                "action_items": [],
+                "open_questions": [],
+            }
+
+        mgr._client = lambda _pid, require_model=True: SimpleNamespace(profile={"model": "test-m"})
+        with patch("core.mcp_server.summarize_messages", side_effect=fake_summarize):
+            r_norm = handle_mcp_request(mgr, {
+                "jsonrpc": "2.0", "id": 601, "method": "tools/call",
+                "params": {
+                    "name": "summarize_group",
+                    "arguments": {
+                        "group_id": "g1@chatroom",
+                        "start": "2026-09-17T09:00:00",
+                        "end": "2026-09-17T18:00:00",
+                        "template_id": " Work ",
+                    },
+                },
+            })
+            self.assertFalse(r_norm["result"].get("isError"))
+
+            r_auto = handle_mcp_request(mgr, {
+                "jsonrpc": "2.0", "id": 602, "method": "tools/call",
+                "params": {
+                    "name": "summarize_group",
+                    "arguments": {
+                        "group_id": "g1@chatroom",
+                        "start": "2026-09-17T09:00:00",
+                        "end": "2026-09-17T18:00:00",
+                        "template_id": "auto",
+                    },
+                },
+            })
+            self.assertFalse(r_auto["result"].get("isError"))
+        self.assertEqual(seen_tpls, ["work", "tech"])
+
 
 if __name__ == "__main__":
     unittest.main()

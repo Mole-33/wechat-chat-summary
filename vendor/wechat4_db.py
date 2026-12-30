@@ -64,6 +64,13 @@ _MSG_DB_RE = re.compile(r"^message[\\/](?:message(?:_\d+)?|msg_\d+)\.db$", re.IG
 _ANY_MSG_DB_RE = re.compile(r"^message[\\/].*\.db$", re.IGNORECASE)
 _BLOB_CTRL_RE = re.compile(r"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]+")
 _GROUP_SENDER_PREFIX_RE = re.compile(r"^([A-Za-z0-9_@.\-]{3,128}):\r?\n")
+_NON_SENDER_PREFIX_WORDS = frozenset({
+    "todo", "note", "notes", "error", "warn", "warning", "info", "debug", "hint", "tip",
+    "http", "https", "url", "link", "from", "cc", "fwd", "subject", "date", "time",
+    "step", "example", "summary", "result", "output", "input", "status", "reason",
+    "fix", "plan", "issue", "bug", "test", "update", "notice", "alert", "log",
+})
+_DATE_LIKE_PREFIX_RE = re.compile(r"^\d{2,4}[-./]\d{1,2}(?:[-./]\d{1,4})?$")
 _COMPACT_COL_RE = re.compile(r"[^a-z0-9]")
 _CDATA_RE = re.compile(r"^<!\[CDATA\[(.*)\]\]>$", re.S)
 _APPMSG_BLOCK_RE = re.compile(r"<appmsg\b[^>]*>(.*)</appmsg>", re.S | re.I)
@@ -680,22 +687,27 @@ def extract_master_key_from_cfg(pid: int) -> Optional[Tuple[str, int, str]]:
                 break
             reg_start = max(base, mbi.BaseAddress or 0)
             reg_end = min(mod_end, (mbi.BaseAddress or 0) + mbi.RegionSize)
+            prot = mbi.Protect & 0xFF
             if (
                 reg_end > reg_start
                 and mbi.State == 0x1000
-                and (mbi.Protect & 0xFF) & 0xE6
+                and (prot & 0xE6)
                 and not (mbi.Protect & 0x100)
             ):
-                regions.append((reg_start, reg_end - reg_start))
+                # CFG_LANDMARK lives in writable .data; prioritize writable regions (~15 MB)
+                # before falling back to read-only/.text sections (~350-450 MB).
+                regions.append((reg_start, reg_end - reg_start, bool(prot & 0xCC)))
             next_addr = (mbi.BaseAddress or 0) + mbi.RegionSize
             if next_addr <= scan_addr:
                 break
             scan_addr = next_addr
 
+        writable_regions = [(s, sz) for s, sz, is_w in reversed(regions) if is_w]
+        readonly_regions = [(s, sz) for s, sz, is_w in reversed(regions) if not is_w]
         chunk_sz = 4 * 1024 * 1024
         overlap = 32
         scratch = bytearray(chunk_sz)
-        for reg_start, reg_size in reversed(regions):
+        for reg_start, reg_size in writable_regions + readonly_regions:
             if pos >= 0:
                 break
             chunk_end_off = reg_size
@@ -1740,14 +1752,20 @@ class WeChatDB:
         overlap = max(0, max_len - 1)
         chunk_sz = 8 * 1024 * 1024
         # Fast-path for Pass 2: all needles are 16-byte (ptr_u64 + fixed_len_u64) sharing the same 8-byte suffix.
-        # Scanning once for the shared suffix + O(1) prefix lookup turns O(N_needles * Heap) into O(Heap).
+        # Keying by unpacked uint64 avoids ~1M+ temporary bytes slices per scan on false positives.
         shared_suffix = None
-        prefix_to_needle: Dict[bytes, bytes] = {}
+        prefix_u64_to_needle: Dict[int, bytes] = {}
+        suffix_step = 1
         if len(unique) >= 4 and all(len(n) == 16 for n in unique):
             cand_suffix = unique[0][8:]
             if all(n[8:] == cand_suffix for n in unique):
                 shared_suffix = cand_suffix
-                prefix_to_needle = {n[:8]: n for n in unique}
+                prefix_u64_to_needle = {struct.unpack_from("<Q", n, 0)[0]: n for n in unique}
+                # If cand_suffix has no proper prefix equal to its suffix (e.g. int64(30)), advance full 8 bytes.
+                has_self_overlap = any(
+                    cand_suffix.startswith(cand_suffix[k:]) for k in range(1, len(cand_suffix))
+                )
+                suffix_step = 1 if has_self_overlap else len(cand_suffix)
 
         # Reuse one 8 MiB scratch buffer for ReadProcessMemory to avoid 256-512 MB per-region allocations.
         scratch = bytearray(chunk_sz) if h else None
@@ -1796,15 +1814,16 @@ class WeChatDB:
                         # cross-chunk straddling hit with zero duplicates.
                         if shared_suffix is not None:
                             pos = 8
+                            unpack_u64 = struct.unpack_from
                             while True:
                                 pos = buf.find(shared_suffix, pos, nread)
                                 if pos < 0:
                                     break
                                 hit_pos = pos - 8
-                                matched = prefix_to_needle.get(bytes(buf[hit_pos:pos]))
+                                matched = prefix_u64_to_needle.get(unpack_u64("<Q", buf, hit_pos)[0])
                                 if matched is not None:
                                     hits[matched].append(chunk_base + hit_pos)
-                                pos += 1
+                                pos += suffix_step
                         else:
                             for needle in unique:
                                 min_pos = (max_len - len(needle)) if offset > 0 else 0
@@ -2147,11 +2166,17 @@ class WeChatDB:
                 if wal_page_sz != PAGE_SZ:
                     return from_frame
                 big_endian_cksum = wal_magic == b"\x37\x7f\x06\x83"
+                cksum_pair_iter = struct.Struct(">II" if big_endian_cksum else "<II").iter_unpack
+                cksum_page_unpack = struct.Struct(">1024I" if big_endian_cksum else "<1024I").unpack
 
                 def _wal_cksum(buf, s0: int, s1: int) -> Tuple[int, int]:
-                    fmt = ">II" if big_endian_cksum else "<II"
-                    for off in range(0, len(buf), 8):
-                        x0, x1 = struct.unpack_from(fmt, buf, off)
+                    if len(buf) == PAGE_SZ:
+                        words = cksum_page_unpack(buf)
+                        for idx_w in range(0, 1024, 2):
+                            s0 = (s0 + words[idx_w] + s1) & 0xFFFFFFFF
+                            s1 = (s1 + words[idx_w + 1] + s0) & 0xFFFFFFFF
+                        return s0, s1
+                    for x0, x1 in cksum_pair_iter(buf):
                         s0 = (s0 + x0 + s1) & 0xFFFFFFFF
                         s1 = (s1 + x1 + s0) & 0xFFFFFFFF
                     return s0, s1
@@ -2165,13 +2190,15 @@ class WeChatDB:
                 wal_size = os.path.getsize(wal_path)
                 n = (wal_size - self.WAL_HEADER_SZ) // self.WAL_FRAME_SZ
                 frame_sz = self.WAL_FRAME_SZ
-                if verify_wal_cksum and from_frame > 0 and from_frame <= n:
-                    wal.seek(self.WAL_HEADER_SZ + (from_frame - 1) * frame_sz + 16)
-                    prev_ck = wal.read(8)
-                    if len(prev_ck) == 8:
-                        ck_s0, ck_s1 = struct.unpack(">II", prev_ck)
-                    else:
-                        verify_wal_cksum = False
+                if from_frame > 0:
+                    if from_frame > n:
+                        return -1
+                    wal.seek(self.WAL_HEADER_SZ + (from_frame - 1) * frame_sz)
+                    prev_hdr = wal.read(24)
+                    if len(prev_hdr) < 24 or prev_hdr[8:16] != wal_salt:
+                        return -1
+                    if verify_wal_cksum:
+                        ck_s0, ck_s1 = struct.unpack(">II", prev_hdr[16:24])
                 if from_frame < n:
                     wal.seek(self.WAL_HEADER_SZ + from_frame * frame_sz)
                 batch_frames = 256  # ~1 MiB per batch: avoids multi-hundred-MB RAM spikes on large WALs
@@ -2519,19 +2546,35 @@ class WeChatDB:
             for rel, path, _ in self._db_files
             if _ANY_MSG_DB_RE.match(rel.replace(os.sep, "/"))
         )
+        missing_required_msg = any(
+            _MSG_DB_RE.match(rel.replace(os.sep, "/")) and rel not in self._keys
+            for rel, _, _ in self._db_files
+        )
+        now_mono = time.monotonic()
         if cur == prev:
-            return
+            if not missing_required_msg or (now_mono - float(getattr(self, "_last_key_retry_at", 0.0) or 0.0)) < 5.0:
+                return
         refresh_lock = getattr(self, "_refresh_files_lock", None)
         if refresh_lock is None:
             refresh_lock = threading.Lock()
             self._refresh_files_lock = refresh_lock
         with refresh_lock:
             current = self._collect_db_files()
-            if current == self._db_files:
-                return
-            self._db_files = current
+            files_changed = current != self._db_files
             req_fn = getattr(self, "_required_key_rels", None)
             allowed_rels = set(req_fn()) if callable(req_fn) else None
+            # Recompute allowed_rels against `current` so brand-new rollover shards are included.
+            if allowed_rels is not None:
+                for rel, path, _ in current:
+                    if _MSG_DB_RE.match(rel.replace(os.sep, "/")):
+                        allowed_rels.add(rel)
+            if not files_changed and not missing_required_msg:
+                return
+            self._last_key_retry_at = time.monotonic()
+            # Probe keys for newly discovered shards before publishing them into self._db_files.
+            prev_files = self._db_files
+            if files_changed:
+                self._db_files = current
             new_rels = [
                 rel for rel, path, _ in current
                 if (allowed_rels is None or rel in allowed_rels)
@@ -2544,6 +2587,17 @@ class WeChatDB:
                     self._save_keys()
                 except Exception:
                     pass
+            # Only expose newly rolled-over message shards once their key is verified,
+            # preventing concurrent readers from crashing on unmaterialized 0-byte shards.
+            prev_rel_set = {rel for rel, _, _ in prev_files}
+            if files_changed:
+                published = [
+                    item for item in current
+                    if item[0] in prev_rel_set
+                    or not _MSG_DB_RE.match(item[0].replace(os.sep, "/"))
+                    or item[0] in self._keys
+                ]
+                self._db_files = published
             self.unkeyed = [
                 rel for rel, _, _ in self._db_files if not self._key_works(rel)
             ]
@@ -2655,6 +2709,17 @@ class WeChatDB:
             except sqlite3.DatabaseError as exc:
                 if attempt or not _is_malformed(exc):
                     raise
+                # Close all connections BEFORE _invalidate_cache() so EphemeralWeChatDB's
+                # _ShardRWLock read lock is released before acquiring write lock (no self-deadlock).
+                closed = set()
+                for conn, _ in found:
+                    if id(conn) not in closed:
+                        closed.add(id(conn))
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                found = []
                 sys.stderr.write(
                     "[wechatauto] 查询到库损坏(%s)，清缓存重建并重试\n" % exc
                 )
@@ -2664,7 +2729,10 @@ class WeChatDB:
                 for conn, _ in found:
                     if id(conn) not in closed:
                         closed.add(id(conn))
-                        conn.close()
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
         return None
 
     def _find_msg_tables_batch(
@@ -2708,6 +2776,12 @@ class WeChatDB:
             except sqlite3.DatabaseError as exc:
                 if attempt or not _is_malformed(exc):
                     raise
+                for conn in conns:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                conns.clear()
                 sys.stderr.write(
                     "[wechatauto] 批量查询到库损坏(%s)，清缓存重建并重试\n" % exc
                 )
@@ -2826,8 +2900,9 @@ class WeChatDB:
                 ")))))"
             )
         def range_rows(tables):
-            rows = []
-            for conn, table in tables:
+            collected: List[dict] = []
+            batch_sz = 4096
+            for shard_idx, (conn, table) in enumerate(tables):
                 columns = self._table_columns(conn, table)
                 projection = self._message_projection(
                     conn, table, columns=columns, include_media_cols=False,
@@ -2843,25 +2918,43 @@ class WeChatDB:
                     " INDEXED BY %s" % expected_index
                     if expected_index in index_names else ""
                 )
-                rows += conn.execute(
-                    "SELECT %s FROM %s%s %s "
-                    "ORDER BY sort_seq ASC, local_id ASC LIMIT %d" % (
-                        projection, table, index_sql, table_where, cap,
+                shard_key = f"{id(conn)}:{table}"
+                cur = conn.execute(
+                    "SELECT %s FROM %s%s %s ORDER BY sort_seq ASC, local_id ASC" % (
+                        projection, table, index_sql, table_where,
                     ),
                     tuple(params),
-                ).fetchall()
-            return rows
+                )
+                shard_accepted = 0
+                try:
+                    while shard_accepted < cap:
+                        batch = cur.fetchmany(batch_sz)
+                        if not batch:
+                            break
+                        converted_batch = self._msg_rows_to_dicts(batch, user, shard_key=shard_key)
+                        del batch
+                        if text_only:
+                            converted_batch = [
+                                item for item in converted_batch
+                                if item.get("type") in _TEXT_RICH_MSG_TYPES
+                            ]
+                        if not converted_batch:
+                            continue
+                        remaining = cap - shard_accepted
+                        if len(converted_batch) > remaining:
+                            converted_batch = converted_batch[:remaining]
+                        collected.extend(converted_batch)
+                        shard_accepted += len(converted_batch)
+                finally:
+                    cur.close()
+            return collected
 
-        rows = self._run_msg_query(user, range_rows)
-        if not rows:
+        converted = self._run_msg_query(user, range_rows)
+        if not converted:
             return []
-        rows.sort(key=lambda r: (r["create_time"], r["sort_seq"], r["local_id"]))
-        converted = self._msg_rows_to_dicts(rows[:cap], user)
-        if text_only:
-            converted = [
-                item for item in converted
-                if item.get("type") in _TEXT_RICH_MSG_TYPES
-            ]
+        converted.sort(key=lambda item: (item["create_time"], item["sort_seq"], item["local_id"]))
+        if len(converted) > cap:
+            converted = converted[:cap]
         return converted
 
     def get_message_rows_for_media(self, user: str, local_id: int) -> List[dict]:
@@ -3016,12 +3109,12 @@ class WeChatDB:
             user: [] for user in clean
         }
 
-    def _msg_rows_to_dicts(self, rows, user: str = "") -> List[dict]:
-        """Convert rows and learn a sender map scoped to one group.
+    def _msg_rows_to_dicts(self, rows, user: str = "", *, shard_key: str = "") -> List[dict]:
+        """Convert rows and learn a sender map scoped to one group (and shard when known).
 
         A small number of live WeChat snapshots can omit the embedded sender
         prefix from individual rows. A numeric sender id is only reused after
-        another row in the *same group* has authoritatively linked it to a
+        another row in the *same group/shard* has authoritatively linked it to a
         username. Conflicting links are deliberately left unresolved.
         """
         is_group = str(user or "").endswith("@chatroom")
@@ -3029,33 +3122,39 @@ class WeChatDB:
         if not is_group:
             return converted
 
-        all_caches = getattr(self, "_group_sender_id_cache", None)
-        if all_caches is None:
-            all_caches = {}
-            self._group_sender_id_cache = all_caches
-        sender_cache = all_caches.setdefault(str(user), {})
+        cache_lock = getattr(self, "_group_sender_cache_lock", None)
+        if cache_lock is None:
+            cache_lock = threading.Lock()
+            self._group_sender_cache_lock = cache_lock
+        cache_key = (shard_key, str(user)) if shard_key else str(user)
+        with cache_lock:
+            all_caches = getattr(self, "_group_sender_id_cache", None)
+            if all_caches is None:
+                all_caches = {}
+                self._group_sender_id_cache = all_caches
+            sender_cache = all_caches.setdefault(cache_key, {})
 
-        for item in converted:
-            if item.get("is_self") or not item.get("sender_username"):
-                continue
-            sender_id = str(item.get("sender_id") or "")
-            username = str(item["sender_username"])
-            if not sender_id:
-                continue
-            existing = sender_cache.get(sender_id)
-            if existing is None and sender_id in sender_cache:
-                continue
-            if existing and existing != username:
-                sender_cache[sender_id] = None
-            else:
-                sender_cache[sender_id] = username
+            for item in converted:
+                if item.get("is_self") or not item.get("sender_username"):
+                    continue
+                sender_id = str(item.get("sender_id") or "")
+                username = str(item["sender_username"])
+                if not sender_id:
+                    continue
+                existing = sender_cache.get(sender_id)
+                if existing is None and sender_id in sender_cache:
+                    continue
+                if existing and existing != username:
+                    sender_cache[sender_id] = None
+                else:
+                    sender_cache[sender_id] = username
 
-        for item in converted:
-            if item.get("is_self") or item.get("sender_username"):
-                continue
-            learned = sender_cache.get(str(item.get("sender_id") or ""))
-            if learned:
-                item["sender_username"] = learned
+            for item in converted:
+                if item.get("is_self") or item.get("sender_username"):
+                    continue
+                learned = sender_cache.get(str(item.get("sender_id") or ""))
+                if learned:
+                    item["sender_username"] = learned
         return converted
 
     @staticmethod
@@ -3071,7 +3170,10 @@ class WeChatDB:
         match = _GROUP_SENDER_PREFIX_RE.match(content)
         if not match:
             return "", content
-        return match.group(1), content[match.end():]
+        candidate = match.group(1)
+        if candidate.lower() in _NON_SENDER_PREFIX_WORDS or _DATE_LIKE_PREFIX_RE.match(candidate):
+            return "", content
+        return candidate, content[match.end():]
 
     def _msg_row_to_dict(self, r, user: str = "", *, is_group: Optional[bool] = None) -> dict:
         content = r["message_content"]
@@ -3122,6 +3224,8 @@ class WeChatDB:
                 if sender_int is not None:
                     sender_index = self._sender_id_index()
                     sender_username = sender_index.get(sender_int, "")
+            if not sender_username and sender_id in (2, "2", 3, "3"):
+                is_self = True
         if mtype == "文件/链接/卡片" and isinstance(content, str):
             if "<appmsg" in content or "<appmsg" in content[:4096].lower():
                 parsed_type, parsed_text = _parse_appmsg_xml(content)
@@ -3508,14 +3612,24 @@ class WeChatDB:
                 room_ext_col = self._pick_column(
                     room_columns, "ext_buffer", "extbuffer"
                 )
+                member_table = self._table_name(
+                    conn, "chatroom_member", "chat_room_member"
+                )
+                member_columns = self._table_columns(conn, member_table) if member_table else set()
+                member_room_col = self._pick_column(member_columns, "room_id", "roomid")
+                member_id_col = self._pick_column(member_columns, "member_id", "memberid")
+                has_member_counts_table = bool(member_table and member_room_col and member_id_col)
                 if room_table and room_id_col and room_username_col:
                     owner_expr = (
                         f"{self._quote_identifier(room_owner_col)} AS owner"
                         if room_owner_col else "'' AS owner"
                     )
+                    # Skip reading 20-80 MB of chat_room.ext_buffer overflow pages on connect
+                    # when include_members=False and chatroom_member can provide member counts.
+                    fetch_ext_inline = bool(room_ext_col and (include_members or not has_member_counts_table))
                     ext_expr = (
                         f"{self._quote_identifier(room_ext_col)} AS ext_buffer"
-                        if room_ext_col else "NULL AS ext_buffer"
+                        if fetch_ext_inline else "NULL AS ext_buffer"
                     )
                     rooms = conn.execute(
                         f"SELECT {self._quote_identifier(room_id_col)} AS id, "
@@ -3532,13 +3646,7 @@ class WeChatDB:
                         for row in rooms if row["username"]
                     }
 
-                member_table = self._table_name(
-                    conn, "chatroom_member", "chat_room_member"
-                )
-                member_columns = self._table_columns(conn, member_table) if member_table else set()
-                member_room_col = self._pick_column(member_columns, "room_id", "roomid")
-                member_id_col = self._pick_column(member_columns, "member_id", "memberid")
-                if room_by_id and member_table and member_room_col and member_id_col:
+                if room_by_id and has_member_counts_table:
                     room_ids = list(room_by_id.keys())
                     member_table_q = self._quote_identifier(member_table)
                     member_room_q = self._quote_identifier(member_room_col)
@@ -3554,6 +3662,20 @@ class WeChatDB:
                                 tuple(chunk),
                             ).fetchall():
                                 member_counts_by_room[row["room_id"]] = int(row["cnt"] or 0)
+                        if room_ext_col:
+                            zero_ids = [rid for rid in room_ids if member_counts_by_room.get(rid, 0) == 0]
+                            for start in range(0, len(zero_ids), 500):
+                                chunk = zero_ids[start:start + 500]
+                                placeholders = ",".join("?" * len(chunk))
+                                for row in conn.execute(
+                                    f"SELECT {self._quote_identifier(room_id_col)} AS id, "
+                                    f"{self._quote_identifier(room_ext_col)} AS ext_buffer "
+                                    f"FROM {self._quote_identifier(room_table)} "
+                                    f"WHERE {self._quote_identifier(room_id_col)} IN ({placeholders})",
+                                    tuple(chunk),
+                                ).fetchall():
+                                    if row["id"] in room_by_id:
+                                        room_by_id[row["id"]]["ext_buffer"] = row["ext_buffer"]
                     else:
                         for start in range(0, len(room_ids), 500):
                             chunk = room_ids[start:start + 500]

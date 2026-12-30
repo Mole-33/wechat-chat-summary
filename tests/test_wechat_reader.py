@@ -1868,6 +1868,97 @@ class RangeQueryTests(unittest.TestCase):
             applied_bad = db_stub._merge_wal(dst, wal, key, 0)
             self.assertEqual(applied_bad, 0)
 
+    def test_v116_wave34_malformed_no_deadlock_convert_prefix_wal_salt_guard_and_closed_flag(self):
+        import shutil
+        import struct
+        from listeners.wechat4_reader import EphemeralWeChatDB, WeChat4Reader, _ShardRWLock
+
+        # 1. WeChat4Reader._convert honors explicit is_self=False + sender_username even when sender_id in (2, 3).
+        class _MiniDB:
+            wxid = "wxid_me"
+            def get_self_info(self):
+                return {"username": "wxid_me", "nick_name": "我自己"}
+            def get_nickname(self, uid):
+                return ""
+
+        reader = WeChat4Reader()
+        reader.db = _MiniDB()
+        msg = reader._convert(
+            "g1@chatroom", "研发群",
+            {"local_id": 1, "sort_seq": 100, "create_time": 1700000000, "type": "文本",
+             "sender_id": 3, "sender_username": "wxid_bob", "is_self": False, "content": "大家好"},
+            members={"wxid_bob": "老王", "wxid_me": "我自己"},
+        )
+        self.assertEqual(msg.sender_nickname, "老王")
+        self.assertEqual(msg.sender_id, "wxid_bob")
+
+        # 2. _split_group_sender_prefix does NOT strip ordinary multi-line prefixes ("TODO:\n...", "2026-12-30:\n...").
+        u1, b1 = WeChatDB._split_group_sender_prefix("TODO:\n1. 发版")
+        self.assertEqual(u1, "")
+        self.assertEqual(b1, "TODO:\n1. 发版")
+        u2, b2 = WeChatDB._split_group_sender_prefix("2026-12-30:\n日报内容")
+        self.assertEqual(u2, "")
+        self.assertEqual(b2, "2026-12-30:\n日报内容")
+
+        # 3. _run_msg_query closes connections BEFORE _invalidate_cache() -> zero self-deadlock on malformed!
+        edb = EphemeralWeChatDB.__new__(EphemeralWeChatDB)
+        edb.workdir = tempfile.mkdtemp(prefix="wx_w34_")
+        try:
+            edb._ensure_ephemeral_state()
+            edb._keys = {}
+            rw = edb._shard_rwlock("message/message_0.db")
+            closed_flag = {"closed": False}
+
+            class _FakeTrackedConn:
+                def close(self):
+                    if not closed_flag["closed"]:
+                        closed_flag["closed"] = True
+                        rw.release_read()
+
+            calls = {"n": 0}
+            def fake_msg_conns(_user):
+                calls["n"] += 1
+                closed_flag["closed"] = False
+                rw.acquire_read()
+                return [(_FakeTrackedConn(), "Msg_test")]
+
+            edb._msg_conns = fake_msg_conns
+            def flaky_build(_tables):
+                if calls["n"] == 1:
+                    raise sqlite3.DatabaseError("database disk image is malformed")
+                return ["recovered"]
+
+            res = edb._run_msg_query("g1@chatroom", flaky_build)
+            self.assertEqual(res, ["recovered"])
+            self.assertEqual(calls["n"], 2)
+
+            # 4. _closed=True makes _open() fail cleanly without touching super()._open().
+            edb._closed = True
+            with self.assertRaisesRegex(RuntimeError, "已关闭"):
+                edb._open("message/message_0.db")
+        finally:
+            shutil.rmtree(edb.workdir, ignore_errors=True)
+
+        # 5. _merge_wal aborts (returns -1) when from_frame > 0 but WAL salt changed (prevents frame skipping).
+        key = bytes(range(10, 42))
+        salt = bytes(range(50, 66))
+        setup = "CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT);"
+        v1_plain = self._make_reserved_sqlite_bytes(setup, [("INSERT INTO items VALUES(?,?)", (1, "v1"))])
+        v1_enc = self._encrypt_sqlcipher_db(v1_plain, key, salt)
+        wal_salt_old = b"\x11" * 8
+        wal_salt_new = b"\x22" * 8
+        wal_hdr = b"\x37\x7f\x06\x82" + struct.pack(">III", 3007000, PAGE_SZ, 1) + wal_salt_new + b"\x00" * 8
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = os.path.join(tmp, "m.db")
+            wal = os.path.join(tmp, "src_m.db-wal")
+            with open(dst, "wb") as f:
+                f.write(v1_plain)
+            frame0_old_salt = struct.pack(">II", 1, 1) + wal_salt_old + b"\x00" * 8 + v1_enc[:PAGE_SZ]
+            with open(wal, "wb") as f:
+                f.write(wal_hdr + frame0_old_salt)
+            db_stub = WeChatDB.__new__(WeChatDB)
+            self.assertEqual(db_stub._merge_wal(dst, wal, key, 1), -1)
+
 
 if __name__ == "__main__":
     unittest.main()
