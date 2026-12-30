@@ -955,6 +955,70 @@ class TestCompatibleAIClient(unittest.TestCase):
         with self.assertRaisesRegex(APIClientError, "content_filter"):
             cf_cli.chat("sys", "hi")
 
+    def test_v116_vpn_cn_direct_ssl_eof_fallback_and_openssl_eof_option(self):
+        import ssl
+        import urllib.error
+        import urllib.request
+        from core.ai_client import (
+            CompatibleAIClient,
+            _AUTO_DIRECT_HOSTS,
+            _AUTO_SYSPROXY_HOSTS,
+            _PROXY_FALLBACK_LOCK,
+            _get_shared_ssl_context,
+        )
+
+        # 1. Shared SSLContext enables OpenSSL 3.x OP_IGNORE_UNEXPECTED_EOF when available.
+        ctx = _get_shared_ssl_context()
+        if hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
+            self.assertTrue(bool(ctx.options & ssl.OP_IGNORE_UNEXPECTED_EOF))
+
+        with _PROXY_FALLBACK_LOCK:
+            _AUTO_DIRECT_HOSTS.clear()
+            _AUTO_SYSPROXY_HOSTS.clear()
+        try:
+            # 2. DeepSeek (domestic CN host) defaults to direct (no ProxyHandler) so VPN/system proxy never breaks it.
+            ds_cli = CompatibleAIClient({"kind": "deepseek", "base_url": "https://api.deepseek.com/v1", "api_key": "sk-test", "model": "deepseek-chat"})
+            ds_proxies = [h for h in ds_cli.opener.handlers if isinstance(h, urllib.request.ProxyHandler)]
+            self.assertEqual(ds_proxies, [])
+            self.assertEqual(ds_cli._fallback_mode, "sysproxy_from_direct")
+
+            # 3. Even when user configured an explicit global proxy (e.g. for OpenAI/GitHub), SSL EOF on DeepSeek
+            #    automatically falls back to direct connection and succeeds seamlessly!
+            ds_proxied = CompatibleAIClient(
+                {"kind": "deepseek", "base_url": "https://api.deepseek.com/v1", "api_key": "sk-test", "model": "deepseek-chat"},
+                proxy_url="http://127.0.0.1:7892",
+            )
+            eof_err = urllib.error.URLError(ssl.SSLEOFError(8, "EOF occurred in violation of protocol (_ssl.c:1006)"))
+            with patch.object(ds_proxied.opener, "open", side_effect=eof_err), patch.object(
+                ds_proxied._fallback_opener, "open", return_value=_Response({"data": [{"id": "deepseek-chat"}]}),
+            ):
+                models = ds_proxied.list_models()
+            self.assertEqual(models, ["deepseek-chat"])
+            self.assertIn("api.deepseek.com", _AUTO_DIRECT_HOSTS)
+
+            # 4. Overseas/custom host failing with SSL EOF through active system proxy falls back to direct.
+            ov_cli = CompatibleAIClient({"kind": "custom", "base_url": "https://api.overseas.test/v1", "api_key": "sk-test", "model": "m1"})
+            with patch("urllib.request.getproxies", return_value={"https": "http://127.0.0.1:7892"}), patch.object(
+                ov_cli.opener, "open", side_effect=eof_err,
+            ), patch.object(
+                ov_cli._fallback_opener, "open", return_value=_Response({"data": [{"id": "m1"}]}),
+            ):
+                ov_models = ov_cli.list_models()
+            self.assertEqual(ov_models, ["m1"])
+            self.assertIn("api.overseas.test", _AUTO_DIRECT_HOSTS)
+
+            # 5. If both primary and fallback fail with SSL EOF, actionable Chinese VPN/direct hint is raised.
+            ds_fail = CompatibleAIClient({"kind": "deepseek", "base_url": "https://api.deepseek.com/v1", "api_key": "sk-test", "model": "deepseek-chat"})
+            with patch("urllib.request.getproxies", return_value={}), patch.object(
+                ds_fail.opener, "open", side_effect=eof_err,
+            ):
+                with self.assertRaisesRegex(APIClientError, "直连"):
+                    ds_fail.list_models()
+        finally:
+            with _PROXY_FALLBACK_LOCK:
+                _AUTO_DIRECT_HOSTS.clear()
+                _AUTO_SYSPROXY_HOSTS.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

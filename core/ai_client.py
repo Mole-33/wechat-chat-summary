@@ -43,6 +43,21 @@ _REASONING_MODEL_SUFFIXES = ("-thinking", "-reasoner", "-r1")
 _REJECTED_PARAMS_LOCK = threading.Lock()
 _REJECTED_PARAMS_CACHE: Dict[tuple[str, str], set] = {}
 _REQUIRED_PARAMS_CACHE: Dict[tuple[str, str], Dict[str, Any]] = {}
+_PROXY_FALLBACK_LOCK = threading.Lock()
+_AUTO_DIRECT_HOSTS: set = set()
+_AUTO_SYSPROXY_HOSTS: set = set()
+# Domestic China AI APIs reachable directly without VPN; routing them through Windows
+# system proxies (Clash/v2rayN/VPN) frequently causes TLS UNEXPECTED_EOF_WHILE_READING.
+_CN_DIRECT_HOSTS = frozenset({
+    "api.deepseek.com",
+    "dashscope.aliyuncs.com",
+    "open.bigmodel.cn",
+    "ark.cn-beijing.volces.com",
+    "api.siliconflow.cn",
+    "api.moonshot.cn",
+    "api.minimax.chat",
+    "api.minimaxi.com",
+})
 _TRANSIENT_STREAM_ERRORS = (
     http.client.RemoteDisconnected,
     http.client.IncompleteRead,
@@ -63,8 +78,42 @@ def _get_shared_ssl_context() -> ssl.SSLContext:
     if _SHARED_SSL_CONTEXT is None:
         with _SHARED_SSL_LOCK:
             if _SHARED_SSL_CONTEXT is None:
-                _SHARED_SSL_CONTEXT = ssl.create_default_context()
+                ctx = ssl.create_default_context()
+                # OpenSSL 3.x raises UNEXPECTED_EOF_WHILE_READING when proxies/CDNs close TLS
+                # without a close_notify alert; tolerating unexpected EOF keeps full cert validation.
+                if hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
+                    ctx.options |= ssl.OP_IGNORE_UNEXPECTED_EOF
+                _SHARED_SSL_CONTEXT = ctx
     return _SHARED_SSL_CONTEXT
+
+
+def _is_ssl_or_proxy_transport_error(exc: Exception) -> bool:
+    """Return True for TLS EOF / proxy tunnel / abrupt reset errors typical of VPN/proxy interference."""
+    reason = getattr(exc, "reason", exc)
+    for err in (exc, reason):
+        if isinstance(
+            err,
+            (
+                ssl.SSLError,
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                ConnectionResetError,
+                ConnectionAbortedError,
+                BrokenPipeError,
+            ),
+        ):
+            return True
+    msg = f"{exc} {reason}".lower()
+    return any(
+        tok in msg
+        for tok in (
+            "unexpected_eof_while_reading",
+            "eof occurred in violation of protocol",
+            "tunnel connection failed",
+            "proxy error",
+            "bad gateway",
+        )
+    )
 
 
 def _get_shared_https_pool() -> "_HTTPSConnectionPool":
@@ -548,26 +597,131 @@ class CompatibleAIClient:
         self._concurrency_gate = _AdaptiveConcurrencyGate(max_limit=gate_cap)
         self._https_pool = _get_shared_https_pool()
         shared_ssl = _get_shared_ssl_context()
-        handlers: List[urllib.request.BaseHandler] = [_NoRedirectHandler()]
-        is_loopback_base = _is_local_host(str(self.profile.get("base_url") or ""), allow_private_lan=False)
-        if self.profile.get("bypass_system_proxy"):
-            handlers.append(urllib.request.ProxyHandler({}))
-            handlers.append(_PooledHTTPSHandler(shared_ssl, self._https_pool))
+        base_url_str = str(self.profile.get("base_url") or "")
+        self._base_host = (urllib.parse.urlparse(base_url_str).hostname or "").strip().lower()
+        is_loopback_base = _is_local_host(base_url_str, allow_private_lan=False)
+        self._fallback_opener: Optional[urllib.request.OpenerDirector] = None
+        self._fallback_mode: str = ""
+
+        def _build_direct_opener() -> urllib.request.OpenerDirector:
+            return urllib.request.build_opener(
+                _NoRedirectHandler(),
+                urllib.request.ProxyHandler({}),
+                _PooledHTTPSHandler(shared_ssl, self._https_pool),
+            )
+
+        def _build_sysproxy_opener() -> urllib.request.OpenerDirector:
+            return urllib.request.build_opener(
+                _NoRedirectHandler(),
+                _PooledHTTPSHandler(shared_ssl, self._https_pool),
+            )
+
+        if self.profile.get("bypass_system_proxy") or is_loopback_base:
+            # Explicit direct mode or localhost Ollama/LM Studio: never route through system/app proxy.
+            self.opener = _build_direct_opener()
         elif self._proxy_auth_url:
-            handlers.append(
+            self.opener = urllib.request.build_opener(
+                _NoRedirectHandler(),
                 urllib.request.ProxyHandler({
                     "http": self._proxy_auth_url,
                     "https": self._proxy_auth_url,
-                })
+                }),
+                urllib.request.HTTPSHandler(context=shared_ssl),
             )
-            handlers.append(urllib.request.HTTPSHandler(context=shared_ssl))
-        elif is_loopback_base:
-            # Never route localhost Ollama/LM Studio through Windows system proxy (e.g. Clash/V2Ray).
-            handlers.append(urllib.request.ProxyHandler({}))
-            handlers.append(_PooledHTTPSHandler(shared_ssl, self._https_pool))
+            if self._base_host in _CN_DIRECT_HOSTS:
+                # If global app proxy (e.g. VPN for OpenAI) breaks domestic CN APIs with SSL EOF,
+                # automatically fall back to a direct connection.
+                self._fallback_opener = _build_direct_opener()
+                self._fallback_mode = "direct_from_explicit_proxy"
         else:
-            handlers.append(_PooledHTTPSHandler(shared_ssl, self._https_pool))
-        self.opener = urllib.request.build_opener(*handlers)
+            with _PROXY_FALLBACK_LOCK:
+                prefer_direct = (
+                    (self._base_host in _CN_DIRECT_HOSTS and self._base_host not in _AUTO_SYSPROXY_HOSTS)
+                    or self._base_host in _AUTO_DIRECT_HOSTS
+                )
+            if prefer_direct:
+                # Domestic CN platforms bypass Windows VPN/system proxy by default so users never need
+                # to disable VPN; falls back to system proxy automatically on corporate proxy networks.
+                self.opener = _build_direct_opener()
+                self._fallback_opener = _build_sysproxy_opener()
+                self._fallback_mode = "sysproxy_from_direct"
+            else:
+                self.opener = _build_sysproxy_opener()
+                self._fallback_opener = _build_direct_opener()
+                self._fallback_mode = "direct_from_sysproxy"
+
+    def _try_proxy_fallback(
+        self,
+        exc: Exception,
+        request: urllib.request.Request,
+        timeout: int,
+    ) -> Optional[str]:
+        """Attempt one automatic proxy/direct fallback on SSL EOF or proxy transport failure."""
+        fallback = getattr(self, "_fallback_opener", None)
+        mode = getattr(self, "_fallback_mode", "")
+        if fallback is None or not mode:
+            return None
+        if mode in {"sysproxy_from_direct", "direct_from_sysproxy"}:
+            try:
+                if not urllib.request.getproxies():
+                    return None
+            except Exception:
+                return None
+        if mode == "direct_from_explicit_proxy" and not _is_ssl_or_proxy_transport_error(exc):
+            return None
+        if mode == "direct_from_sysproxy" and not _is_ssl_or_proxy_transport_error(exc):
+            reason = getattr(exc, "reason", exc)
+            if not isinstance(reason, (ConnectionRefusedError, TimeoutError, socket.timeout)):
+                return None
+        try:
+            with fallback.open(request, timeout=timeout) as response:
+                try:
+                    raw_bytes = response.read(MAX_RESPONSE_BYTES + 1)
+                except TypeError:
+                    raw_bytes = response.read()
+                if len(raw_bytes) > MAX_RESPONSE_BYTES:
+                    raise APIClientError("AI 平台响应内容过大，已中止读取")
+                resp_headers = getattr(response, "headers", None) or {}
+                raw_bytes = _decompress_http_body(raw_bytes, resp_headers, MAX_RESPONSE_BYTES)
+                raw = raw_bytes.decode("utf-8", errors="replace")
+        except APIClientError:
+            raise
+        except Exception:
+            return None
+        host = (urllib.parse.urlparse(request.full_url).hostname or self._base_host or "").strip().lower()
+        if host:
+            with _PROXY_FALLBACK_LOCK:
+                if mode == "sysproxy_from_direct":
+                    _AUTO_SYSPROXY_HOSTS.add(host)
+                    _AUTO_DIRECT_HOSTS.discard(host)
+                else:
+                    _AUTO_DIRECT_HOSTS.add(host)
+                    _AUTO_SYSPROXY_HOSTS.discard(host)
+        # Promote working fallback opener on this client so subsequent chunks skip the broken path.
+        self.opener = fallback
+        self._fallback_opener = None
+        self._fallback_mode = ""
+        return raw
+
+    def _parse_fallback_response(
+        self,
+        fb_raw: Optional[str],
+        gate: Optional[_AdaptiveConcurrencyGate],
+        cancel_event: Optional[threading.Event],
+    ):
+        if fb_raw is None:
+            return None
+        if cancel_event is not None and cancel_event.is_set():
+            raise APIClientCancelledError("请求已取消")
+        if not fb_raw.strip():
+            return None
+        try:
+            parsed_resp = json.loads(fb_raw)
+        except json.JSONDecodeError:
+            raise APIClientError("平台返回了无法解析的响应") from None
+        if gate is not None:
+            gate.on_success()
+        return parsed_resp
 
     def _sleep_backoff(self, delay: float, cancel_event: Optional[threading.Event]) -> None:
         clamped = max(0.1, min(delay, MAX_RETRY_AFTER_SECONDS))
@@ -655,17 +809,35 @@ class CompatibleAIClient:
                         gate.on_rate_limited(retry_after if retry_after is not None else 1.5)
                     self._raise_http_error(exc)
             except _TRANSIENT_STREAM_ERRORS as exc:
+                fb_parsed = self._parse_fallback_response(
+                    self._try_proxy_fallback(exc, request, request_timeout), gate, cancel_event
+                )
+                if fb_parsed is not None:
+                    return fb_parsed
                 if attempt + 1 < attempts:
                     retry_sleep = 0.75 * (2 ** attempt)
                 else:
                     self._raise_network_error(exc, request_timeout)
             except (urllib.error.URLError, socket.timeout, TimeoutError) as exc:
+                fb_parsed = self._parse_fallback_response(
+                    self._try_proxy_fallback(exc, request, request_timeout), gate, cancel_event
+                )
+                if fb_parsed is not None:
+                    return fb_parsed
                 reason = getattr(exc, "reason", None)
-                if isinstance(reason, _TRANSIENT_STREAM_ERRORS) and attempt + 1 < attempts:
+                if (
+                    isinstance(reason, _TRANSIENT_STREAM_ERRORS)
+                    or _is_ssl_or_proxy_transport_error(exc)
+                ) and attempt + 1 < attempts:
                     retry_sleep = 0.75 * (2 ** attempt)
                 else:
                     self._raise_network_error(exc, request_timeout)
             except (http.client.HTTPException, OSError) as exc:
+                fb_parsed = self._parse_fallback_response(
+                    self._try_proxy_fallback(exc, request, request_timeout), gate, cancel_event
+                )
+                if fb_parsed is not None:
+                    return fb_parsed
                 self._raise_network_error(exc, request_timeout)
             except json.JSONDecodeError:
                 raise APIClientError("平台返回了无法解析的响应") from None
@@ -734,6 +906,11 @@ class CompatibleAIClient:
             raise APIClientError(
                 "目标服务器拒绝连接；请确认选择的是内置平台，"
                 "自定义接口则需检查服务地址和服务是否已启动"
+            ) from None
+        if isinstance(reason, ssl.SSLError) or _is_ssl_or_proxy_transport_error(exc):
+            raise APIClientError(
+                f"无法连接 AI 平台（TLS/SSL 连接被 VPN 或代理中断：{reason}）；"
+                "可尝试在「AI 平台设置 → 高级参数」勾选「直连（绕过系统与应用代理）」或切换 VPN 节点后重试"
             ) from None
         raise APIClientError(f"无法连接 AI 平台：{reason}") from None
 

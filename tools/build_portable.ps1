@@ -158,8 +158,8 @@ exe_onefile = EXE(
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller 统一构建（便携目录版 + 单文件 EXE）失败" }
 
     $Target = Join-Path $ProjectRoot "dist\$Name"
-    $ZstdFiles = Get-ChildItem -LiteralPath (Join-Path $Target "_internal") -Recurse -File -Filter "*zstd*" -ErrorAction SilentlyContinue
-    if (-not $ZstdFiles) {
+    $ZstdEntries = Get-ChildItem -LiteralPath (Join-Path $Target "_internal") -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'zstd|zstandard' }
+    if (-not $ZstdEntries) {
         throw "构建校验失败：dist\$Name\_internal 缺少 zstandard 模块，微信 4.x 压缩消息将无法解压"
     }
     Copy-Item -LiteralPath "README.md","README.en.md","Changelog.txt","LICENSE","THIRD_PARTY_NOTICES.md" -Destination $Target -Force
