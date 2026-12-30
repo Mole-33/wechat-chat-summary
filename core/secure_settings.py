@@ -526,10 +526,10 @@ class SettingsStore:
                 if self._secrets.pop("webhook_secret", None) is not None:
                     secret_changed = True
             elif secret is not None and str(secret).strip():
-                clean_wh_secret = str(secret).strip()
-                if any(ch in clean_wh_secret for ch in ("\r", "\n", "\x00")):
+                raw_wh_secret = str(secret)
+                if any(ch in raw_wh_secret for ch in ("\r", "\n", "\x00")):
                     raise ValueError("Webhook 签名密钥不能包含换行符或控制字符")
-                self._secrets["webhook_secret"] = clean_wh_secret
+                self._secrets["webhook_secret"] = raw_wh_secret.strip()
                 secret_changed = True
 
             if secret_changed:
@@ -654,9 +654,10 @@ class SettingsStore:
                 raise ValueError("API 地址必须以 http:// 或 https:// 开头，不能填写 API Key")
             if submitted_api_key is not None and any(ch in str(submitted_api_key) for ch in ("\r", "\n", "\x00")):
                 raise ValueError("API Key 不能包含换行符，请检查粘贴内容")
-            submitted_model = str(payload.get("model") or "").strip()
-            if any(ch in submitted_model for ch in ("\r", "\n", "\x00")):
+            raw_submitted_model = str(payload.get("model") or "")
+            if any(ch in raw_submitted_model for ch in ("\r", "\n", "\x00")):
                 raise ValueError("模型名称不能包含换行符或控制字符")
+            submitted_model = raw_submitted_model.strip()
             submitted_base_url = _normalize_provider_base_url(kind, submitted_base_url)
 
             providers = list(self._settings.get("providers", []))
@@ -758,9 +759,10 @@ class SettingsStore:
     ) -> None:
         with self._lock:
             clean_url, embedded_user, embedded_pass = _extract_proxy_parts(url)
-            resolved_user = str(username or "").strip() or embedded_user
-            if any(ch in resolved_user for ch in ("\r", "\n", "\x00")):
+            raw_user = str(username or "")
+            if any(ch in raw_user for ch in ("\r", "\n", "\x00")) or any(ch in embedded_user for ch in ("\r", "\n", "\x00")):
                 raise ValueError("代理用户名不能包含换行符或控制字符")
+            resolved_user = raw_user.strip() or embedded_user
             if password is not None and any(ch in str(password) for ch in ("\r", "\n", "\x00")):
                 raise ValueError("代理密码不能包含换行符或控制字符")
             if embedded_pass and any(ch in embedded_pass for ch in ("\r", "\n", "\x00")):
