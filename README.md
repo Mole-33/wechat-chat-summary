@@ -26,14 +26,38 @@
 
 ## ✨ 核心亮点
 
-| 模块 | 核心能力 |
-| :--- | :--- |
-| **🤖 AI 群聊总结** | 7 大内置模板（含极简省流）+ 自定义模板；自动提炼**核心摘要、与我相关（@我/回复我）、话题演进、关键结论、待办清单、金句与氛围评分**；支持「接上次总结」、跨群联合总览、智能降噪省 Token、并发分段与失败分片一键断点补全。 |
-| **💬 搜索 · 问答 · 粘贴** | 纯内存按关键词/发言人秒搜历史消息与共享资源（链接/文件/小程序/群公告），支持自然语言多轮追问并附原文依据；无需连接微信也可直接粘贴聊天记录或会议纪要生成总结。 |
-| **📊 排行榜与极速导出** | 单日 / 7 天周榜 / 30 天月榜发言统计、24 小时活跃分布、周期聚合热词（点击即搜）与互动关系榜；一键导出 **4 套鲸鱼娘 2x 高清长图 PNG**、微信纯文本、Markdown、**Obsidian 批量笔记**、HTML、CSV 与原子流式 **Excel**，支持**一键脱敏分享**。 |
-| **🔌 全平台与本地离线模型** | 内置 DeepSeek、OpenAI、通义千问、Kimi、Gemini、智谱、豆包、硅基流动、MiniMax、OpenRouter 等；国内 API 与国内 Webhook **默认智能直连（开着 VPN 也稳定不报 SSL EOF）**，并支持**一键发现本机 Ollama / LM Studio / vLLM** 零费用离线总结。 |
-| **⏰ 定时、提醒与 MCP** | 连接后自动实时读取、关键词命中桌面/Webhook 提醒、每日/每周定时总结并自动推送至**企业微信 / 钉钉 / 飞书**；可选开启本机只读 **MCP Server** 供 Cursor / Claude / Antigravity 等 AI 客户端调用。 |
-| **🐳 鲸鱼娘轻量体验** | 深浅双主题无缝切换，免安装单文件 EXE 与便携目录 ZIP 双形态发布，支持 Windows 无管理员开机自启与静默驻留系统托盘。 |
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>🤖 AI 群聊总结</strong><br />
+      7 大内置场景模板（含极简省流）+ 自定义模板；自动提炼<strong>核心摘要、与我相关（@我/回复我）、话题演进、关键结论、待办清单、金句与氛围评分</strong>；支持「接上次总结」、跨群联合总览、智能降噪省 Token 与失败分片一键断点补全。
+    </td>
+    <td width="50%" valign="top">
+      <strong>💬 检索 · 追问 · 粘贴即总结</strong><br />
+      纯内存按关键词/发言人秒搜历史消息与共享资源（链接/文件/小程序/群公告）；支持自然语言多轮追问并附原文依据；无需连接微信也可直接粘贴聊天记录或会议纪要生成总结。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>📊 排行榜与极速导出</strong><br />
+      单日 / 7 天周榜 / 30 天月榜统计、24 小时活跃分布、周期聚合热词（点击即搜）与互动关系榜；一键导出 <strong>4 套鲸鱼娘 2x 长图 PNG</strong>、微信纯文本、Markdown、<strong>Obsidian 批量笔记</strong>、HTML、CSV 与原子流式 <strong>Excel</strong>，支持一键脱敏分享。
+    </td>
+    <td width="50%" valign="top">
+      <strong>🔌 全平台与本地离线模型</strong><br />
+      内置 DeepSeek、OpenAI、通义千问、Kimi、Gemini、智谱、豆包、硅基流动、MiniMax、OpenRouter 等；国内 API 与国内 Webhook <strong>默认智能直连（开着 VPN 也不报 SSL EOF）</strong>；支持一键发现本机 <strong>Ollama / LM Studio / vLLM</strong> 零费用离线总结。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>⏰ 定时推送、提醒与 MCP</strong><br />
+      连接后自动开启实时增量读取；支持关键词命中桌面/Webhook 提醒、每日/每周定时总结并自动推送至<strong>企业微信 / 钉钉 / 飞书</strong>；可选开启本机只读 <strong>MCP Server</strong> 供 Cursor / Claude / Antigravity 直接调用。
+    </td>
+    <td width="50%" valign="top">
+      <strong>🐳 鲸鱼娘轻量体验</strong><br />
+      深浅双主题一键切换，绿色免安装，提供单文件 EXE 与便携目录 ZIP 双形态发布；支持 Windows 无管理员权限开机自启与静默驻留系统托盘。
+    </td>
+  </tr>
+</table>
 
 ---
 

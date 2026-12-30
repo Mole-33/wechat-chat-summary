@@ -26,14 +26,38 @@
 
 ## ✨ Key Capabilities
 
-| Area | Highlights |
-| :--- | :--- |
-| **🤖 AI Group Summaries** | 7 built-in templates (including a token-saving Concise mode) + custom prompts; extracts **Executive Summary, About Me (@mentions/replies), Topic Evolution, Decisions, Action Items, Quotes & Mood Score** — with incremental "Resume from Last Summary", cross-group briefings, smart compression, parallel chunking, and 1-click partial checkpoint resume. |
-| **💬 Search · Ask AI · Paste** | Instant in-memory search by keyword/sender, zero-LLM shared resource extractor (links, files, mini-programs, notices), multi-turn Q&A with verbatim citations, plus standalone Paste-Text mode without connecting WeChat. |
-| **📊 Leaderboards & Export** | Daily / 7-day / 30-day activity rankings, 24-hour heatmaps, clickable period hot words, and interaction graphs. Export **4 Whale-Girl 2x PNG poster themes**, WeChat plain text, Markdown, **batch Obsidian notes**, HTML, CSV, and atomic streamed **Excel** — with 1-click anonymized sharing. |
-| **🔌 Cloud & Offline LLMs** | Built-in support for DeepSeek, OpenAI, Qwen, Kimi, Gemini, Zhipu, Doubao, SiliconFlow, MiniMax, OpenRouter & custom endpoints. Smart direct bypass keeps domestic China APIs & Webhooks working smoothly **even while a VPN is on** (with automatic fallback), plus **1-click discovery for local Ollama / LM Studio / vLLM** (zero API cost). |
-| **⏰ Scheduling, Alerts & MCP** | Auto live monitoring, keyword alerts via desktop/Webhook, daily/weekly scheduled summaries pushed to **WeCom / DingTalk / Feishu**, plus an optional read-only local **MCP Server** for Cursor, Claude Desktop, and Antigravity. |
-| **🐳 Lightweight Whale Girl UI** | Light/Dark theme switch, standalone single-file EXE & portable ZIP builds, plus non-admin Windows startup with silent system-tray mode. |
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>🤖 AI Group Summaries</strong><br />
+      7 built-in templates (including a token-saving Concise mode) + custom prompts; extracts <strong>Executive Summary, About Me (@mentions/replies), Topic Evolution, Decisions, Action Items, Quotes &amp; Mood Score</strong> — with incremental "Resume from Last Summary", cross-group briefings, smart compression, parallel chunking, and 1-click partial checkpoint resume.
+    </td>
+    <td width="50%" valign="top">
+      <strong>💬 Search · Ask AI · Paste Mode</strong><br />
+      Instant in-memory search by keyword/sender and zero-LLM shared resource extractor (links, files, mini-programs, notices); multi-turn Q&amp;A with verbatim citations; standalone Paste-Text summarization without connecting WeChat.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>📊 Leaderboards &amp; Fast Export</strong><br />
+      Daily / 7-day / 30-day activity rankings, 24-hour heatmaps, clickable period hot words, and interaction graphs. Export <strong>4 Whale-Girl 2x PNG poster themes</strong>, WeChat plain text, Markdown, <strong>batch Obsidian notes</strong>, HTML, CSV, and atomic streamed <strong>Excel</strong> — with 1-click anonymized sharing.
+    </td>
+    <td width="50%" valign="top">
+      <strong>🔌 Cloud &amp; Offline LLMs</strong><br />
+      Built-in support for DeepSeek, OpenAI, Qwen, Kimi, Gemini, Zhipu, Doubao, SiliconFlow, MiniMax, OpenRouter &amp; custom endpoints. Smart direct bypass keeps domestic China APIs &amp; Webhooks reliable <strong>even while a VPN is on</strong> (with auto fallback), plus 1-click discovery for local <strong>Ollama / LM Studio / vLLM</strong> (zero API cost).
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>⏰ Scheduling, Alerts &amp; MCP</strong><br />
+      Auto live monitoring, keyword alerts via desktop/Webhook, daily/weekly scheduled summaries pushed to <strong>WeCom / DingTalk / Feishu</strong>, plus an optional read-only local <strong>MCP Server</strong> for Cursor, Claude Desktop, and Antigravity.
+    </td>
+    <td width="50%" valign="top">
+      <strong>🐳 Lightweight Whale Girl UI</strong><br />
+      Light/Dark theme toggle, zero-install standalone single-file EXE &amp; portable ZIP builds, plus non-admin Windows startup with silent system-tray mode.
+    </td>
+  </tr>
+</table>
 
 ---
 
