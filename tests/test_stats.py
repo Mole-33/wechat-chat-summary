@@ -2564,8 +2564,9 @@ class TestStatsAndPrivacy(unittest.TestCase):
             "action_items": [{"task": "上线", "owner": "大、李四", "deadline": "今天"}],
         })
         self.assertIn("大家一起开会", anon["core_summary"])
-        self.assertNotIn("成员1家", anon["core_summary"])
-        self.assertIn("成员1", anon["action_items"][0]["owner"])
+        self.assertNotIn("成员A家", anon["core_summary"])
+        self.assertIn("@成员A", anon["core_summary"])
+        self.assertEqual(anon["action_items"][0]["owner"], "成员A、成员B")
 
 
 if __name__ == "__main__":

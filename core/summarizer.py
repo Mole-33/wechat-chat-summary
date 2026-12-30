@@ -367,8 +367,16 @@ def anonymize_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
         if isinstance(obj, str):
             if field_name in {"start", "end", "time", "template_id", "model"}:
                 return obj
-            if field_name in {"sender", "owner", "name"} and obj.strip() in alias_map:
-                return alias_map[obj.strip()]
+            if field_name in {"sender", "owner", "name"}:
+                stripped = obj.strip()
+                if stripped in alias_map:
+                    return alias_map[stripped]
+                if field_name == "owner" and re.search(r"[,，、/&+]", stripped):
+                    return re.sub(
+                        r"([^,，、/&+\s]+)",
+                        lambda m: alias_map.get(m.group(1), scrub_str(m.group(1))),
+                        stripped,
+                    )
             return scrub_str(obj)
         if isinstance(obj, list):
             return [scrub_obj(v) for v in obj]
