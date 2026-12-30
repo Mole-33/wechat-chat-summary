@@ -3327,9 +3327,9 @@ class TestGUIServerSecurityAndAPI(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             v_res = self.manager.save_summary_to_vault(jid, "g_pw@chatroom", vault_dir_override=tmp)
             self.assertTrue(v_res["success"])
-            self.assertTrue((Path(tmp) / v_res["filename"]).is_file())
+            self.assertTrue(Path(v_res["path"]).is_file())
             if "\\Users\\" in tmp or "/Users/" in tmp:
-                self.assertNotIn("\\Users\\", v_res["path"])
+                self.assertNotIn("\\Users\\", v_res["display_path"])
 
         # 3. get_summary_bookmarks reads groups safely under _lock.
         self.assertIsInstance(self.manager.get_summary_bookmarks(), dict)

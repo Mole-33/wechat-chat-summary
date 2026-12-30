@@ -1531,7 +1531,8 @@ class GUIStateManager:
             raise
         return {
             "success": True,
-            "path": _scrub_sensitive_text(target),
+            "path": str(target),
+            "display_path": _scrub_sensitive_text(target),
             "filename": target.name,
             "message": f"已归档至笔记库：{target.name}",
         }
