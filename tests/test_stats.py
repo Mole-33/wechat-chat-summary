@@ -2526,7 +2526,7 @@ class TestStatsAndPrivacy(unittest.TestCase):
         class _DummyCombineClient:
             profile = {"kind": "openai", "model": "gpt-4o"}
 
-            def chat(self, messages, **kwargs):
+            def chat(self, system_prompt, user_prompt, **kwargs):
                 return {
                     "content": json.dumps({"core_summary": "跨群总览", "topics": [], "decisions": [], "action_items": [], "open_questions": [], "active_members": []}, ensure_ascii=False),
                     "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},

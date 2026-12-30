@@ -868,8 +868,9 @@ class TestCompatibleAIClient(unittest.TestCase):
         # 4. Per-(base_url, model) rejected-param cache avoids repeating 400 on 2nd call + Qwen3 enable_thinking=False.
         base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
         model = "qwen3-32b-wave30-test"
+        cache_key = (_endpoint(base_url, "chat/completions").lower(), model.lower())
         with _REJECTED_PARAMS_LOCK:
-            _REJECTED_PARAMS_CACHE.pop((base_url, model), None)
+            _REJECTED_PARAMS_CACHE.pop(cache_key, None)
 
         client = CompatibleAIClient({
             "kind": "qwen",
@@ -889,20 +890,20 @@ class TestCompatibleAIClient(unittest.TestCase):
             }
 
         client._request = fake_request
-        r1 = client.chat([{"role": "user", "content": "hi"}], json_mode=True)
+        r1 = client.chat("sys", "hi", json_mode=True)
         self.assertEqual(r1["finish_reason"], "stop")
         self.assertEqual(len(seen_payloads), 2)
         self.assertIs(seen_payloads[0].get("enable_thinking"), False)
         self.assertNotIn("response_format", seen_payloads[1])
 
         # Second call skips response_format immediately (only 1 HTTP request).
-        r2 = client.chat([{"role": "user", "content": "hi2"}], json_mode=True)
+        r2 = client.chat("sys", "hi2", json_mode=True)
         self.assertEqual(r2["content"], '{"ok": true}')
         self.assertEqual(len(seen_payloads), 3)
         self.assertNotIn("response_format", seen_payloads[2])
 
         with _REJECTED_PARAMS_LOCK:
-            _REJECTED_PARAMS_CACHE.pop((base_url, model), None)
+            _REJECTED_PARAMS_CACHE.pop(cache_key, None)
 
 
 if __name__ == "__main__":
